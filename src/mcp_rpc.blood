@@ -1,0 +1,186 @@
+/// Agent-first MCP JSON-RPC 2.0 dispatcher sharing models.blood and db.blood.
+/// shortcut: uses std.json.Cursor directly for stateless JSON-RPC 2.0 in pre-alpha; switch to pkg/mcp session API when streaming/resource subscriptions are added.
+namespace dracula
+
+const MCP_PROTOCOL_VERSION: str = "2026-07-28"
+const MAX_MCP_QUERY_BYTES: u64 = 4096u64
+
+fn rpc_ok(id_raw: str, result_json: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${id_raw},\"result\":${result_json}}"
+}
+
+fn rpc_err(id_raw: str, code: i64, message: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${id_raw},\"error\":{\"code\":${code},\"message\":${json_quote(message)}}}"
+}
+
+fn mcp_tool_result(reply: ModelReply) -> str {
+    let is_err = reply.status >= 400u16
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"content\":[{\"type\":\"text\",\"text\":")
+    push_json_str(mut out, reply.body)
+    out.push_str("}],\"isError\":")
+    out.push_str(if is_err { "true" } else { "false" })
+    out.push_str("}")
+    out.to_str() ?? "{\"content\":[],\"isError\":true}"
+}
+
+pub fn mcp_tools_list_json() -> str {
+    "{\"tools\":[{\"name\":\"list_items\",\"description\":\"List items with Django-style query filters, sort, limit, offset, and dry_run.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"Query string like status__eq=open&priority__gte=2&sort=-priority&limit=20\"},\"dry_run\":{\"type\":\"boolean\"}}}},{\"name\":\"get_item\",\"description\":\"Fetch one item by numeric id.\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"id\"],\"properties\":{\"id\":{\"type\":\"integer\",\"minimum\":1}}}},{\"name\":\"create_item\",\"description\":\"Create an item. Supports dry_run preview and audit logging.\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"title\"],\"properties\":{\"title\":{\"type\":\"string\"},\"status\":{\"type\":\"string\",\"enum\":[\"open\",\"in_progress\",\"done\"]},\"priority\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":5},\"notes\":{\"type\":\"string\"},\"dry_run\":{\"type\":\"boolean\"}}}},{\"name\":\"update_item\",\"description\":\"Update fields on an existing item. Supports dry_run preview.\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"id\"],\"properties\":{\"id\":{\"type\":\"integer\",\"minimum\":1},\"title\":{\"type\":\"string\"},\"status\":{\"type\":\"string\",\"enum\":[\"open\",\"in_progress\",\"done\"]},\"priority\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":5},\"notes\":{\"type\":\"string\"},\"dry_run\":{\"type\":\"boolean\"}}}},{\"name\":\"delete_item\",\"description\":\"Delete an item by id. Supports dry_run preview.\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"id\"],\"properties\":{\"id\":{\"type\":\"integer\",\"minimum\":1},\"dry_run\":{\"type\":\"boolean\"}}}},{\"name\":\"list_audit\",\"description\":\"List recent append-only audit events.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":200}}}}]}"
+}
+
+pub fn mcp_resources_list_json() -> str {
+    "{\"resources\":[{\"uri\":\"dracula://manifest\",\"name\":\"Agent Manifest\",\"mimeType\":\"application/json\"},{\"uri\":\"dracula://openapi\",\"name\":\"OpenAPI 3.1 Spec\",\"mimeType\":\"application/json\"},{\"uri\":\"dracula://audit\",\"name\":\"Audit Log\",\"mimeType\":\"application/json\"}]}"
+}
+
+pub fn handle_mcp_jsonrpc(
+    mut db: bsqlite.Database,
+    raw_body: str,
+    actor: str,
+    request_id: str,
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+    let bytes: [u8] = raw_body
+    let cur = std.json.Cursor.new(bytes)
+    let root_kind = cur.kind() catch {
+        _ => return .Some(rpc_err("null", -32700i64, "parse error")),
+    }
+    if !(root_kind is .Object) {
+        return .Some(rpc_err("null", -32600i64, "request must be a JSON object"))
+    }
+
+    let id_raw = match (try cur.get_field("id")) {
+        .Ok(.Some(id_cur)) => {
+            let k = id_cur.kind() catch { _ => return .Some(rpc_err("null", -32700i64, "invalid id")) }
+            match k {
+                .Str | .Number | .Null => match (try id_cur.raw()) {
+                    .Ok(rb) => std.text.from_utf8_slice(rb) catch { _ => return .Some(rpc_err("null", -32600i64, "invalid id")) },
+                    .Err(_) => return .Some(rpc_err("null", -32600i64, "invalid id")),
+                },
+                _ => return .Some(rpc_err("null", -32600i64, "id must be string, number, or null")),
+            }
+        },
+        .Ok(.None) => "",
+        .Err(_) => return .Some(rpc_err("null", -32700i64, "parse error")),
+    }
+    let err_id = if id_raw.is_empty() { "null" } else { id_raw }
+
+    let ver = match (try cur.opt_str("jsonrpc")) {
+        .Ok(.Some(v)) => v,
+        _ => return .Some(rpc_err(err_id, -32600i64, "missing jsonrpc version")),
+    }
+    if ver != "2.0" {
+        return .Some(rpc_err(err_id, -32600i64, "jsonrpc must be '2.0'"))
+    }
+    let method = match (try cur.opt_str("method")) {
+        .Ok(.Some(m)) => m,
+        _ => return .Some(rpc_err(err_id, -32600i64, "missing or invalid method")),
+    }
+    // JSON-RPC notifications omit `id` and expect no reply payload.
+    if id_raw.is_empty() {
+        return .None
+    }
+    match method {
+        "initialize" => .Some(rpc_ok(
+            id_raw,
+            "{\"protocolVersion\":\"${MCP_PROTOCOL_VERSION}\",\"capabilities\":{\"tools\":{},\"resources\":{}},\"serverInfo\":{\"name\":\"dracula\",\"version\":\"${VERSION}\"}}",
+        )),
+        "ping" => .Some(rpc_ok(id_raw, "{}")),
+        "tools/list" => .Some(rpc_ok(id_raw, mcp_tools_list_json())),
+        "resources/list" => .Some(rpc_ok(id_raw, mcp_resources_list_json())),
+        "resources/read" => {
+            let params_cur = match (try cur.get_field("params")) {
+                .Ok(.Some(p)) => p,
+                _ => return .Some(rpc_err(id_raw, -32602i64, "missing params")),
+            }
+            let uri = match (try params_cur.opt_str("uri")) {
+                .Ok(.Some(u)) => u,
+                _ => return .Some(rpc_err(id_raw, -32602i64, "missing params.uri")),
+            }
+            let text = match uri {
+                "dracula://manifest" => agent_manifest_json(),
+                "dracula://openapi" => openapi_json(),
+                "dracula://audit" => list_audit_json(mut db, 50u64) catch {
+                    _ => return .Some(rpc_err(id_raw, -32603i64, "audit query failed")),
+                },
+                _ => return .Some(rpc_err(id_raw, -32002i64, "resource not found: ${uri}")),
+            }
+            let out = std.bytes.Bytes.new()
+            out.push_str("{\"contents\":[{\"uri\":")
+            push_json_str(mut out, uri)
+            out.push_str(",\"mimeType\":\"application/json\",\"text\":")
+            push_json_str(mut out, text)
+            out.push_str("}]}")
+            .Some(rpc_ok(id_raw, out.to_str() ?? "{\"contents\":[]}"))
+        },
+        "tools/call" => {
+            let params_cur = match (try cur.get_field("params")) {
+                .Ok(.Some(p)) => p,
+                _ => return .Some(rpc_err(id_raw, -32602i64, "missing params")),
+            }
+            let tool_name = match (try params_cur.opt_str("name")) {
+                .Ok(.Some(n)) => n,
+                _ => return .Some(rpc_err(id_raw, -32602i64, "missing params.name")),
+            }
+            let args_json = match (try params_cur.get_field("arguments")) {
+                .Ok(.Some(a)) => {
+                    let ak = a.kind() catch { _ => return .Some(rpc_err(id_raw, -32602i64, "invalid arguments")) }
+                    if !(ak is .Object) {
+                        return .Some(rpc_err(id_raw, -32602i64, "arguments must be an object"))
+                    }
+                    match (try a.raw()) {
+                        .Ok(rb) => std.text.from_utf8_slice(rb) catch { _ => return .Some(rpc_err(id_raw, -32602i64, "invalid arguments utf-8")) },
+                        .Err(_) => return .Some(rpc_err(id_raw, -32602i64, "invalid arguments")),
+                    }
+                },
+                .Ok(.None) => "{}",
+                .Err(_) => return .Some(rpc_err(id_raw, -32602i64, "invalid params")),
+            }
+            let args_bytes: [u8] = args_json
+            let ac = std.json.Cursor.new(args_bytes)
+            let dry_run = match (try ac.opt_bool("dry_run")) {
+                .Ok(.Some(b)) => b,
+                .Ok(.None) => false,
+                .Err(_) => return .Some(rpc_err(id_raw, -32602i64, "arguments.dry_run must be a boolean")),
+            }
+            let reply = match tool_name {
+                "list_items" => {
+                    let q = match (try ac.opt_str("query")) {
+                        .Ok(.Some(s)) => s,
+                        .Ok(.None) => "",
+                        .Err(_) => return .Some(rpc_err(id_raw, -32602i64, "arguments.query must be a string")),
+                    }
+                    if q.len() > MAX_MCP_QUERY_BYTES {
+                        return .Some(rpc_err(id_raw, -32602i64, "arguments.query exceeds ${MAX_MCP_QUERY_BYTES} bytes"))
+                    }
+                    items_list(mut db, q, dry_run, request_id)
+                },
+                "get_item" => match (try ac.opt_i64("id")) {
+                    .Ok(.Some(id)) if id > 0i64 => items_get(mut db, id, request_id),
+                    _ => return .Some(rpc_err(id_raw, -32602i64, "arguments.id must be a positive integer")),
+                },
+                "create_item" => run_item_tx(mut db, "create", 0i64, args_json, dry_run, actor, "mcp.create_item", "MCP", "create_item", "", "", request_id),
+                "update_item" => match (try ac.opt_i64("id")) {
+                    .Ok(.Some(id)) if id > 0i64 => run_item_tx(mut db, "patch", id, args_json, dry_run, actor, "mcp.update_item", "MCP", "update_item", "", "", request_id),
+                    _ => return .Some(rpc_err(id_raw, -32602i64, "arguments.id must be a positive integer")),
+                },
+                "delete_item" => match (try ac.opt_i64("id")) {
+                    .Ok(.Some(id)) if id > 0i64 => run_item_tx(mut db, "delete", id, "{}", dry_run, actor, "mcp.delete_item", "MCP", "delete_item", "", "", request_id),
+                    _ => return .Some(rpc_err(id_raw, -32602i64, "arguments.id must be a positive integer")),
+                },
+                "list_audit" => {
+                    let lim = match (try ac.opt_i64("limit")) {
+                        .Ok(.Some(n)) if n >= 1i64 && n <= 200i64 => n.to_u64(),
+                        .Ok(.None) => 50u64,
+                        _ => return .Some(rpc_err(id_raw, -32602i64, "arguments.limit must be an integer in 1..200")),
+                    }
+                    match (try list_audit_json(mut db, lim)) {
+                        .Ok(body) => ModelReply { status: 200u16, body: move body, target_id: "" },
+                        .Err(_) => return .Some(rpc_err(id_raw, -32603i64, "audit query failed")),
+                    }
+                },
+                _ => return .Some(rpc_err(id_raw, -32601i64, "unknown tool: ${tool_name}")),
+            }
+            .Some(rpc_ok(id_raw, mcp_tool_result(reply)))
+        },
+        _ => .Some(rpc_err(id_raw, -32601i64, "method not found: ${method}")),
+    }
+}

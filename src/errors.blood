@@ -1,0 +1,108 @@
+/// Agent-first JSON helpers and structured error envelopes.
+namespace dracula
+
+pub const VERSION: str = "0.1.0-prealpha"
+
+pub fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    std.json.push_str_with(
+        mut out,
+        s,
+        std.json.PutStrOptions { escape_del: false, escape_non_ascii: false },
+    )
+}
+
+pub fn json_quote(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    push_json_str(mut out, s)
+    out.to_str() ?? "\"\""
+}
+
+pub fn error_envelope(
+    code: str,
+    message: str,
+    hint: str,
+    retryable: bool,
+    request_id: str,
+) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"error\":{\"code\":")
+    push_json_str(mut out, code)
+    out.push_str(",\"message\":")
+    push_json_str(mut out, message)
+    out.push_str(",\"hint\":")
+    push_json_str(mut out, hint)
+    out.push_str(",\"retryable\":")
+    out.push_str(if retryable { "true" } else { "false" })
+    out.push_str(",\"request_id\":")
+    push_json_str(mut out, request_id)
+    out.push_str("}}")
+    out.to_str() ?? "{\"error\":{\"code\":\"internal\"}}"
+}
+
+pub fn write_json_response(
+    mut tx: std.bytes.Bytes,
+    status: u16,
+    body: str,
+    request_id: str,
+    replayed: bool,
+    date: [u8],
+    close: bool,
+) {
+    let b: [u8] = body
+    let r = http.begin_response(mut tx, status, date)
+    let _ = http.push_header(mut tx, r, "Content-Type", "application/json; charset=utf-8")
+    let _ = http.push_header(mut tx, r, "X-Request-Id", request_id)
+    let _ = http.push_header(mut tx, r, "X-Dracula-Version", VERSION)
+    if replayed {
+        let _ = http.push_header(mut tx, r, "X-Idempotency-Replayed", "true")
+    }
+    if close {
+        let _ = http.push_header(mut tx, r, "Connection", "close")
+    }
+    let _ = http.push_header(mut tx, r, "Content-Length", "${b.len()}")
+    http.finish_headers(mut tx, move r)
+    if b.len() > 0u64 {
+        tx.push_bytes(b)
+    }
+}
+
+pub fn write_empty_response(
+    mut tx: std.bytes.Bytes,
+    status: u16,
+    request_id: str,
+    date: [u8],
+    close: bool,
+) {
+    let r = http.begin_response(mut tx, status, date)
+    let _ = http.push_header(mut tx, r, "X-Request-Id", request_id)
+    let _ = http.push_header(mut tx, r, "X-Dracula-Version", VERSION)
+    if close {
+        let _ = http.push_header(mut tx, r, "Connection", "close")
+    }
+    http.finish_headers(mut tx, move r)
+}
+
+pub fn parse_ipv4(host: str) -> u32 fails { std.Malformed } {
+    if host == "localhost" { return 0x7f000001u32 }
+    let parts = host.split(".")
+    if parts.len() != 4u64 { fail std.Malformed { at: 0u64 } }
+    let acc: u32 = 0u32
+    for i: u64 in 0..4u64 {
+        let n = std.num.parse_u64(parts[i]) catch {
+            std.Malformed { at } => fail std.Malformed { at: at },
+            std.Overflow => fail std.Malformed { at: 0u64 },
+        }
+        if n > 255u64 { fail std.Malformed { at: 0u64 } }
+        acc = (acc << 8u32) | n.to_u32()
+    }
+    acc
+}
+
+pub fn unix_now_s() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000_000i64
+}
+
+pub fn make_request_id(seq: u64) -> str needs { std.sys.Clock } {
+    let ms = std.sys.Clock.now() / 1_000_000u64
+    "req_${ms}_${seq}"
+}

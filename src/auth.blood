@@ -1,0 +1,42 @@
+/// Bearer API key authentication with constant-time comparison.
+namespace dracula
+
+pub struct AuthResult {
+    pub ok: bool
+    pub actor: str
+}
+
+pub fn check_bearer(cfg: DraculaConfig, auth_header: Option<str>) -> AuthResult {
+    if !cfg.require_auth {
+        return AuthResult { ok: true, actor: "dev" }
+    }
+    let expected = cfg.api_key.trim()
+    if expected.is_empty() {
+        return AuthResult { ok: false, actor: "" }
+    }
+    match auth_header {
+        .None => AuthResult { ok: false, actor: "" },
+        .Some(h) => {
+            if h.len() < 7u64 { return AuthResult { ok: false, actor: "" } }
+            let scheme = std.text.ascii_lower_str(h[0..7u64].clone())
+            if scheme != "bearer " {
+                return AuthResult { ok: false, actor: "" }
+            }
+            let token = h[7u64..h.len()].trim()
+            let got: [u8] = token
+            let want: [u8] = expected
+            if std.crypto.ct_eq(got, want) {
+                AuthResult { ok: true, actor: "api_key" }
+            } else {
+                AuthResult { ok: false, actor: "" }
+            }
+        },
+    }
+}
+
+pub fn is_public_path(path: str) -> bool {
+    match path {
+        "/health" | "/ready" | "/.well-known/agent.json" | "/openapi.json" => true,
+        _ => false,
+    }
+}

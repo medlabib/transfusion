@@ -1,0 +1,21 @@
+# Compiled binaries & Blood caches
+/dracula
+/dracula-bin
+*.db
+*.db-wal
+*.db-shm
+.blood/
+.env
+target/
+__pycache__/
+.pytest_cache/
+*.pyc
+*.so
+*.dylib
+*.dll
+*.o
+*.log
+.DS_Store
+ports/query_spec/.blood-anything/cache/
+ports/query_spec/blood/*/*.so
+ports/query_spec/blood/*/.ba_build_cache*

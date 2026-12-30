@@ -1,0 +1,267 @@
+// Port of `query_spec.py::parse_query_spec` (query_spec.py)
+// Edit ONLY this file (`port.blood`). Run `blood-anything gate query_spec_py_parse_query_spec` to verify.
+namespace ba.query_spec_py_parse_query_spec;
+
+const MAX_FILTERS: u64 = 12u64
+const MAX_SORTS: u64 = 4u64
+const DEFAULT_LIMIT: u64 = 50u64
+const MAX_LIMIT: u64 = 200u64
+const MAX_OFFSET: u64 = 1000000u64
+
+@derive(Eq, Show)
+pub struct PortError {
+    pub error_type: str
+    pub message: str
+}
+
+@derive(Eq, Show)
+pub struct QueryFilter {
+    pub field: str
+    pub op: str
+    pub value: str
+}
+
+@derive(Eq, Show)
+pub struct QuerySort {
+    pub field: str
+    pub dir: str
+}
+
+@derive(Eq, Show)
+pub struct QuerySpec {
+    pub dry_run: bool
+    pub filters: Vec<QueryFilter>
+    pub limit: u64
+    pub offset: u64
+    pub sorts: Vec<QuerySort>
+}
+
+fn value_err(msg: str) -> PortError { PortError { error_type: "ValueError", message: msg.clone() } }
+
+fn hex_val(ch: u8) -> i32 {
+    if ch >= '0' && ch <= '9' { return (ch - '0').to_i32() }
+    if ch >= 'A' && ch <= 'F' { return (ch - 'A').to_i32() + 10 }
+    if ch >= 'a' && ch <= 'f' { return (ch - 'a').to_i32() + 10 }
+    -1
+}
+
+fn percent_decode(raw: str) -> str fails { PortError } {
+    let b: [u8] = raw
+    let n = b.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let ch = b[i]
+        if ch == '+' {
+            out.push_byte(32u8)
+            i += 1u64
+        } else if ch == '%' {
+            if i + 2u64 >= n { fail value_err("invalid percent escape") }
+            let hi = hex_val(b[i + 1u64])
+            let lo = hex_val(b[i + 2u64])
+            if hi < 0 || lo < 0 { fail value_err("invalid percent escape") }
+            let val = (hi * 16 + lo).to_u8()
+            if val == 0u8 { fail value_err("nul byte not allowed") }
+            out.push_byte(val)
+            i += 3u64
+        } else {
+            if ch == 0u8 { fail value_err("nul byte not allowed") }
+            out.push_byte(ch)
+            i += 1u64
+        }
+    }
+    match (try out.to_str()) {
+        .Ok(s) => s,
+        .Err(_) => fail value_err("invalid utf-8 in query"),
+    }
+}
+
+fn is_reserved_sql(name: str) -> bool {
+    match name {
+        "select" | "from" | "where" | "drop" | "delete" | "insert" | "update" | "alter"
+        | "table" | "union" | "join" | "order" | "group" | "having" | "limit" | "offset" => true,
+        _ => false,
+    }
+}
+
+fn is_valid_ident(name: str) -> bool {
+    let n = name.len()
+    if n == 0u64 || n > 64u64 { return false }
+    let first = name.byte(0u64)
+    if first < 'a' || first > 'z' { return false }
+    let prev_us = false
+    for i: u64 in 0..n {
+        let c = name.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_') { return false }
+        if c == '_' && prev_us { return false }
+        prev_us = c == '_'
+    }
+    !is_reserved_sql(name)
+}
+
+fn is_allowed_op(op: str) -> bool {
+    match op {
+        "eq" | "ne" | "gt" | "gte" | "lt" | "lte" | "contains" => true,
+        _ => false,
+    }
+}
+
+// Saturates above `cap` so arbitrary-length Python digit strings never overflow u64.
+fn parse_uint_capped(raw: str, cap: u64) -> u64 fails { PortError } {
+    let n = raw.len()
+    if n == 0u64 { fail value_err("invalid integer") }
+    let acc: u64 = 0u64
+    let sat = cap + 1u64
+    for i: u64 in 0..n {
+        let c = raw.byte(i)
+        if c < '0' || c > '9' { fail value_err("invalid integer") }
+        if acc < sat {
+            acc = acc * 10u64 + (c - '0').to_u64()
+            if acc > sat { acc = sat }
+        }
+    }
+    acc
+}
+
+fn filter_gt(a: QueryFilter, b: QueryFilter) -> bool {
+    match a.field.cmp(b.field) {
+        .Greater => true,
+        .Less => false,
+        .Equal => match a.op.cmp(b.op) {
+            .Greater => true,
+            .Less => false,
+            .Equal => a.value.cmp(b.value) is .Greater,
+        },
+    }
+}
+
+fn sort_filters(mut items: Vec<QueryFilter>) {
+    let n = items.len()
+    if n < 2u64 { return }
+    for i: u64 in 1..n {
+        let j = i
+        while j > 0u64 && filter_gt(items[j - 1u64], items[j]) {
+            items.swap(j - 1u64, j)
+            j -= 1u64
+        }
+    }
+}
+
+fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    std.json.push_str_with(mut out, s, std.json.PutStrOptions { escape_del: false, escape_non_ascii: false })
+}
+
+pub fn parse_spec(query: str) -> QuerySpec fails { PortError } {
+    let q = if query.starts_with("?") { query[1..query.len()].clone() } else { query.clone() }
+    let limit = DEFAULT_LIMIT
+    let offset: u64 = 0u64
+    let dry_run = false
+    let filters = Vec.new<QueryFilter>()
+    let sorts = Vec.new<QuerySort>()
+
+    if !q.is_empty() {
+        let parts = q.split("&")
+        for i: u64 in 0..parts.len() {
+            let part = parts[i].clone()
+            if part.is_empty() { continue }
+            let eq = part.find("=") catch { NotFound => fail value_err("missing equals") }
+            let key = percent_decode(part[0..eq].clone())?
+            let val = percent_decode(part[eq + 1u64..part.len()].clone())?
+
+            if key == "limit" {
+                let p = parse_uint_capped(val, MAX_LIMIT)?
+                if p < 1u64 { fail value_err("limit must be positive") }
+                limit = if p > MAX_LIMIT { MAX_LIMIT } else { p }
+            } else if key == "offset" {
+                let p = parse_uint_capped(val, MAX_OFFSET)?
+                if p > MAX_OFFSET { fail value_err("offset too large") }
+                offset = p
+            } else if key == "dry_run" {
+                let low = std.text.ascii_lower_str(val)
+                if low == "1" || low == "true" { dry_run = true }
+                else if low == "0" || low == "false" { dry_run = false }
+                else { fail value_err("invalid dry_run") }
+            } else if key == "sort" {
+                if val.is_empty() { continue }
+                let terms = val.split(",")
+                for j: u64 in 0..terms.len() {
+                    let t = terms[j].clone()
+                    if t.is_empty() { continue }
+                    if sorts.len() >= MAX_SORTS { fail value_err("too many sorts") }
+                    let neg = t.starts_with("-")
+                    let field = if neg { t[1..t.len()].clone() } else { t }
+                    if !is_valid_ident(field) { fail value_err("invalid sort field") }
+                    sorts.push(QuerySort { field: move field, dir: if neg { "desc" } else { "asc" } })
+                }
+            } else {
+                if filters.len() >= MAX_FILTERS { fail value_err("too many filters") }
+                let field = ""
+                let op = "eq"
+                if (try key.find("__")) is .Ok(sep) {
+                    field = key[0..sep].clone()
+                    op = key[sep + 2u64..key.len()].clone()
+                } else {
+                    field = move key
+                }
+                if !is_valid_ident(field) { fail value_err("invalid filter field") }
+                if !is_allowed_op(op) { fail value_err("unknown operator") }
+                filters.push(QueryFilter { field: move field, op: move op, value: move val })
+            }
+        }
+    }
+    sort_filters(mut filters)
+    QuerySpec { dry_run: dry_run, filters: move filters, limit: limit, offset: offset, sorts: move sorts }
+}
+
+pub fn encode_spec(spec: QuerySpec) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str(if spec.dry_run { "{\"dry_run\":true,\"filters\":[" } else { "{\"dry_run\":false,\"filters\":[" })
+    for i: u64 in 0..spec.filters.len() {
+        if i > 0u64 { out.push_str(",") }
+        out.push_str("{\"field\":")
+        push_json_str(mut out, spec.filters[i].field)
+        out.push_str(",\"op\":")
+        push_json_str(mut out, spec.filters[i].op)
+        out.push_str(",\"value\":")
+        push_json_str(mut out, spec.filters[i].value)
+        out.push_str("}")
+    }
+    out.push_str("],\"limit\":")
+    out.push_u64(spec.limit)
+    out.push_str(",\"offset\":")
+    out.push_u64(spec.offset)
+    out.push_str(",\"sorts\":[")
+    for i: u64 in 0..spec.sorts.len() {
+        if i > 0u64 { out.push_str(",") }
+        out.push_str("{\"dir\":")
+        push_json_str(mut out, spec.sorts[i].dir)
+        out.push_str(",\"field\":")
+        push_json_str(mut out, spec.sorts[i].field)
+        out.push_str("}")
+    }
+    out.push_str("]}")
+    out.to_str() ?? "{}"
+}
+
+pub fn parse_query_spec(query: str) -> str fails { PortError } {
+    encode_spec(parse_spec(query)?)
+}
+
+/// Entrypoint invoked by the hash-locked `ffi_shim.blood` bridge.
+pub fn dispatch(fn_name: str, args_json: str) -> str fails { PortError } {
+    if fn_name == "parse_query_spec" { return port_parse_query_spec(args_json)? }
+    fail PortError { error_type: "UnknownFunction", message: "unknown function: $fn_name" }
+}
+
+/// Original signature: `parse_query_spec(query: str) -> str`
+fn port_parse_query_spec(args_json: str) -> str fails { PortError } {
+    match (try std.json.decode<Vec<str>>(args_json)) {
+        .Ok(xs) => {
+            if xs.len() != 1u64 { fail value_err("expected exactly 1 argument") }
+            let out = std.bytes.Bytes.new()
+            push_json_str(mut out, parse_query_spec(xs[0])?)
+            out.to_str() ?? "\"\""
+        },
+        .Err(_) => fail value_err("invalid arguments json"),
+    }
+}

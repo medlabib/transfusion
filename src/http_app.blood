@@ -1,0 +1,405 @@
+/// HTTP/1.1 server reusing http.parse_head and http.begin_response with linear bsqlite state.
+namespace dracula
+
+const MAX_IDEMPOTENCY_KEY_LEN: u64 = 128u64
+
+pub linear struct DraculaApp {
+    pub db: bsqlite.Database
+    pub cfg: DraculaConfig
+    pub seq: u64
+}
+
+pub fn DraculaApp.close(move app: DraculaApp) needs { std.sys.Fs } {
+    let DraculaApp { db, cfg: _, seq: _ } = app
+    bsqlite.Database.close(move db)
+}
+
+fn span_str(rx: [u8], s: std.bytes.Span) -> str {
+    let off = s.off.to_u64()
+    let end = off + s.len.to_u64()
+    if end > rx.len() { return "" }
+    std.text.from_utf8_slice(rx[off..end]) catch { _ => "" }
+}
+
+fn target_path_query(rx: [u8], head: http.RequestHead) -> (str, str) {
+    let off = head.target.off.to_u64()
+    let len = head.target.len.to_u64()
+    let plen = head.path_len.to_u64()
+    if off + len > rx.len() || plen > len { return ("", "") }
+    let path = std.text.from_utf8_slice(rx[off..off + plen]) catch { _ => "" }
+    let query = if plen + 1u64 < len && rx[off + plen] == '?' {
+        std.text.from_utf8_slice(rx[off + plen + 1u64..off + len]) catch { _ => "" }
+    } else {
+        ""
+    }
+    (move path, move query)
+}
+
+fn header_opt(rx: [u8], head: http.RequestHead, name: str) -> Option<str> {
+    match (try http.header(rx, head, name)) {
+        .Ok(v) => .Some(span_str(rx, v)),
+        .Err(_) => .None,
+    }
+}
+
+fn method_name(m: http.Method) -> str {
+    match m {
+        .Get => "GET",
+        .Head => "HEAD",
+        .Post => "POST",
+        .Put => "PUT",
+        .Delete => "DELETE",
+        .Patch => "PATCH",
+        .Options => "OPTIONS",
+        .Connect => "CONNECT",
+        .Trace => "TRACE",
+        .Query => "QUERY",
+    }
+}
+
+fn parse_item_id(path: str) -> Option<i64> {
+    let prefix = "/api/v1/items/"
+    if !path.starts_with(prefix) { return .None }
+    let raw = path[prefix.len()..path.len()].clone()
+    if raw.is_empty() || raw.contains("/") { return .None }
+    let n = std.num.parse_i64(raw) catch { _ => return .None }
+    if n > 0i64 { .Some(n) } else { .None }
+}
+
+// Reuses the blood-anything query_spec parser so mutation dry_run matches GET /items identically.
+fn parse_dry_run_flag(rx: [u8], head: http.RequestHead, query: str) -> Option<bool> {
+    let header_dry = false
+    if header_opt(rx, head, "X-Dracula-Dry-Run") is .Some(hv) {
+        let low = std.text.ascii_lower_str(hv.trim())
+        if low == "1" || low == "true" {
+            header_dry = true
+        } else if low == "0" || low == "false" {
+            header_dry = false
+        } else {
+            return .None
+        }
+    }
+    let query_dry = false
+    if !query.is_empty() {
+        let spec = ba.query_spec_py_parse_query_spec.parse_spec(query) catch { _ => return .None }
+        query_dry = spec.dry_run
+    }
+    .Some(header_dry || query_dry)
+}
+
+fn parse_audit_limit(query: str) -> Option<u64> {
+    let lim: u64 = 50u64
+    if query.is_empty() { return .Some(lim) }
+    let parts = query.split("&")
+    for i: u64 in 0..parts.len() {
+        let p = parts[i].clone()
+        if p.is_empty() { continue }
+        if p.starts_with("limit=") {
+            let v = std.num.parse_u64(p[6..p.len()].clone()) catch { _ => return .None }
+            if v == 0u64 || v > 200u64 { return .None }
+            lim = v
+        }
+    }
+    .Some(lim)
+}
+
+fn handle_mutation(
+    mut h: DraculaApp,
+    op: str,
+    item_id: i64,
+    m_str: str,
+    path: str,
+    query: str,
+    body_str: str,
+    rx: [u8],
+    head: http.RequestHead,
+    actor: str,
+    action: str,
+    request_id: str,
+    date: [u8],
+    close: bool,
+    mut tx: std.bytes.Bytes,
+) needs { std.sys.Fs, std.sys.Clock } {
+    let dry_run = match parse_dry_run_flag(rx, head, query) {
+        .Some(b) => b,
+        .None => {
+            write_json_response(mut tx, 400u16, error_envelope("invalid_dry_run", "invalid dry_run query or X-Dracula-Dry-Run header", "Use 1, true, 0, or false.", false, request_id), request_id, false, date, close)
+            return
+        },
+    }
+    let idem_key = ""
+    if header_opt(rx, head, "Idempotency-Key") is .Some(raw_k) {
+        let trimmed = raw_k.trim()
+        if trimmed.len() > MAX_IDEMPOTENCY_KEY_LEN {
+            write_json_response(mut tx, 400u16, error_envelope("invalid_idempotency_key", "Idempotency-Key exceeds ${MAX_IDEMPOTENCY_KEY_LEN} bytes", "Use a shorter unique key.", false, request_id), request_id, false, date, close)
+            return
+        }
+        idem_key = trimmed
+    }
+    let bhash = if !dry_run && !idem_key.is_empty() { body_sha256_hex(body_str) } else { "" }
+    if !dry_run && !idem_key.is_empty() {
+        let cached = match (try lookup_idempotency(mut h.db, idem_key, m_str, path, bhash)) {
+            .Ok(opt) => opt,
+            .Err(_) => {
+                write_json_response(mut tx, 500u16, error_envelope("db_error", "idempotency check failed", "Retry the request.", true, request_id), request_id, false, date, close)
+                return
+            },
+        }
+        if cached is .Some(c) {
+            if c.mismatch {
+                write_json_response(mut tx, 409u16, error_envelope("idempotency_conflict", "Idempotency-Key already used for a different method, path, or body", "Generate a fresh Idempotency-Key per distinct mutation.", false, request_id), request_id, false, date, close)
+                return
+            }
+            write_json_response(mut tx, c.status, c.body, request_id, true, date, close)
+            return
+        }
+    }
+    let r = run_item_tx(mut h.db, op, item_id, body_str, dry_run, actor, action, m_str, path, idem_key, bhash, request_id)
+    write_json_response(mut tx, r.status, r.body, request_id, false, date, close)
+}
+
+fn find_header_end_from(buf: [u8], from: u64) -> Option<u64> {
+    if buf.len() < 4u64 { return .None }
+    let limit = buf.len() - 3u64
+    let i = if from < limit { from } else { return .None }
+    while i < limit {
+        if buf[i] == '\r' && buf[i + 1u64] == '\n' && buf[i + 2u64] == '\r' && buf[i + 3u64] == '\n' {
+            return .Some(i + 4u64)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+fn send_all(fd: std.os.Fd, tx: std.bytes.Bytes) needs { std.sys.Net } fails { std.sys.IoError } {
+    let sent: u64 = 0u64
+    while sent < tx.len() {
+        let n = std.sys.Net.send_from(fd, tx, sent)?
+        if n == 0u64 { return }
+        sent += n
+    }
+}
+
+fn send_and_shutdown(fd: std.os.Fd, tx: std.bytes.Bytes) needs { std.sys.Net } {
+    let _ = try send_all(fd, tx)
+    let _ = try std.sys.Net.shutdown_write(fd)
+    // RFC 9112 §9.6 bounded linger drain so clients read 4xx/5xx instead of TCP RST.
+    let sink = std.bytes.Bytes.with_capacity(1024u64)
+    let drained: u64 = 0u64
+    while drained < 8192u64 {
+        sink.clear()
+        let n = std.sys.Net.recv_upto(fd, mut sink, 1024u64) catch { _ => 0u64 }
+        if n == 0u64 { break }
+        drained += n
+    }
+}
+
+fn check_request_head(cfg: DraculaConfig, head: http.RequestHead, rx: [u8], date: [u8], mut tx: std.bytes.Bytes) -> Option<str> {
+    let (path, _) = target_path_query(rx, head)
+    if is_public_path(path) { return .Some("public") }
+    let auth = check_bearer(cfg, header_opt(rx, head, "Authorization"))
+    if auth.ok { return .Some(auth.actor) }
+    let body = error_envelope(
+        "unauthorized",
+        "missing or invalid Bearer token",
+        "Send header 'Authorization: Bearer <DRACULA_API_KEY>'.",
+        false,
+        "req_auth",
+    )
+    write_json_response(mut tx, 401u16, body, "req_auth", false, date, true)
+    .None
+}
+
+fn handle_request(
+    mut h: DraculaApp,
+    head: http.RequestHead,
+    rx: [u8],
+    body_span: std.bytes.Span,
+    actor: str,
+    date: [u8],
+    close: bool,
+    mut tx: std.bytes.Bytes,
+) needs { std.sys.Fs, std.sys.Clock } {
+    h.seq += 1u64
+    let request_id = make_request_id(h.seq)
+    let (path, query) = target_path_query(rx, head)
+    let m = head.method
+    let m_str = method_name(m)
+    let body_str = span_str(rx, body_span)
+
+    if m is .Get && path == "/health" {
+        write_json_response(mut tx, 200u16, "{\"status\":\"ok\",\"service\":\"dracula\",\"version\":\"${VERSION}\"}", request_id, false, date, close)
+        return
+    }
+    if m is .Get && path == "/ready" {
+        let ver = current_schema_version(mut h.db) catch { _ => -1i64 }
+        if ver >= SCHEMA_VERSION {
+            write_json_response(mut tx, 200u16, "{\"status\":\"ready\",\"schema_version\":${ver}}", request_id, false, date, close)
+        } else {
+            write_json_response(mut tx, 503u16, error_envelope("not_ready", "schema version ${ver} behind ${SCHEMA_VERSION}", "Run 'dracula migrate'.", true, request_id), request_id, false, date, close)
+        }
+        return
+    }
+    if m is .Get && path == "/.well-known/agent.json" {
+        write_json_response(mut tx, 200u16, agent_manifest_json(), request_id, false, date, close)
+        return
+    }
+    if m is .Get && path == "/openapi.json" {
+        write_json_response(mut tx, 200u16, openapi_json(), request_id, false, date, close)
+        return
+    }
+    if m is .Get && path == "/api/v1/audit" {
+        let lim = match parse_audit_limit(query) {
+            .Some(n) => n,
+            .None => {
+                write_json_response(mut tx, 400u16, error_envelope("invalid_query", "limit must be an integer in 1..200", "Use ?limit=50.", false, request_id), request_id, false, date, close)
+                return
+            },
+        }
+        match (try list_audit_json(mut h.db, lim)) {
+            .Ok(body) => write_json_response(mut tx, 200u16, body, request_id, false, date, close),
+            .Err(_) => write_json_response(mut tx, 500u16, error_envelope("db_error", "audit query failed", "Retry.", true, request_id), request_id, false, date, close),
+        }
+        return
+    }
+    if m is .Get && path == "/api/v1/items" {
+        let header_dry = false
+        if header_opt(rx, head, "X-Dracula-Dry-Run") is .Some(hv) {
+            let low = std.text.ascii_lower_str(hv.trim())
+            if low == "1" || low == "true" { header_dry = true }
+            else if low != "0" && low != "false" {
+                write_json_response(mut tx, 400u16, error_envelope("invalid_dry_run", "invalid X-Dracula-Dry-Run header", "Use 1, true, 0, or false.", false, request_id), request_id, false, date, close)
+                return
+            }
+        }
+        let r = items_list(mut h.db, query, header_dry, request_id)
+        write_json_response(mut tx, r.status, r.body, request_id, false, date, close)
+        return
+    }
+    if m is .Post && path == "/api/v1/items" {
+        handle_mutation(mut h, "create", 0i64, m_str, path, query, body_str, rx, head, actor, "create_item", request_id, date, close, mut tx)
+        return
+    }
+    if parse_item_id(path) is .Some(item_id) {
+        if m is .Get {
+            let r = items_get(mut h.db, item_id, request_id)
+            write_json_response(mut tx, r.status, r.body, request_id, false, date, close)
+            return
+        }
+        if m is .Patch {
+            handle_mutation(mut h, "patch", item_id, m_str, path, query, body_str, rx, head, actor, "update_item", request_id, date, close, mut tx)
+            return
+        }
+        if m is .Delete {
+            handle_mutation(mut h, "delete", item_id, m_str, path, query, body_str, rx, head, actor, "delete_item", request_id, date, close, mut tx)
+            return
+        }
+        write_json_response(mut tx, 405u16, error_envelope("method_not_allowed", "method ${m_str} not allowed on ${path}", "Use GET, PATCH, or DELETE.", false, request_id), request_id, false, date, close)
+        return
+    }
+    if m is .Post && path == "/mcp" {
+        match handle_mcp_jsonrpc(mut h.db, body_str, actor, request_id) {
+            .Some(rpc_body) => write_json_response(mut tx, 200u16, rpc_body, request_id, false, date, close),
+            .None => write_empty_response(mut tx, 202u16, request_id, date, close),
+        }
+        return
+    }
+    write_json_response(mut tx, 404u16, error_envelope("not_found", "no route for ${m_str} ${path}", "Inspect GET /.well-known/agent.json or GET /openapi.json.", false, request_id), request_id, false, date, close)
+}
+
+fn serve_conn(fd: std.os.Fd, mut app: DraculaApp, max_body: u64, mut dates: http.DateCache) needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    let rx = std.bytes.Bytes.with_capacity(4096u64)
+    let tx = std.bytes.Bytes.with_capacity(4096u64)
+    let max_head: u64 = 16384u64
+    let limits = http.ConnLimits { max_head: max_head, max_headers: 64u64, max_body: max_body }
+    while true {
+        let head_end: u64 = 0u64
+        let scan_from: u64 = 0u64
+        let closed = false
+        while true {
+            if find_header_end_from(rx.view_of(), scan_from) is .Some(end_pos) {
+                head_end = end_pos
+                break
+            }
+            if rx.len() > 3u64 { scan_from = rx.len() - 3u64 }
+            if rx.len() >= max_head {
+                let date = dates.header(std.sys.Clock.wall())
+                tx.clear()
+                write_json_response(mut tx, 431u16, error_envelope("header_too_large", "request headers exceed 16 KiB", "Reduce header size.", false, "req_head"), "req_head", false, date, true)
+                send_and_shutdown(fd, tx)
+                return
+            }
+            let budget = max_head - rx.len()
+            let want = if budget > 4096u64 { 4096u64 } else { budget }
+            let n = std.sys.Net.recv_upto(fd, mut rx, want) catch { _ => 0u64 }
+            if n == 0u64 {
+                closed = true
+                break
+            }
+        }
+        if closed { return }
+        let date = dates.header(std.sys.Clock.wall())
+        let head = http.parse_head(rx.view_of(), head_end, limits) catch {
+            http.Rejected { status, .. } => {
+                tx.clear()
+                write_json_response(mut tx, status, error_envelope("bad_request", "malformed or oversized HTTP/1.1 request", "Check request line and headers.", false, "req_bad"), "req_bad", false, date, true)
+                send_and_shutdown(fd, tx)
+                return
+            },
+        }
+        tx.clear()
+        let actor = match check_request_head(app.cfg, head, rx.view_of(), date, mut tx) {
+            .Some(a) => a,
+            .None => {
+                send_and_shutdown(fd, tx)
+                return
+            },
+        }
+        // shortcut: reject chunked request bodies in pre-alpha; send Content-Length, upgrade to http.Conn streaming decoder when needed.
+        if head.chunked {
+            write_json_response(mut tx, 501u16, error_envelope("chunked_unsupported", "Transfer-Encoding: chunked not supported in pre-alpha", "Send a Content-Length header.", false, "req_chunk"), "req_chunk", false, date, true)
+            send_and_shutdown(fd, tx)
+            return
+        }
+        if head.content_length > max_body {
+            write_json_response(mut tx, 413u16, error_envelope("payload_too_large", "body exceeds ${max_body} bytes", "Reduce request body size.", false, "req_size"), "req_size", false, date, true)
+            send_and_shutdown(fd, tx)
+            return
+        }
+        let need = head_end + head.content_length
+        while rx.len() < need {
+            let rem = need - rx.len()
+            let want = if rem > 65536u64 { 65536u64 } else { rem }
+            let n = std.sys.Net.recv_upto(fd, mut rx, want) catch { _ => 0u64 }
+            if n == 0u64 { return }
+        }
+        let body_span = std.bytes.Span { off: head_end.to_u32(), len: head.content_length.to_u32() }
+        let close = !head.keep_alive
+        handle_request(mut app, head, rx.view_of(), body_span, actor, date, close, mut tx)
+        if (try send_all(fd, tx)) is .Err(_) { return }
+        if close { return }
+        if rx.len() == need {
+            rx.clear()
+        } else {
+            let rest = rx.view_of()[need..rx.len()].to_vec()
+            rx.clear()
+            rx.push_bytes(rest.view_of())
+        }
+    }
+}
+
+/// Serves Dracula HTTP/1.1 requests with direct linear ownership of bsqlite.Database.
+/// shortcut: single-threaded blocking loop without SO_RCVTIMEO in pre-alpha (std.sys.Net omits socket timeout opts without ffi); place behind a reverse proxy for untrusted networks.
+pub fn serve_dracula(listener: std.os.Fd, mut app: DraculaApp, max_body: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    let safe_max_body = if max_body > std.u32.MAX.to_u64() { std.u32.MAX.to_u64() } else { max_body }
+    let dates = http.DateCache.new()
+    while true {
+        match (try std.sys.Net.accept(listener)) {
+            .Ok(conn) => {
+                serve_conn(conn, mut app, safe_max_body, mut dates)
+                std.sys.Net.close_quiet(move conn)
+            },
+            .Err(_) => continue,
+        }
+    }
+}

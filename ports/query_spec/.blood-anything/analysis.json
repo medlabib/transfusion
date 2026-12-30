@@ -1,0 +1,70 @@
+{
+  "schema_version": 1,
+  "project_root": "/home/antigravity/dracula/ports/query_spec",
+  "lang": "python",
+  "profiled": false,
+  "profile_command": null,
+  "units": [
+    {
+      "unit_id": "query_spec.py::parse_query_spec",
+      "slug": "query_spec_py_parse_query_spec",
+      "lang": "python",
+      "file": "query_spec.py",
+      "symbol": "parse_query_spec",
+      "start_line": 109,
+      "end_line": 191,
+      "loc": 83,
+      "suitability": "pure",
+      "reasons": [],
+      "detected_effects": [],
+      "internal_callees": [
+        "ValueError",
+        "_is_valid_ident",
+        "_parse_uint",
+        "_percent_decode",
+        "filters.append",
+        "filters.sort",
+        "json.dumps",
+        "key.find",
+        "len",
+        "part.find",
+        "q.split",
+        "query.startswith",
+        "raw_term.startswith",
+        "sorts.append",
+        "val.lower",
+        "val.split"
+      ],
+      "external_imports": [
+        "import json"
+      ],
+      "loop_depth": 2,
+      "excl_ns": 0,
+      "call_count": 0,
+      "batch_recommended": false,
+      "score": 132.8,
+      "recommended_target": "native",
+      "functions": [
+        {
+          "name": "parse_query_spec",
+          "start_line": 109,
+          "end_line": 191,
+          "params": [
+            {
+              "name": "query",
+              "source_type": "str",
+              "blood_type": "str"
+            }
+          ],
+          "return_source_type": "str",
+          "return_blood_type": "str",
+          "is_async": false,
+          "is_method": false,
+          "class_name": null,
+          "detected_effects": [],
+          "can_throw": true
+        }
+      ]
+    }
+  ]
+}

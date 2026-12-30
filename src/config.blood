@@ -1,0 +1,72 @@
+/// Settings loaded from defaults, dracula.toml, .env, and DRACULA_* env vars.
+namespace dracula
+
+@derive(Eq, Show)
+pub struct DraculaConfig {
+    pub host: str
+    pub port: u16
+    pub db_path: str
+    pub api_key: str
+    pub require_auth: bool
+}
+
+fn parse_bool(raw: str, fallback: bool) -> bool {
+    let low = std.text.ascii_lower_str(raw.trim())
+    if low == "true" || low == "1" || low == "yes" { return true }
+    if low == "false" || low == "0" || low == "no" { return false }
+    fallback
+}
+
+fn snap_opt(snap: config.Snapshot, key: str) -> Option<str> {
+    match (try snap.get<str>(key)) {
+        .Ok(opt) => opt,
+        .Err(_) => .None,
+    }
+}
+
+// with_env_prefixed stores keys with exact casing (UPPERCASE), while dracula.toml uses lowercase.
+// Check uppercase first so DRACULA_* env vars always override .env, dracula.toml, and defaults.
+fn snap_env_or_key(snap: config.Snapshot, env_key: str, lower_key: str, fallback: str) -> str {
+    if snap_opt(snap, env_key) is .Some(v) { return v }
+    if snap_opt(snap, lower_key) is .Some(v) { return v }
+    fallback.clone()
+}
+
+pub fn load_config() -> DraculaConfig needs { std.sys.Env, std.sys.Fs } fails { config.Error } {
+    let ldr = config.Loader.new()
+        .with_defaults([
+            ("host", "127.0.0.1"),
+            ("port", "8000"),
+            ("db_path", "dracula.db"),
+            ("require_auth", "true"),
+            ("api_key", ""),
+        ])
+        .with_toml_file("dracula.toml", true)
+        .with_dotenv_file(".env", true)
+        .with_env_prefixed("DRACULA_", ["HOST", "PORT", "DB_PATH", "REQUIRE_AUTH", "API_KEY"])
+    let snap = ldr.finish()?
+    let host = snap_env_or_key(snap, "HOST", "host", "127.0.0.1")
+    let port_raw = snap_env_or_key(snap, "PORT", "port", "8000")
+    let port_u64 = std.num.parse_u64(port_raw.trim()) catch {
+        _ => {
+            let err = config.Error.new()
+            err.push(config.Issue.invalid_value("port", "0..65535", port_raw, .None, false))
+            fail err
+        },
+    }
+    if port_u64 > 65535u64 {
+        let err = config.Error.new()
+        err.push(config.Issue.invalid_value("port", "0..65535", port_raw, .None, false))
+        fail err
+    }
+    let db_path = snap_env_or_key(snap, "DB_PATH", "db_path", "dracula.db")
+    let api_key = snap_env_or_key(snap, "API_KEY", "api_key", "").trim()
+    let req_auth_raw = snap_env_or_key(snap, "REQUIRE_AUTH", "require_auth", "true")
+    DraculaConfig {
+        host: move host,
+        port: port_u64.to_u16(),
+        db_path: move db_path,
+        api_key: move api_key,
+        require_auth: parse_bool(req_auth_raw, true),
+    }
+}

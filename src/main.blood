@@ -1,0 +1,272 @@
+/// Dracula CLI entrypoint: serve, migrate, check, routes, mcp --stdio, doctor.
+namespace dracula
+
+const MAX_STDIO_LINE_BYTES: u64 = 1048576u64
+
+fn collect_args() -> Vec<str> needs { std.sys.Env } {
+    let args = Vec.new<str>()
+    let i: u64 = 0u64
+    while true {
+        match std.sys.Env.arg(i) {
+            .Some(a) => {
+                args.push(move a)
+                i += 1u64
+            },
+            .None => break,
+        }
+    }
+    args
+}
+
+fn println_out(s: str) needs { std.sys.Stdio } {
+    let line = "${s}\n"
+    let b: [u8] = line
+    let _ = try std.sys.Stdio.write_out(b)
+}
+
+fn apply_cli_overrides(mut cfg: DraculaConfig, args: [str]) -> Result<bool, str> {
+    let stdio_flag = false
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--dev" {
+            cfg.require_auth = false
+            i += 1u64
+        } else if a == "--stdio" {
+            stdio_flag = true
+            i += 1u64
+        } else if a == "--host" {
+            if i + 1u64 >= args.len() { return .Err("--host requires a value") }
+            cfg.host = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--port" {
+            if i + 1u64 >= args.len() { return .Err("--port requires a value") }
+            let p = std.num.parse_u64(args[i + 1u64]) catch { _ => return .Err("invalid --port value") }
+            if p > 65535u64 { return .Err("--port must be in 0..65535") }
+            cfg.port = p.to_u16()
+            i += 2u64
+        } else if a == "--db" {
+            if i + 1u64 >= args.len() { return .Err("--db requires a value") }
+            cfg.db_path = args[i + 1u64].clone()
+            i += 2u64
+        } else {
+            return .Err("unknown flag: ${a}")
+        }
+    }
+    .Ok(stdio_flag)
+}
+
+fn find_byte(bs: [u8], target: u8) -> Option<u64> {
+    for i: u64 in 0..bs.len() {
+        if bs[i] == target { return .Some(i) }
+    }
+    .None
+}
+
+fn handle_stdio_line(mut db: bsqlite.Database, raw: [u8], mut seq: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if raw.len() > MAX_STDIO_LINE_BYTES {
+        println_out("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"line exceeds 1 MiB limit\"}}")
+        return
+    }
+    let line = std.text.from_utf8_slice(raw) catch {
+        _ => {
+            println_out("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"invalid utf-8\"}}")
+            return
+        },
+    }
+    let trimmed = line.trim()
+    if trimmed.is_empty() { return }
+    seq += 1u64
+    let req_id = make_request_id(seq)
+    if handle_mcp_jsonrpc(mut db, trimmed, "stdio", req_id) is .Some(reply) {
+        println_out(reply)
+    }
+}
+
+fn run_mcp_stdio(mut db: bsqlite.Database) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let chunk = std.bytes.Bytes.new()
+    let pending = std.bytes.Bytes.new()
+    let seq: u64 = 0u64
+    let dropping_long = false
+    while true {
+        chunk.clear()
+        let n = std.sys.Stdio.read_in(mut chunk) catch { _ => 0u64 }
+        if n == 0u64 { break }
+        pending.push_bytes(chunk.view_of())
+        while find_byte(pending.view_of(), '\n') is .Some(nl) {
+            let line = pending.view_of()[0..nl].to_vec()
+            let rest = pending.view_of()[nl + 1u64..pending.len()].to_vec()
+            pending.clear()
+            pending.push_bytes(rest.view_of())
+            if dropping_long {
+                dropping_long = false
+                println_out("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"line exceeds 1 MiB limit\"}}")
+            } else {
+                handle_stdio_line(mut db, line.view_of(), mut seq)
+            }
+        }
+        if pending.len() > MAX_STDIO_LINE_BYTES {
+            pending.clear()
+            dropping_long = true
+        }
+    }
+    if dropping_long {
+        println_out("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"line exceeds 1 MiB limit\"}}")
+    } else if !pending.is_empty() {
+        handle_stdio_line(mut db, pending.view_of(), mut seq)
+    }
+}
+
+fn usage() -> str {
+    "dracula ${VERSION} — agent-first backend in Blood\n\nCommands:\n  serve [--host H] [--port P] [--db PATH] [--dev]\n  migrate [--db PATH]\n  check [--db PATH]\n  routes\n  mcp --stdio [--db PATH]\n  doctor\n"
+}
+
+fn fail_exit(msg: str) needs { std.sys.Stdio, std.sys.Process } {
+    std.sys.Stdio.eprintln("error: ${msg}")
+    std.sys.Process.exit(1u8)
+}
+
+pub fn main() {
+    provide { std.sys.Host } {
+        let args = collect_args()
+        if args.len() == 0u64 {
+            let _ = try std.sys.Stdio.write_out(usage())
+            return
+        }
+        let cmd = args[0].clone()
+        if cmd == "help" || cmd == "--help" || cmd == "-h" {
+            let _ = try std.sys.Stdio.write_out(usage())
+            return
+        }
+        let cfg = load_config() catch {
+            _ => {
+                fail_exit("failed to load configuration (check dracula.toml / .env / DRACULA_PORT)")
+                return
+            },
+        }
+        let stdio_flag = match apply_cli_overrides(mut cfg, args.view_of()) {
+            .Ok(f) => f,
+            .Err(msg) => {
+                fail_exit(msg)
+                return
+            },
+        }
+
+        match cmd {
+            "routes" => {
+                let _ = try std.sys.Stdio.write_out(routes_table())
+            },
+            "doctor" => {
+                let db_status = match (try open_db(cfg.db_path)) {
+                    .Ok(db) => {
+                        let ver = current_schema_version(mut db) catch { _ => -1i64 }
+                        bsqlite.Database.close(move db)
+                        if ver >= 0i64 { "ok (schema_version=${ver})" } else { "error" }
+                    },
+                    .Err(_) => "error",
+                }
+                let auth_mode = if !cfg.require_auth {
+                    "disabled (--dev)"
+                } else if cfg.api_key.is_empty() {
+                    "missing DRACULA_API_KEY"
+                } else {
+                    "bearer (configured)"
+                }
+                println_out("dracula:     ${VERSION}")
+                println_out("host:        ${cfg.host}:${cfg.port}")
+                println_out("db:          ${cfg.db_path} -> ${db_status}")
+                println_out("auth:        ${auth_mode}")
+                println_out("query_spec:  ported via medlabib/bloodanything (gate=PASS, verify.spec=not_run)")
+            },
+            "migrate" => {
+                match (try open_db(cfg.db_path)) {
+                    .Ok(db) => {
+                        let ok = match (try migrate(mut db)) {
+                            .Ok(n) => {
+                                println_out("migrated: ${n} applied (schema_version=${SCHEMA_VERSION})")
+                                true
+                            },
+                            .Err(_) => false,
+                        }
+                        bsqlite.Database.close(move db)
+                        if !ok { fail_exit("migration failed") }
+                    },
+                    .Err(_) => fail_exit("could not open database ${cfg.db_path}"),
+                }
+            },
+            "check" => {
+                match (try open_db(cfg.db_path)) {
+                    .Ok(db) => {
+                        let ver = current_schema_version(mut db) catch { _ => -1i64 }
+                        bsqlite.Database.close(move db)
+                        if ver >= SCHEMA_VERSION {
+                            println_out("check: ok (db=${cfg.db_path}, schema_version=${ver})")
+                        } else {
+                            fail_exit("schema_version=${ver}, expected >= ${SCHEMA_VERSION} (run 'dracula migrate')")
+                        }
+                    },
+                    .Err(_) => fail_exit("could not open database ${cfg.db_path}"),
+                }
+            },
+            "mcp" => {
+                if !stdio_flag {
+                    fail_exit("mcp requires --stdio (or use POST /mcp while running 'dracula serve')")
+                }
+                match (try open_db(cfg.db_path)) {
+                    .Ok(db) => {
+                        if (try migrate(mut db)) is .Err(_) {
+                            bsqlite.Database.close(move db)
+                            fail_exit("migration failed")
+                            return
+                        }
+                        run_mcp_stdio(mut db)
+                        bsqlite.Database.close(move db)
+                    },
+                    .Err(_) => fail_exit("could not open database ${cfg.db_path}"),
+                }
+            },
+            "serve" => {
+                if cfg.require_auth && cfg.api_key.is_empty() {
+                    fail_exit("DRACULA_API_KEY is required when require_auth=true (pass --dev for local unauthenticated mode)")
+                }
+                if !cfg.require_auth {
+                    std.sys.Stdio.eprintln("warning: auth disabled (--dev / require_auth=false)")
+                }
+                let addr = parse_ipv4(cfg.host) catch {
+                    _ => {
+                        fail_exit("invalid IPv4 host '${cfg.host}'")
+                        return
+                    },
+                }
+                match (try open_db(cfg.db_path)) {
+                    .Ok(db) => {
+                        if (try migrate(mut db)) is .Err(_) {
+                            bsqlite.Database.close(move db)
+                            fail_exit("migration failed")
+                            return
+                        }
+                        let listener = match (try http.listen_on(addr, cfg.port)) {
+                            .Ok(fd) => fd,
+                            .Err(_) => {
+                                bsqlite.Database.close(move db)
+                                fail_exit("failed to bind ${cfg.host}:${cfg.port}")
+                                return
+                            },
+                        }
+                        defer std.sys.Net.close_quiet(move listener)
+                        let actual_port = std.sys.Net.local_port(listener) catch { _ => cfg.port }
+                        std.sys.Stdio.eprintln("dracula ${VERSION} listening on http://${cfg.host}:${actual_port} (db=${cfg.db_path})")
+                        let app = DraculaApp { db: move db, cfg: move cfg, seq: 0u64 }
+                        defer DraculaApp.close(move app)
+                        serve_dracula(listener, mut app, 1048576u64)
+                    },
+                    .Err(_) => fail_exit("could not open database ${cfg.db_path}"),
+                }
+            },
+            _ => {
+                std.sys.Stdio.eprintln(usage())
+                fail_exit("unknown command: ${cmd}")
+            },
+        }
+    }
+}

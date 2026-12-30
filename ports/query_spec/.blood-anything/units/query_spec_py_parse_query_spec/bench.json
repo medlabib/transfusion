@@ -1,0 +1,21 @@
+{
+  "unit_slug": "query_spec_py_parse_query_spec",
+  "target": "native",
+  "samples": 12,
+  "iters": 100,
+  "legacy_p50_us": 8.0,
+  "legacy_p95_us": 9.0,
+  "legacy_p99_us": 9.0,
+  "blood_p50_us": 1.0,
+  "blood_p95_us": 1.0,
+  "blood_p99_us": 1.0,
+  "speedup_p50": 8.0,
+  "legacy_ratio_10x": 9.510043706522229,
+  "blood_ratio_10x": 11.24245514293497,
+  "linearity_ok": true,
+  "peak_rss_kb_legacy": 0,
+  "peak_rss_kb_blood": 0,
+  "wasm_raw_bytes": null,
+  "wasm_gzip_bytes": null,
+  "verdict": "ship (8.00x faster)"
+}

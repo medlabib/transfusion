@@ -1,0 +1,34 @@
+{
+  "unit_id": "query_spec.py::parse_query_spec",
+  "slug": "query_spec_py_parse_query_spec",
+  "lang": "python",
+  "source_file": "query_spec.py",
+  "symbol": "parse_query_spec",
+  "target": "native",
+  "functions": [
+    {
+      "name": "parse_query_spec",
+      "start_line": 109,
+      "end_line": 191,
+      "params": [
+        {
+          "name": "query",
+          "source_type": "str",
+          "blood_type": "str"
+        }
+      ],
+      "return_source_type": "str",
+      "return_blood_type": "str",
+      "is_async": false,
+      "is_method": false,
+      "class_name": null,
+      "detected_effects": [],
+      "can_throw": true
+    }
+  ],
+  "detected_effects": [],
+  "legacy_loc": 83,
+  "bridge_artifact": "blood/query_spec_py_parse_query_spec/libba_query_spec_py_parse_query_spec.so",
+  "wrapper_file": "blood/query_spec_py_parse_query_spec/ba_query_spec_py_parse_query_spec_wrapper.py",
+  "is_stateful": false
+}
