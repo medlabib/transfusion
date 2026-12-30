@@ -1,0 +1,235 @@
+/// Projects model CRUD (parent relation for items.project_id FK) using orm.blood QuerySet.
+namespace dracula
+
+@derive(std.Json)
+pub struct CreateProjectInput {
+    pub name: str
+    pub slug: str
+    pub description: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct PatchProjectInput {
+    pub name: Option<str> = .None
+    pub description: Option<str> = .None
+}
+
+pub fn is_valid_slug(slug: str) -> bool {
+    let n = slug.len()
+    if n == 0u64 || n > 64u64 { return false }
+    for i: u64 in 0..n {
+        let c = slug.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+fn push_project_row(mut out: std.bytes.Bytes, row: view bsqlite.OutRow) {
+    out.push_str("{\"id\":")
+    out.push_i64(cell_i64(row, 0u64))
+    out.push_str(",\"name\":")
+    push_json_str(mut out, cell_str(row, 1u64))
+    out.push_str(",\"slug\":")
+    push_json_str(mut out, cell_str(row, 2u64))
+    out.push_str(",\"description\":")
+    push_json_str(mut out, cell_str(row, 3u64))
+    out.push_str(",\"created_at\":")
+    out.push_i64(cell_i64(row, 4u64))
+    out.push_str(",\"updated_at\":")
+    out.push_i64(cell_i64(row, 5u64))
+    out.push_str("}")
+}
+
+pub fn projects_list(mut db: bsqlite.Database, raw_query: str, dry_run_header: bool, request_id: str) -> ModelReply needs { std.sys.Fs } {
+    let spec = ba.query_spec_py_parse_query_spec.parse_spec(raw_query) catch {
+        ba.query_spec_py_parse_query_spec.PortError { message, .. } => {
+            return ModelReply { status: 400u16, body: error_envelope("invalid_query", message, "Filter by id, name, slug, description.", false, request_id), target_id: "" }
+        },
+    }
+    let dry_run = spec.dry_run || dry_run_header
+    let limit = spec.limit
+    let offset = spec.offset
+    let qs = match QuerySet.for_model(projects_model()).apply_spec(spec) {
+        .Ok(q) => move q,
+        .Err(msg) => return ModelReply { status: 400u16, body: error_envelope("unknown_field", msg, "Allowed fields: id, name, slug, description, created_at, updated_at.", false, request_id), target_id: "" },
+    }
+    let plan = match qs.to_select_sql(["id", "name", "slug", "description", "created_at", "updated_at"]) {
+        .Ok(p) => move p,
+        .Err(msg) => return ModelReply { status: 400u16, body: error_envelope("invalid_query", msg, "Check filter values.", false, request_id), target_id: "" },
+    }
+    if dry_run {
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"dry_run\":true,\"sql\":")
+        push_json_str(mut out, plan.sql)
+        out.push_str(",\"param_count\":")
+        out.push_u64(plan.params.len())
+        out.push_str("}")
+        return ModelReply { status: 200u16, body: out.to_str() ?? "{}", target_id: "" }
+    }
+    let rs = db.query_params(plan.sql, plan.params.view_of()) catch {
+        _ => return ModelReply { status: 500u16, body: error_envelope("db_error", "project query failed", "Retry.", true, request_id), target_id: "" },
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"projects\":[")
+    for i: u64 in 0..rs.len() {
+        if i > 0u64 { out.push_str(",") }
+        if rs.get(i) is .Some(row) { push_project_row(mut out, row) }
+    }
+    out.push_str("],\"count\":")
+    out.push_u64(rs.len())
+    out.push_str(",\"limit\":")
+    out.push_u64(limit)
+    out.push_str(",\"offset\":")
+    out.push_u64(offset)
+    out.push_str("}")
+    ModelReply { status: 200u16, body: out.to_str() ?? "{}", target_id: "" }
+}
+
+pub fn projects_get(mut db: bsqlite.Database, id: i64, request_id: str) -> ModelReply needs { std.sys.Fs } {
+    let rs = db.query_params("SELECT id, name, slug, description, created_at, updated_at FROM projects WHERE id = ?", [.Int(id)]) catch {
+        _ => return ModelReply { status: 500u16, body: error_envelope("db_error", "lookup failed", "Retry.", true, request_id), target_id: "${id}" },
+    }
+    if rs.get(0u64) is .Some(row) {
+        let out = std.bytes.Bytes.new()
+        push_project_row(mut out, row)
+        ModelReply { status: 200u16, body: out.to_str() ?? "{}", target_id: "${id}" }
+    } else {
+        ModelReply { status: 404u16, body: error_envelope("not_found", "project ${id} not found", "Check project id.", false, request_id), target_id: "${id}" }
+    }
+}
+
+pub fn projects_create(mut db: bsqlite.Database, body_json: str, dry_run: bool, request_id: str) -> ModelReply needs { std.sys.Fs, std.sys.Clock } {
+    let input = std.json.decode<CreateProjectInput>(body_json) catch {
+        _ => return ModelReply { status: 400u16, body: error_envelope("invalid_json", "could not decode CreateProjectInput", "Provide name, slug ([a-z0-9-]), optional description.", false, request_id), target_id: "" },
+    }
+    let name = input.name.trim()
+    let slug = std.text.ascii_lower_str(input.slug.trim())
+    let desc = input.description ?? ""
+    if name.is_empty() || name.len() > 120u64 {
+        return ModelReply { status: 400u16, body: error_envelope("validation_error", "name must be 1..120 bytes", "Provide a project name.", false, request_id), target_id: "" }
+    }
+    if !is_valid_slug(slug) {
+        return ModelReply { status: 400u16, body: error_envelope("validation_error", "slug must match [a-z0-9-]{1,64}", "Use lowercase letters, digits, and hyphens.", false, request_id), target_id: "" }
+    }
+    if desc.len() > 4096u64 {
+        return ModelReply { status: 400u16, body: error_envelope("validation_error", "description exceeds 4096 bytes", "Shorten description.", false, request_id), target_id: "" }
+    }
+    if dry_run {
+        return ModelReply { status: 200u16, body: "{\"dry_run\":true,\"action\":\"create_project\",\"slug\":${json_quote(slug)}}", target_id: "dry_run" }
+    }
+    let now = unix_now_s()
+    let rs = db.returning_params(
+        "INSERT INTO projects (name, slug, description, created_at, updated_at) VALUES (?, ?, ?, ?, ?) RETURNING id, name, slug, description, created_at, updated_at",
+        [.Text(std.bytes.of_str(name)), .Text(std.bytes.of_str(slug)), .Text(std.bytes.of_str(desc)), .Int(now), .Int(now)],
+    ) catch {
+        bsqlite.Error.Constraint => return ModelReply { status: 409u16, body: error_envelope("conflict", "project slug '${slug}' already exists", "Pick a unique slug.", false, request_id), target_id: "" },
+        _ => return ModelReply { status: 500u16, body: error_envelope("db_error", "insert failed", "Retry.", true, request_id), target_id: "" },
+    }
+    if rs.get(0u64) is .Some(row) {
+        let tid = "${cell_i64(row, 0u64)}"
+        let out = std.bytes.Bytes.new()
+        push_project_row(mut out, row)
+        ModelReply { status: 201u16, body: out.to_str() ?? "{}", target_id: move tid }
+    } else {
+        ModelReply { status: 500u16, body: error_envelope("db_error", "insert returned no row", "Retry.", true, request_id), target_id: "" }
+    }
+}
+
+pub fn projects_patch(mut db: bsqlite.Database, id: i64, body_json: str, dry_run: bool, request_id: str) -> ModelReply needs { std.sys.Fs, std.sys.Clock } {
+    let input = std.json.decode<PatchProjectInput>(body_json) catch {
+        _ => return ModelReply { status: 400u16, body: error_envelope("invalid_json", "could not decode PatchProjectInput", "Provide optional name, description.", false, request_id), target_id: "${id}" },
+    }
+    let existing = db.query_params("SELECT id, name, slug, description, created_at, updated_at FROM projects WHERE id = ?", [.Int(id)]) catch {
+        _ => return ModelReply { status: 500u16, body: error_envelope("db_error", "lookup failed", "Retry.", true, request_id), target_id: "${id}" },
+    }
+    let .Some(cur) = existing.get(0u64) else {
+        return ModelReply { status: 404u16, body: error_envelope("not_found", "project ${id} not found", "Check project id.", false, request_id), target_id: "${id}" }
+    }
+    let name = match input.name { .Some(n) => n.trim(), .None => cell_str(cur, 1u64) }
+    let desc = match input.description { .Some(d) => d, .None => cell_str(cur, 3u64) }
+    if name.is_empty() || name.len() > 120u64 || desc.len() > 4096u64 {
+        return ModelReply { status: 400u16, body: error_envelope("validation_error", "invalid name or description length", "name: 1..120, description: <=4096.", false, request_id), target_id: "${id}" }
+    }
+    if dry_run {
+        return ModelReply { status: 200u16, body: "{\"dry_run\":true,\"action\":\"update_project\",\"id\":${id}}", target_id: "${id}" }
+    }
+    let now = unix_now_s()
+    let rs = db.returning_params(
+        "UPDATE projects SET name = ?, description = ?, updated_at = ? WHERE id = ? RETURNING id, name, slug, description, created_at, updated_at",
+        [.Text(std.bytes.of_str(name)), .Text(std.bytes.of_str(desc)), .Int(now), .Int(id)],
+    ) catch {
+        _ => return ModelReply { status: 500u16, body: error_envelope("db_error", "update failed", "Retry.", true, request_id), target_id: "${id}" },
+    }
+    if rs.get(0u64) is .Some(row) {
+        let out = std.bytes.Bytes.new()
+        push_project_row(mut out, row)
+        ModelReply { status: 200u16, body: out.to_str() ?? "{}", target_id: "${id}" }
+    } else {
+        ModelReply { status: 404u16, body: error_envelope("not_found", "project ${id} not found", "Check id.", false, request_id), target_id: "${id}" }
+    }
+}
+
+pub fn projects_delete(mut db: bsqlite.Database, id: i64, dry_run: bool, request_id: str) -> ModelReply needs { std.sys.Fs } {
+    if dry_run {
+        let rs = db.query_params("SELECT id FROM projects WHERE id = ?", [.Int(id)]) catch {
+            _ => return ModelReply { status: 500u16, body: error_envelope("db_error", "lookup failed", "Retry.", true, request_id), target_id: "${id}" },
+        }
+        if rs.is_empty() {
+            return ModelReply { status: 404u16, body: error_envelope("not_found", "project ${id} not found", "Check id.", false, request_id), target_id: "${id}" }
+        }
+        return ModelReply { status: 200u16, body: "{\"dry_run\":true,\"action\":\"delete_project\",\"would_delete_id\":${id}}", target_id: "${id}" }
+    }
+    let ch = db.exec_params("DELETE FROM projects WHERE id = ?", [.Int(id)]) catch {
+        _ => return ModelReply { status: 500u16, body: error_envelope("db_error", "delete failed", "Retry.", true, request_id), target_id: "${id}" },
+    }
+    if ch == 0i64 {
+        return ModelReply { status: 404u16, body: error_envelope("not_found", "project ${id} not found", "Check id.", false, request_id), target_id: "${id}" }
+    }
+    ModelReply { status: 200u16, body: "{\"deleted\":true,\"id\":${id}}", target_id: "${id}" }
+}
+
+pub fn run_resource_tx(
+    mut db: bsqlite.Database,
+    resource: str,
+    op: str,
+    item_id: i64,
+    body_json: str,
+    dry_run: bool,
+    actor: str,
+    action: str,
+    req_method: str,
+    path: str,
+    idem_key: str,
+    body_hash: str,
+    request_id: str,
+) -> ModelReply needs { std.sys.Fs, std.sys.Clock } {
+    db.transaction_immediate() { tx =>
+        let r = if resource == "projects" {
+            match op {
+                "create" => projects_create(mut tx, body_json, dry_run, request_id),
+                "patch" => projects_patch(mut tx, item_id, body_json, dry_run, request_id),
+                "delete" => projects_delete(mut tx, item_id, dry_run, request_id),
+                _ => ModelReply { status: 500u16, body: error_envelope("internal_error", "unknown op", "Report bug.", false, request_id), target_id: "" },
+            }
+        } else {
+            match op {
+                "create" => items_create(mut tx, body_json, dry_run, request_id),
+                "patch" => items_patch(mut tx, item_id, body_json, dry_run, request_id),
+                "delete" => items_delete(mut tx, item_id, dry_run, request_id),
+                _ => ModelReply { status: 500u16, body: error_envelope("internal_error", "unknown op", "Report bug.", false, request_id), target_id: "" },
+            }
+        }
+        record_audit(mut tx, request_id, actor, action, resource, r.target_id, dry_run, r.status)?
+        if !dry_run && !idem_key.is_empty() && r.status >= 200u16 && r.status < 300u16 {
+            save_idempotency(mut tx, idem_key, req_method, path, body_hash, r.status, r.body)?
+        }
+        r
+    } catch {
+        _ => ModelReply {
+            status: 500u16,
+            body: error_envelope("db_error", "transaction failed and rolled back", "Retry with the same Idempotency-Key.", true, request_id),
+            target_id: "",
+        },
+    }
+}

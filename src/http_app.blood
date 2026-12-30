@@ -1,161 +1,95 @@
-/// HTTP/1.1 server reusing http.parse_head and http.begin_response with linear bsqlite state.
+/// Non-blocking std.sys.Poll HTTP/1.1 and opt-in TLS 1.3 reactors with absolute per-phase
+/// deadlines, peer-IP rate-limit keying, listener backpressure, and monotonic job ticking.
+/// Note: Blood's pkg/tls is unaudited; place behind Caddy/nginx for production TLS.
 namespace dracula
 
-const MAX_IDEMPOTENCY_KEY_LEN: u64 = 128u64
+const MAX_CONNS: u64 = 64u64
+const MAX_HEAD_BYTES: u64 = 16384u64
+const MAX_TLS_ENC_BYTES: u64 = 65536u64
+const CONN_TIMEOUT_NS: u64 = 15_000_000_000u64
+const IDLE_TIMEOUT_NS: u64 = 60_000_000_000u64
+const LISTENER_TOKEN: u64 = 0u64
+const SCHEDULER_INTERVAL_NS: u64 = 5_000_000_000u64
+const LINUX_EINTR: i32 = 4i32
 
-pub linear struct DraculaApp {
-    pub db: bsqlite.Database
-    pub cfg: DraculaConfig
-    pub seq: u64
+linear struct ConnSlot {
+    id: u64
+    fd: std.os.Fd
+    peer_key: str
+    rx: std.bytes.Bytes
+    tx: std.bytes.Bytes
+    sent: u64
+    scan_from: u64
+    deadline_ns: u64
+    reading_req: bool
+    close_after_tx: bool
+    has_tx: bool
+    writing_err: bool
 }
 
-pub fn DraculaApp.close(move app: DraculaApp) needs { std.sys.Fs } {
-    let DraculaApp { db, cfg: _, seq: _ } = app
-    bsqlite.Database.close(move db)
+linear enum TlsState {
+    Handshaking { hs: tls.ServerHandshake }
+    Open { sess: tls.Session }
+    Closing
 }
 
-fn span_str(rx: [u8], s: std.bytes.Span) -> str {
-    let off = s.off.to_u64()
-    let end = off + s.len.to_u64()
-    if end > rx.len() { return "" }
-    std.text.from_utf8_slice(rx[off..end]) catch { _ => "" }
+linear struct TlsConnSlot {
+    id: u64
+    fd: std.os.Fd
+    peer_key: str
+    rx_enc: std.bytes.Bytes
+    tx_enc: std.bytes.Bytes
+    sent: u64
+    plain: std.bytes.Bytes
+    tx_plain: std.bytes.Bytes
+    scan_from: u64
+    state: TlsState
+    deadline_ns: u64
+    reading_req: bool
+    close_after_tx: bool
+    has_tx: bool
 }
 
-fn target_path_query(rx: [u8], head: http.RequestHead) -> (str, str) {
-    let off = head.target.off.to_u64()
-    let len = head.target.len.to_u64()
-    let plen = head.path_len.to_u64()
-    if off + len > rx.len() || plen > len { return ("", "") }
-    let path = std.text.from_utf8_slice(rx[off..off + plen]) catch { _ => "" }
-    let query = if plen + 1u64 < len && rx[off + plen] == '?' {
-        std.text.from_utf8_slice(rx[off + plen + 1u64..off + len]) catch { _ => "" }
-    } else {
-        ""
-    }
-    (move path, move query)
-}
-
-fn header_opt(rx: [u8], head: http.RequestHead, name: str) -> Option<str> {
-    match (try http.header(rx, head, name)) {
-        .Ok(v) => .Some(span_str(rx, v)),
-        .Err(_) => .None,
-    }
-}
-
-fn method_name(m: http.Method) -> str {
-    match m {
-        .Get => "GET",
-        .Head => "HEAD",
-        .Post => "POST",
-        .Put => "PUT",
-        .Delete => "DELETE",
-        .Patch => "PATCH",
-        .Options => "OPTIONS",
-        .Connect => "CONNECT",
-        .Trace => "TRACE",
-        .Query => "QUERY",
+fn peer_key_of(fd: std.os.Fd) -> str needs { std.os.Libc } {
+    match (try std.os.peer_addr(fd)) {
+        .Ok(ip) => "ip:${ip}",
+        .Err(_) => "unknown",
     }
 }
 
-fn parse_item_id(path: str) -> Option<i64> {
-    let prefix = "/api/v1/items/"
-    if !path.starts_with(prefix) { return .None }
-    let raw = path[prefix.len()..path.len()].clone()
-    if raw.is_empty() || raw.contains("/") { return .None }
-    let n = std.num.parse_i64(raw) catch { _ => return .None }
-    if n > 0i64 { .Some(n) } else { .None }
+fn is_eintr(err: std.sys.IoError) -> bool {
+    match err.kind {
+        .Other { code } => code == LINUX_EINTR,
+        _ => false,
+    }
 }
 
-// Reuses the blood-anything query_spec parser so mutation dry_run matches GET /items identically.
-fn parse_dry_run_flag(rx: [u8], head: http.RequestHead, query: str) -> Option<bool> {
-    let header_dry = false
-    if header_opt(rx, head, "X-Dracula-Dry-Run") is .Some(hv) {
-        let low = std.text.ascii_lower_str(hv.trim())
-        if low == "1" || low == "true" {
-            header_dry = true
-        } else if low == "0" || low == "false" {
-            header_dry = false
-        } else {
-            return .None
+fn close_slot(move s: ConnSlot, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    let _ = try std.sys.Poll.deregister_fd(mut poller, s.fd.borrow())
+    let ConnSlot { id: _, fd, peer_key: _, rx: _, tx: _, sent: _, scan_from: _, deadline_ns: _, reading_req: _, close_after_tx: _, has_tx: _, writing_err: _ } = s
+    std.sys.Net.close_quiet(move fd)
+}
+
+fn close_tls_slot(move s: TlsConnSlot, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    let _ = try std.sys.Poll.deregister_fd(mut poller, s.fd.borrow())
+    let TlsConnSlot { id: _, fd, peer_key: _, rx_enc: _, tx_enc: _, sent: _, plain: _, tx_plain: _, scan_from: _, state, deadline_ns: _, reading_req: _, close_after_tx: _, has_tx: _ } = s
+    match state {
+        .Handshaking { hs } => { let _ = hs.abort() },
+        .Open { sess } => sess.abort(),
+        .Closing => {},
+    }
+    std.sys.Net.close_quiet(move fd)
+}
+
+fn sync_listener_arm(mut poller: std.sys.Poller, listener: std.os.BorrowedFd, count: u64, mut armed: bool) needs { std.sys.Poll } {
+    if count >= MAX_CONNS && armed {
+        let _ = try std.sys.Poll.deregister_fd(mut poller, listener)
+        armed = false
+    } else if count < MAX_CONNS && !armed {
+        if (try std.sys.Poll.register_fd(mut poller, listener, std.sys.Token { raw: LISTENER_TOKEN }, std.sys.Interest.of(.Readable))) is .Ok(_) {
+            armed = true
         }
     }
-    let query_dry = false
-    if !query.is_empty() {
-        let spec = ba.query_spec_py_parse_query_spec.parse_spec(query) catch { _ => return .None }
-        query_dry = spec.dry_run
-    }
-    .Some(header_dry || query_dry)
-}
-
-fn parse_audit_limit(query: str) -> Option<u64> {
-    let lim: u64 = 50u64
-    if query.is_empty() { return .Some(lim) }
-    let parts = query.split("&")
-    for i: u64 in 0..parts.len() {
-        let p = parts[i].clone()
-        if p.is_empty() { continue }
-        if p.starts_with("limit=") {
-            let v = std.num.parse_u64(p[6..p.len()].clone()) catch { _ => return .None }
-            if v == 0u64 || v > 200u64 { return .None }
-            lim = v
-        }
-    }
-    .Some(lim)
-}
-
-fn handle_mutation(
-    mut h: DraculaApp,
-    op: str,
-    item_id: i64,
-    m_str: str,
-    path: str,
-    query: str,
-    body_str: str,
-    rx: [u8],
-    head: http.RequestHead,
-    actor: str,
-    action: str,
-    request_id: str,
-    date: [u8],
-    close: bool,
-    mut tx: std.bytes.Bytes,
-) needs { std.sys.Fs, std.sys.Clock } {
-    let dry_run = match parse_dry_run_flag(rx, head, query) {
-        .Some(b) => b,
-        .None => {
-            write_json_response(mut tx, 400u16, error_envelope("invalid_dry_run", "invalid dry_run query or X-Dracula-Dry-Run header", "Use 1, true, 0, or false.", false, request_id), request_id, false, date, close)
-            return
-        },
-    }
-    let idem_key = ""
-    if header_opt(rx, head, "Idempotency-Key") is .Some(raw_k) {
-        let trimmed = raw_k.trim()
-        if trimmed.len() > MAX_IDEMPOTENCY_KEY_LEN {
-            write_json_response(mut tx, 400u16, error_envelope("invalid_idempotency_key", "Idempotency-Key exceeds ${MAX_IDEMPOTENCY_KEY_LEN} bytes", "Use a shorter unique key.", false, request_id), request_id, false, date, close)
-            return
-        }
-        idem_key = trimmed
-    }
-    let bhash = if !dry_run && !idem_key.is_empty() { body_sha256_hex(body_str) } else { "" }
-    if !dry_run && !idem_key.is_empty() {
-        let cached = match (try lookup_idempotency(mut h.db, idem_key, m_str, path, bhash)) {
-            .Ok(opt) => opt,
-            .Err(_) => {
-                write_json_response(mut tx, 500u16, error_envelope("db_error", "idempotency check failed", "Retry the request.", true, request_id), request_id, false, date, close)
-                return
-            },
-        }
-        if cached is .Some(c) {
-            if c.mismatch {
-                write_json_response(mut tx, 409u16, error_envelope("idempotency_conflict", "Idempotency-Key already used for a different method, path, or body", "Generate a fresh Idempotency-Key per distinct mutation.", false, request_id), request_id, false, date, close)
-                return
-            }
-            write_json_response(mut tx, c.status, c.body, request_id, true, date, close)
-            return
-        }
-    }
-    let r = run_item_tx(mut h.db, op, item_id, body_str, dry_run, actor, action, m_str, path, idem_key, bhash, request_id)
-    write_json_response(mut tx, r.status, r.body, request_id, false, date, close)
 }
 
 fn find_header_end_from(buf: [u8], from: u64) -> Option<u64> {
@@ -171,235 +105,790 @@ fn find_header_end_from(buf: [u8], from: u64) -> Option<u64> {
     .None
 }
 
-fn send_all(fd: std.os.Fd, tx: std.bytes.Bytes) needs { std.sys.Net } fails { std.sys.IoError } {
-    let sent: u64 = 0u64
-    while sent < tx.len() {
-        let n = std.sys.Net.send_from(fd, tx, sent)?
-        if n == 0u64 { return }
-        sent += n
-    }
+fn is_would_block(err: std.sys.IoError) -> bool {
+    err.kind is .WouldBlock
 }
 
-fn send_and_shutdown(fd: std.os.Fd, tx: std.bytes.Bytes) needs { std.sys.Net } {
-    let _ = try send_all(fd, tx)
-    let _ = try std.sys.Net.shutdown_write(fd)
-    // RFC 9112 §9.6 bounded linger drain so clients read 4xx/5xx instead of TCP RST.
-    let sink = std.bytes.Bytes.with_capacity(1024u64)
-    let drained: u64 = 0u64
-    while drained < 8192u64 {
-        sink.clear()
-        let n = std.sys.Net.recv_upto(fd, mut sink, 1024u64) catch { _ => 0u64 }
-        if n == 0u64 { break }
-        drained += n
-    }
-}
-
-fn check_request_head(cfg: DraculaConfig, head: http.RequestHead, rx: [u8], date: [u8], mut tx: std.bytes.Bytes) -> Option<str> {
-    let (path, _) = target_path_query(rx, head)
-    if is_public_path(path) { return .Some("public") }
-    let auth = check_bearer(cfg, header_opt(rx, head, "Authorization"))
-    if auth.ok { return .Some(auth.actor) }
-    let body = error_envelope(
-        "unauthorized",
-        "missing or invalid Bearer token",
-        "Send header 'Authorization: Bearer <DRACULA_API_KEY>'.",
-        false,
-        "req_auth",
-    )
-    write_json_response(mut tx, 401u16, body, "req_auth", false, date, true)
-    .None
-}
-
-fn handle_request(
-    mut h: DraculaApp,
-    head: http.RequestHead,
-    rx: [u8],
-    body_span: std.bytes.Span,
-    actor: str,
-    date: [u8],
-    close: bool,
-    mut tx: std.bytes.Bytes,
-) needs { std.sys.Fs, std.sys.Clock } {
-    h.seq += 1u64
-    let request_id = make_request_id(h.seq)
-    let (path, query) = target_path_query(rx, head)
-    let m = head.method
-    let m_str = method_name(m)
-    let body_str = span_str(rx, body_span)
-
-    if m is .Get && path == "/health" {
-        write_json_response(mut tx, 200u16, "{\"status\":\"ok\",\"service\":\"dracula\",\"version\":\"${VERSION}\"}", request_id, false, date, close)
-        return
-    }
-    if m is .Get && path == "/ready" {
-        let ver = current_schema_version(mut h.db) catch { _ => -1i64 }
-        if ver >= SCHEMA_VERSION {
-            write_json_response(mut tx, 200u16, "{\"status\":\"ready\",\"schema_version\":${ver}}", request_id, false, date, close)
-        } else {
-            write_json_response(mut tx, 503u16, error_envelope("not_ready", "schema version ${ver} behind ${SCHEMA_VERSION}", "Run 'dracula migrate'.", true, request_id), request_id, false, date, close)
+fn step_slot_tx(mut s: ConnSlot, now_ns: u64) -> bool needs { std.sys.Net } {
+    while s.sent < s.tx.len() {
+        match (try std.sys.Net.send_from(s.fd, s.tx, s.sent)) {
+            .Ok(0u64) => return false,
+            .Ok(n) => s.sent += n,
+            .Err(e) => if is_would_block(e) { return true } else { return false },
         }
-        return
     }
-    if m is .Get && path == "/.well-known/agent.json" {
-        write_json_response(mut tx, 200u16, agent_manifest_json(), request_id, false, date, close)
-        return
+    s.tx.clear()
+    s.sent = 0u64
+    s.has_tx = false
+    if s.writing_err {
+        let _ = try std.sys.Net.shutdown_write(s.fd)
+        return false
     }
-    if m is .Get && path == "/openapi.json" {
-        write_json_response(mut tx, 200u16, openapi_json(), request_id, false, date, close)
-        return
-    }
-    if m is .Get && path == "/api/v1/audit" {
-        let lim = match parse_audit_limit(query) {
-            .Some(n) => n,
+    if s.close_after_tx { return false }
+    // Enter idle keep-alive window only after all response bytes are sent.
+    s.reading_req = false
+    s.deadline_ns = now_ns + IDLE_TIMEOUT_NS
+    true
+}
+
+fn queue_err(mut s: ConnSlot, status: u16, code: str, msg: str, hint: str, date: [u8], now_ns: u64) {
+    s.tx.clear()
+    s.sent = 0u64
+    write_json_response(mut s.tx, status, error_envelope(code, msg, hint, false, "req_err"), "req_err", false, date, true)
+    s.has_tx = true
+    s.close_after_tx = true
+    s.writing_err = true
+    s.deadline_ns = now_ns + CONN_TIMEOUT_NS
+}
+
+fn process_slot_rx(mut s: ConnSlot, mut app: DraculaApp, max_body: u64, limits: http.ConnLimits, date: [u8], now_ns: u64) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    loop {
+        if s.has_tx { return true }
+        let head_end = match find_header_end_from(s.rx.view_of(), s.scan_from) {
+            .Some(e) => e,
             .None => {
-                write_json_response(mut tx, 400u16, error_envelope("invalid_query", "limit must be an integer in 1..200", "Use ?limit=50.", false, request_id), request_id, false, date, close)
-                return
+                if s.rx.len() > 3u64 { s.scan_from = s.rx.len() - 3u64 }
+                if s.rx.len() >= MAX_HEAD_BYTES {
+                    queue_err(mut s, 431u16, "header_too_large", "request headers exceed 16 KiB", "Reduce header size.", date, now_ns)
+                    return step_slot_tx(mut s, now_ns)
+                }
+                let budget = MAX_HEAD_BYTES - s.rx.len()
+                let want = if budget > 4096u64 { 4096u64 } else { budget }
+                match (try std.sys.Net.recv_upto(s.fd, mut s.rx, want)) {
+                    .Ok(0u64) => return false,
+                    .Ok(_) => {
+                        // Start the absolute request deadline once when transitioning from idle;
+                        // never extend it on partial reads (prevents slowloris slot pinning).
+                        if !s.reading_req {
+                            s.reading_req = true
+                            s.deadline_ns = now_ns + CONN_TIMEOUT_NS
+                        }
+                        continue
+                    },
+                    .Err(e) => if is_would_block(e) { return true } else { return false },
+                }
             },
         }
-        match (try list_audit_json(mut h.db, lim)) {
-            .Ok(body) => write_json_response(mut tx, 200u16, body, request_id, false, date, close),
-            .Err(_) => write_json_response(mut tx, 500u16, error_envelope("db_error", "audit query failed", "Retry.", true, request_id), request_id, false, date, close),
-        }
-        return
-    }
-    if m is .Get && path == "/api/v1/items" {
-        let header_dry = false
-        if header_opt(rx, head, "X-Dracula-Dry-Run") is .Some(hv) {
-            let low = std.text.ascii_lower_str(hv.trim())
-            if low == "1" || low == "true" { header_dry = true }
-            else if low != "0" && low != "false" {
-                write_json_response(mut tx, 400u16, error_envelope("invalid_dry_run", "invalid X-Dracula-Dry-Run header", "Use 1, true, 0, or false.", false, request_id), request_id, false, date, close)
-                return
-            }
-        }
-        let r = items_list(mut h.db, query, header_dry, request_id)
-        write_json_response(mut tx, r.status, r.body, request_id, false, date, close)
-        return
-    }
-    if m is .Post && path == "/api/v1/items" {
-        handle_mutation(mut h, "create", 0i64, m_str, path, query, body_str, rx, head, actor, "create_item", request_id, date, close, mut tx)
-        return
-    }
-    if parse_item_id(path) is .Some(item_id) {
-        if m is .Get {
-            let r = items_get(mut h.db, item_id, request_id)
-            write_json_response(mut tx, r.status, r.body, request_id, false, date, close)
-            return
-        }
-        if m is .Patch {
-            handle_mutation(mut h, "patch", item_id, m_str, path, query, body_str, rx, head, actor, "update_item", request_id, date, close, mut tx)
-            return
-        }
-        if m is .Delete {
-            handle_mutation(mut h, "delete", item_id, m_str, path, query, body_str, rx, head, actor, "delete_item", request_id, date, close, mut tx)
-            return
-        }
-        write_json_response(mut tx, 405u16, error_envelope("method_not_allowed", "method ${m_str} not allowed on ${path}", "Use GET, PATCH, or DELETE.", false, request_id), request_id, false, date, close)
-        return
-    }
-    if m is .Post && path == "/mcp" {
-        match handle_mcp_jsonrpc(mut h.db, body_str, actor, request_id) {
-            .Some(rpc_body) => write_json_response(mut tx, 200u16, rpc_body, request_id, false, date, close),
-            .None => write_empty_response(mut tx, 202u16, request_id, date, close),
-        }
-        return
-    }
-    write_json_response(mut tx, 404u16, error_envelope("not_found", "no route for ${m_str} ${path}", "Inspect GET /.well-known/agent.json or GET /openapi.json.", false, request_id), request_id, false, date, close)
-}
-
-fn serve_conn(fd: std.os.Fd, mut app: DraculaApp, max_body: u64, mut dates: http.DateCache) needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
-    let rx = std.bytes.Bytes.with_capacity(4096u64)
-    let tx = std.bytes.Bytes.with_capacity(4096u64)
-    let max_head: u64 = 16384u64
-    let limits = http.ConnLimits { max_head: max_head, max_headers: 64u64, max_body: max_body }
-    while true {
-        let head_end: u64 = 0u64
-        let scan_from: u64 = 0u64
-        let closed = false
-        while true {
-            if find_header_end_from(rx.view_of(), scan_from) is .Some(end_pos) {
-                head_end = end_pos
-                break
-            }
-            if rx.len() > 3u64 { scan_from = rx.len() - 3u64 }
-            if rx.len() >= max_head {
-                let date = dates.header(std.sys.Clock.wall())
-                tx.clear()
-                write_json_response(mut tx, 431u16, error_envelope("header_too_large", "request headers exceed 16 KiB", "Reduce header size.", false, "req_head"), "req_head", false, date, true)
-                send_and_shutdown(fd, tx)
-                return
-            }
-            let budget = max_head - rx.len()
-            let want = if budget > 4096u64 { 4096u64 } else { budget }
-            let n = std.sys.Net.recv_upto(fd, mut rx, want) catch { _ => 0u64 }
-            if n == 0u64 {
-                closed = true
-                break
-            }
-        }
-        if closed { return }
-        let date = dates.header(std.sys.Clock.wall())
-        let head = http.parse_head(rx.view_of(), head_end, limits) catch {
+        let head = http.parse_head(s.rx.view_of(), head_end, limits) catch {
             http.Rejected { status, .. } => {
-                tx.clear()
-                write_json_response(mut tx, status, error_envelope("bad_request", "malformed or oversized HTTP/1.1 request", "Check request line and headers.", false, "req_bad"), "req_bad", false, date, true)
-                send_and_shutdown(fd, tx)
-                return
+                queue_err(mut s, status, "bad_request", "malformed or oversized HTTP/1.1 request", "Check request line and headers.", date, now_ns)
+                return step_slot_tx(mut s, now_ns)
             },
         }
-        tx.clear()
-        let actor = match check_request_head(app.cfg, head, rx.view_of(), date, mut tx) {
-            .Some(a) => a,
-            .None => {
-                send_and_shutdown(fd, tx)
-                return
-            },
+        s.tx.clear()
+        s.sent = 0u64
+        if !check_request_head(mut app, head, s.rx.view_of(), s.peer_key, date, mut s.tx) {
+            s.has_tx = true
+            s.close_after_tx = true
+            s.writing_err = true
+            s.deadline_ns = now_ns + CONN_TIMEOUT_NS
+            return step_slot_tx(mut s, now_ns)
         }
-        // shortcut: reject chunked request bodies in pre-alpha; send Content-Length, upgrade to http.Conn streaming decoder when needed.
         if head.chunked {
-            write_json_response(mut tx, 501u16, error_envelope("chunked_unsupported", "Transfer-Encoding: chunked not supported in pre-alpha", "Send a Content-Length header.", false, "req_chunk"), "req_chunk", false, date, true)
-            send_and_shutdown(fd, tx)
-            return
+            queue_err(mut s, 501u16, "chunked_unsupported", "Transfer-Encoding: chunked not supported", "Send Content-Length.", date, now_ns)
+            return step_slot_tx(mut s, now_ns)
         }
         if head.content_length > max_body {
-            write_json_response(mut tx, 413u16, error_envelope("payload_too_large", "body exceeds ${max_body} bytes", "Reduce request body size.", false, "req_size"), "req_size", false, date, true)
-            send_and_shutdown(fd, tx)
-            return
+            queue_err(mut s, 413u16, "payload_too_large", "body exceeds ${max_body} bytes", "Reduce body size.", date, now_ns)
+            return step_slot_tx(mut s, now_ns)
         }
         let need = head_end + head.content_length
-        while rx.len() < need {
-            let rem = need - rx.len()
+        while s.rx.len() < need {
+            let rem = need - s.rx.len()
             let want = if rem > 65536u64 { 65536u64 } else { rem }
-            let n = std.sys.Net.recv_upto(fd, mut rx, want) catch { _ => 0u64 }
-            if n == 0u64 { return }
+            match (try std.sys.Net.recv_upto(s.fd, mut s.rx, want)) {
+                .Ok(0u64) => return false,
+                .Ok(_) => {},
+                .Err(e) => if is_would_block(e) { return true } else { return false },
+            }
         }
         let body_span = std.bytes.Span { off: head_end.to_u32(), len: head.content_length.to_u32() }
         let close = !head.keep_alive
-        handle_request(mut app, head, rx.view_of(), body_span, actor, date, close, mut tx)
-        if (try send_all(fd, tx)) is .Err(_) { return }
-        if close { return }
-        if rx.len() == need {
-            rx.clear()
+        handle_request(mut app, head, s.rx.view_of(), body_span, s.peer_key, date, close, mut s.tx)
+        if s.rx.len() == need {
+            s.rx.clear()
         } else {
-            let rest = rx.view_of()[need..rx.len()].to_vec()
-            rx.clear()
-            rx.push_bytes(rest.view_of())
+            let rest = s.rx.view_of()[need..s.rx.len()].to_vec()
+            s.rx.clear()
+            s.rx.push_bytes(rest.view_of())
+        }
+        s.scan_from = 0u64
+        s.has_tx = true
+        s.close_after_tx = close
+        s.writing_err = false
+        s.deadline_ns = now_ns + CONN_TIMEOUT_NS
+        if !step_slot_tx(mut s, now_ns) { return false }
+        if s.has_tx { return true }
+    }
+}
+
+fn tick_scheduler(mut app: DraculaApp, now_ns: u64) needs { std.sys.Fs, std.sys.Clock } {
+    if now_ns >= app.last_tick_ns && now_ns - app.last_tick_ns >= SCHEDULER_INTERVAL_NS {
+        let _ = run_due_jobs(mut app.db, app.cfg.idempotency_ttl_s, false)
+        let _ = app.limiter.retain_recent(now_ns)
+        app.last_tick_ns = now_ns
+    }
+}
+
+/// Non-blocking std.sys.Poll server supporting up to 64 concurrent keep-alive sockets,
+/// absolute per-phase deadlines, peer-IP rate limiting, listener backpressure, and job ticking.
+pub fn serve_dracula(listener: std.os.Fd, mut app: DraculaApp, max_body: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } fails { std.sys.IoError } {
+    let safe_max_body = if max_body > std.u32.MAX.to_u64() { std.u32.MAX.to_u64() } else { max_body }
+    let limits = http.ConnLimits { max_head: MAX_HEAD_BYTES, max_headers: 64u64, max_body: safe_max_body }
+    std.sys.Net.set_nonblocking(listener, true)?
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: LISTENER_TOKEN }, std.sys.Interest.of(.Readable))?
+    let listener_armed = true
+
+    let slots = Vec.new_linear<ConnSlot>()
+    let events = Vec.with_capacity<std.sys.PollEvent>(64u64)
+    let dates = http.DateCache.new()
+    let next_id: u64 = 1u64
+    app.last_tick_ns = std.sys.Clock.now()
+
+    while true {
+        events.clear()
+        match (try std.sys.Poll.wait(mut poller, mut events, .Some(1_000_000_000u64))) {
+            .Ok(_) => {},
+            .Err(e) => if is_eintr(e) { continue } else {
+                Vec.drain_with(move slots) { move s => close_slot(move s, mut poller) }
+                fail e
+            },
+        }
+        let now_ns = std.sys.Clock.now()
+        let date = dates.header(std.sys.Clock.wall())
+        tick_scheduler(mut app, now_ns)
+
+        for i: u64 in 0..events.len() {
+            if events[i].token.raw == LISTENER_TOKEN {
+                while slots.len() < MAX_CONNS {
+                    match (try std.sys.Net.accept_nonblocking(listener)) {
+                        .Ok(conn) => {
+                            if (try std.sys.Net.set_nonblocking(conn, true)) is .Err(_) {
+                                std.sys.Net.close_quiet(move conn)
+                                continue
+                            }
+                            let pk = peer_key_of(conn)
+                            let id = next_id
+                            next_id += 1u64
+                            if (try std.sys.Poll.register_fd(mut poller, conn.borrow(), std.sys.Token { raw: id }, std.sys.Interest.of(.Readable))) is .Err(_) {
+                                std.sys.Net.close_quiet(move conn)
+                                continue
+                            }
+                            slots.push_linear(ConnSlot {
+                                id: id,
+                                fd: move conn,
+                                peer_key: move pk,
+                                rx: std.bytes.Bytes.with_capacity(4096u64),
+                                tx: std.bytes.Bytes.with_capacity(4096u64),
+                                sent: 0u64,
+                                scan_from: 0u64,
+                                deadline_ns: now_ns + CONN_TIMEOUT_NS,
+                                reading_req: true,
+                                close_after_tx: false,
+                                has_tx: false,
+                                writing_err: false,
+                            })
+                        },
+                        .Err(_) => break,
+                    }
+                }
+            }
+        }
+
+        let kept = Vec.new_linear<ConnSlot>()
+        while !slots.is_empty() {
+            let s = slots.pop_linear() catch { _ => break }
+            let ev_hit = false
+            let ev_err = false
+            for i: u64 in 0..events.len() {
+                if events[i].token.raw == s.id {
+                    ev_hit = true
+                    ev_err = events[i].error || (events[i].hangup && !events[i].readable)
+                    break
+                }
+            }
+            if ev_err || now_ns >= s.deadline_ns {
+                close_slot(move s, mut poller)
+                continue
+            }
+            let alive = true
+            if ev_hit {
+                if s.has_tx {
+                    alive = step_slot_tx(mut s, now_ns)
+                }
+                if alive && !s.has_tx {
+                    alive = process_slot_rx(mut s, mut app, safe_max_body, limits, date, now_ns)
+                }
+                if alive {
+                    let interest = if s.has_tx { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
+                    let _ = try std.sys.Poll.modify_fd(mut poller, s.fd.borrow(), std.sys.Token { raw: s.id }, interest)
+                }
+            }
+            if alive {
+                kept.push_linear(move s)
+            } else {
+                close_slot(move s, mut poller)
+            }
+        }
+        Vec.drain_with(move slots) { move s => close_slot(move s, mut poller) }
+        slots = move kept
+        sync_listener_arm(mut poller, listener.borrow(), slots.len(), mut listener_armed)
+    }
+    Vec.drain_with(move slots) { move s => close_slot(move s, mut poller) }
+}
+
+fn tls_queue_plain(mut sess: tls.Session, plain: [u8], mut tx_enc: std.bytes.Bytes) -> bool {
+    let off: u64 = 0u64
+    while off < plain.len() {
+        let rem = plain.len() - off
+        let chunk = if rem > 16000u64 { 16000u64 } else { rem }
+        let pad = std.bytes.Bytes.with_capacity(tls.sealed_len(chunk))
+        if sess.seal(plain[off..off + chunk], mut pad) is .Err(_) { return false }
+        tx_enc.push_bytes(pad.view_of())
+        off += chunk
+    }
+    true
+}
+
+fn step_tls_tx(mut s: TlsConnSlot, now_ns: u64) -> bool needs { std.sys.Net } {
+    while s.sent < s.tx_enc.len() {
+        match (try std.sys.Net.send_from(s.fd, s.tx_enc, s.sent)) {
+            .Ok(0u64) => return false,
+            .Ok(n) => s.sent += n,
+            .Err(e) => if is_would_block(e) { return true } else { return false },
+        }
+    }
+    s.tx_enc.clear()
+    s.sent = 0u64
+    s.has_tx = false
+    if s.close_after_tx {
+        let _ = try std.sys.Net.shutdown_write(s.fd)
+        return false
+    }
+    s.reading_req = false
+    s.deadline_ns = now_ns + IDLE_TIMEOUT_NS
+    true
+}
+
+fn finish_tls_resp_and_close(
+    move sess: tls.Session,
+    tx_plain: [u8],
+    mut tx_enc: std.bytes.Bytes,
+) -> bool {
+    let ok = tls_queue_plain(mut sess, tx_plain, mut tx_enc)
+    sess.close_notify(mut tx_enc)
+    ok
+}
+
+fn queue_tls_err(
+    move s: TlsConnSlot,
+    status: u16,
+    code: str,
+    msg: str,
+    hint: str,
+    date: [u8],
+    now_ns: u64,
+    mut poller: std.sys.Poller,
+) -> Option<TlsConnSlot> needs { std.sys.Net, std.sys.Poll } {
+    let TlsConnSlot { id, fd, peer_key, rx_enc, tx_enc, sent: _, plain, tx_plain, scan_from, state, deadline_ns: _, reading_req, close_after_tx: _, has_tx: _ } = s
+    tx_plain.clear()
+    write_json_response(mut tx_plain, status, error_envelope(code, msg, hint, false, "req_err"), "req_err", false, date, true)
+    match state {
+        .Open { sess } => { let _ = finish_tls_resp_and_close(move sess, tx_plain.view_of(), mut tx_enc) },
+        .Handshaking { hs } => { let _ = hs.abort() },
+        .Closing => {},
+    }
+    tx_plain.clear()
+    let has_tx = !tx_enc.is_empty()
+    let next = TlsConnSlot {
+        id: id, fd: move fd, peer_key: move peer_key, rx_enc: move rx_enc, tx_enc: move tx_enc, sent: 0u64,
+        plain: move plain, tx_plain: move tx_plain, scan_from: scan_from, state: .Closing,
+        deadline_ns: now_ns + CONN_TIMEOUT_NS, reading_req: reading_req, close_after_tx: true, has_tx: has_tx,
+    }
+    if !next.has_tx {
+        close_tls_slot(move next, mut poller)
+        return .None
+    }
+    if step_tls_tx(mut next, now_ns) {
+        .Some(move next)
+    } else {
+        close_tls_slot(move next, mut poller)
+        .None
+    }
+}
+
+fn drain_tls_open(
+    move se: tls.Session,
+    mut rx_enc: std.bytes.Bytes,
+    mut plain: std.bytes.Bytes,
+    mut tx_enc: std.bytes.Bytes,
+) -> (TlsState, i32) {
+    loop {
+        if plain.len() > MAX_HEAD_BYTES + 1048576u64 {
+            se.abort()
+            return (.Closing, -1i32)
+        }
+        match (try se.open(mut rx_enc, mut plain, mut tx_enc)) {
+            .Ok(.Data) => continue,
+            .Ok(.Handled) => continue,
+            .Ok(.NeedMore) => return (.Open { sess: move se }, 0i32),
+            .Ok(.PeerClosed) => { se.abort(); return (.Closing, 1i32) },
+            .Err(_) => {
+                se.abort()
+                return (.Closing, -1i32)
+            },
         }
     }
 }
 
-/// Serves Dracula HTTP/1.1 requests with direct linear ownership of bsqlite.Database.
-/// shortcut: single-threaded blocking loop without SO_RCVTIMEO in pre-alpha (std.sys.Net omits socket timeout opts without ffi); place behind a reverse proxy for untrusted networks.
-pub fn serve_dracula(listener: std.os.Fd, mut app: DraculaApp, max_body: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
-    let safe_max_body = if max_body > std.u32.MAX.to_u64() { std.u32.MAX.to_u64() } else { max_body }
-    let dates = http.DateCache.new()
-    while true {
-        match (try std.sys.Net.accept(listener)) {
-            .Ok(conn) => {
-                serve_conn(conn, mut app, safe_max_body, mut dates)
-                std.sys.Net.close_quiet(move conn)
-            },
-            .Err(_) => continue,
-        }
+fn process_tls_slot(
+    move s: TlsConnSlot,
+    mut app: DraculaApp,
+    max_body: u64,
+    limits: http.ConnLimits,
+    date: [u8],
+    now_ns: u64,
+    mut poller: std.sys.Poller,
+) -> Option<TlsConnSlot> needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let TlsConnSlot { id, fd, peer_key, rx_enc, tx_enc, sent, plain, tx_plain, scan_from, state, deadline_ns, reading_req, close_after_tx, has_tx } = s
+    let cur_state = move state
+
+    // Phase 1: drive TLS 1.3 handshake if still in progress.
+    match cur_state {
+        .Handshaking { hs } => {
+            let read_res = try std.sys.Net.recv_upto(fd, mut rx_enc, 8192u64)
+            match read_res {
+                .Ok(0u64) => {
+                    let _ = hs.abort()
+                    let _ = try std.sys.Poll.deregister_fd(mut poller, fd.borrow())
+                    std.sys.Net.close_quiet(move fd)
+                    return .None
+                },
+                .Ok(_) => {},
+                .Err(e) => if !is_would_block(e) {
+                    let _ = hs.abort()
+                    let _ = try std.sys.Poll.deregister_fd(mut poller, fd.borrow())
+                    std.sys.Net.close_quiet(move fd)
+                    return .None
+                },
+            }
+            match (try hs.step(mut rx_enc, mut tx_enc)) {
+                .Ok(.Established { session, peer: _ }) => {
+                    cur_state = .Open { sess: move session }
+                    if !tx_enc.is_empty() {
+                        let next = TlsConnSlot {
+                            id: id, fd: move fd, peer_key: move peer_key, rx_enc: move rx_enc, tx_enc: move tx_enc, sent: 0u64,
+                            plain: move plain, tx_plain: move tx_plain, scan_from: scan_from, state: move cur_state,
+                            deadline_ns: now_ns + CONN_TIMEOUT_NS, reading_req: reading_req, close_after_tx: false, has_tx: true,
+                        }
+                        if !step_tls_tx(mut next, now_ns) {
+                            close_tls_slot(move next, mut poller)
+                            return .None
+                        }
+                        if next.has_tx { return .Some(move next) }
+                        let TlsConnSlot { id: i2, fd: f2, peer_key: p2, rx_enc: r2, tx_enc: t2, sent: s2, plain: pl2, tx_plain: tp2, scan_from: sf2, state: st2, deadline_ns: d2, reading_req: rr2, close_after_tx: c2, has_tx: h2 } = next
+                        id = i2; fd = move f2; peer_key = move p2; rx_enc = move r2; tx_enc = move t2; sent = s2
+                        plain = move pl2; tx_plain = move tp2; scan_from = sf2; cur_state = move st2; deadline_ns = d2; reading_req = rr2; close_after_tx = c2; has_tx = h2
+                    }
+                    // Immediately drain any application bytes coalesced with Client Finished.
+                    match cur_state {
+                        .Open { sess } => {
+                            let (nst, rc) = drain_tls_open(move sess, mut rx_enc, mut plain, mut tx_enc)
+                            cur_state = move nst
+                            if !tx_enc.is_empty() { has_tx = true; sent = 0u64 }
+                            if rc != 0i32 {
+                                let next = TlsConnSlot {
+                                    id: id, fd: move fd, peer_key: move peer_key, rx_enc: move rx_enc, tx_enc: move tx_enc, sent: sent,
+                                    plain: move plain, tx_plain: move tx_plain, scan_from: scan_from, state: move cur_state,
+                                    deadline_ns: now_ns + CONN_TIMEOUT_NS, reading_req: reading_req, close_after_tx: true, has_tx: has_tx,
+                                }
+                                if next.has_tx && step_tls_tx(mut next, now_ns) { return .Some(move next) }
+                                close_tls_slot(move next, mut poller)
+                                return .None
+                            }
+                        },
+                        other => { cur_state = move other },
+                    }
+                },
+                .Ok(.NeedMore { hs: next_hs }) => {
+                    let has_out = !tx_enc.is_empty()
+                    let next = TlsConnSlot {
+                        id: id, fd: move fd, peer_key: move peer_key, rx_enc: move rx_enc, tx_enc: move tx_enc, sent: 0u64,
+                        plain: move plain, tx_plain: move tx_plain, scan_from: scan_from, state: .Handshaking { hs: move next_hs },
+                        deadline_ns: deadline_ns, reading_req: reading_req, close_after_tx: false, has_tx: has_out,
+                    }
+                    if has_out && !step_tls_tx(mut next, now_ns) {
+                        close_tls_slot(move next, mut poller)
+                        return .None
+                    }
+                    return .Some(move next)
+                },
+                .Err(_) => {
+                    let has_out = !tx_enc.is_empty()
+                    let next = TlsConnSlot {
+                        id: id, fd: move fd, peer_key: move peer_key, rx_enc: move rx_enc, tx_enc: move tx_enc, sent: 0u64,
+                        plain: move plain, tx_plain: move tx_plain, scan_from: scan_from, state: .Closing,
+                        deadline_ns: now_ns + CONN_TIMEOUT_NS, reading_req: reading_req, close_after_tx: true, has_tx: has_out,
+                    }
+                    if has_out && step_tls_tx(mut next, now_ns) { return .Some(move next) }
+                    close_tls_slot(move next, mut poller)
+                    return .None
+                },
+            }
+        },
+        other => { cur_state = move other },
     }
+
+    // Phase 2: decrypt buffered TLS records and dispatch HTTP/1.1.
+    loop {
+        if has_tx {
+            return .Some(TlsConnSlot {
+                id: id, fd: move fd, peer_key: move peer_key, rx_enc: move rx_enc, tx_enc: move tx_enc, sent: sent,
+                plain: move plain, tx_plain: move tx_plain, scan_from: scan_from, state: move cur_state,
+                deadline_ns: deadline_ns, reading_req: reading_req, close_after_tx: close_after_tx, has_tx: true,
+            })
+        }
+        if !rx_enc.is_empty() {
+            match cur_state {
+                .Open { sess } => {
+                    let (nst, rc) = drain_tls_open(move sess, mut rx_enc, mut plain, mut tx_enc)
+                    cur_state = move nst
+                    if !tx_enc.is_empty() { has_tx = true; sent = 0u64; deadline_ns = now_ns + CONN_TIMEOUT_NS }
+                    if rc != 0i32 {
+                        let next = TlsConnSlot {
+                            id: id, fd: move fd, peer_key: move peer_key, rx_enc: move rx_enc, tx_enc: move tx_enc, sent: sent,
+                            plain: move plain, tx_plain: move tx_plain, scan_from: scan_from, state: move cur_state,
+                            deadline_ns: now_ns + CONN_TIMEOUT_NS, reading_req: reading_req, close_after_tx: true, has_tx: has_tx,
+                        }
+                        if next.has_tx && step_tls_tx(mut next, now_ns) { return .Some(move next) }
+                        close_tls_slot(move next, mut poller)
+                        return .None
+                    }
+                    if has_tx {
+                        let next = TlsConnSlot {
+                            id: id, fd: move fd, peer_key: move peer_key, rx_enc: move rx_enc, tx_enc: move tx_enc, sent: sent,
+                            plain: move plain, tx_plain: move tx_plain, scan_from: scan_from, state: move cur_state,
+                            deadline_ns: now_ns + CONN_TIMEOUT_NS, reading_req: reading_req, close_after_tx: close_after_tx, has_tx: true,
+                        }
+                        if !step_tls_tx(mut next, now_ns) {
+                            close_tls_slot(move next, mut poller)
+                            return .None
+                        }
+                        if next.has_tx { return .Some(move next) }
+                        let TlsConnSlot { id: i2, fd: f2, peer_key: p2, rx_enc: r2, tx_enc: t2, sent: s2, plain: pl2, tx_plain: tp2, scan_from: sf2, state: st2, deadline_ns: d2, reading_req: rr2, close_after_tx: c2, has_tx: h2 } = next
+                        id = i2; fd = move f2; peer_key = move p2; rx_enc = move r2; tx_enc = move t2; sent = s2
+                        plain = move pl2; tx_plain = move tp2; scan_from = sf2; cur_state = move st2; deadline_ns = d2; reading_req = rr2; close_after_tx = c2; has_tx = h2
+                    }
+                },
+                other => { cur_state = move other },
+            }
+        }
+        let head_end = match find_header_end_from(plain.view_of(), scan_from) {
+            .Some(e) => e,
+            .None => {
+                if plain.len() > 3u64 { scan_from = plain.len() - 3u64 }
+                if plain.len() >= MAX_HEAD_BYTES {
+                    let next = TlsConnSlot {
+                        id: id, fd: move fd, peer_key: move peer_key, rx_enc: move rx_enc, tx_enc: move tx_enc, sent: sent,
+                        plain: move plain, tx_plain: move tx_plain, scan_from: scan_from, state: move cur_state,
+                        deadline_ns: deadline_ns, reading_req: reading_req, close_after_tx: true, has_tx: false,
+                    }
+                    return queue_tls_err(move next, 431u16, "header_too_large", "request headers exceed 16 KiB", "Reduce header size.", date, now_ns, mut poller)
+                }
+                if rx_enc.len() >= MAX_TLS_ENC_BYTES {
+                    let next = TlsConnSlot {
+                        id: id, fd: move fd, peer_key: move peer_key, rx_enc: move rx_enc, tx_enc: move tx_enc, sent: sent,
+                        plain: move plain, tx_plain: move tx_plain, scan_from: scan_from, state: move cur_state,
+                        deadline_ns: deadline_ns, reading_req: reading_req, close_after_tx: true, has_tx: false,
+                    }
+                    return queue_tls_err(move next, 431u16, "header_too_large", "buffered TLS record exceeds limit", "Reduce header size.", date, now_ns, mut poller)
+                }
+                match (try std.sys.Net.recv_upto(fd, mut rx_enc, 8192u64)) {
+                    .Ok(0u64) => {
+                        let next = TlsConnSlot {
+                            id: id, fd: move fd, peer_key: move peer_key, rx_enc: move rx_enc, tx_enc: move tx_enc, sent: sent,
+                            plain: move plain, tx_plain: move tx_plain, scan_from: scan_from, state: move cur_state,
+                            deadline_ns: deadline_ns, reading_req: reading_req, close_after_tx: true, has_tx: false,
+                        }
+                        close_tls_slot(move next, mut poller)
+                        return .None
+                    },
+                    .Ok(_) => {
+                        if !reading_req {
+                            reading_req = true
+                            deadline_ns = now_ns + CONN_TIMEOUT_NS
+                        }
+                        continue
+                    },
+                    .Err(e) => if is_would_block(e) {
+                        return .Some(TlsConnSlot {
+                            id: id, fd: move fd, peer_key: move peer_key, rx_enc: move rx_enc, tx_enc: move tx_enc, sent: sent,
+                            plain: move plain, tx_plain: move tx_plain, scan_from: scan_from, state: move cur_state,
+                            deadline_ns: deadline_ns, reading_req: reading_req, close_after_tx: close_after_tx, has_tx: has_tx,
+                        })
+                    } else {
+                        let next = TlsConnSlot {
+                            id: id, fd: move fd, peer_key: move peer_key, rx_enc: move rx_enc, tx_enc: move tx_enc, sent: sent,
+                            plain: move plain, tx_plain: move tx_plain, scan_from: scan_from, state: move cur_state,
+                            deadline_ns: deadline_ns, reading_req: reading_req, close_after_tx: true, has_tx: false,
+                        }
+                        close_tls_slot(move next, mut poller)
+                        return .None
+                    },
+                }
+            },
+        }
+        if head_end > MAX_HEAD_BYTES {
+            let next = TlsConnSlot {
+                id: id, fd: move fd, peer_key: move peer_key, rx_enc: move rx_enc, tx_enc: move tx_enc, sent: sent,
+                plain: move plain, tx_plain: move tx_plain, scan_from: scan_from, state: move cur_state,
+                deadline_ns: deadline_ns, reading_req: reading_req, close_after_tx: true, has_tx: false,
+            }
+            return queue_tls_err(move next, 431u16, "header_too_large", "request headers exceed 16 KiB", "Reduce header size.", date, now_ns, mut poller)
+        }
+        let head = http.parse_head(plain.view_of(), head_end, limits) catch {
+            http.Rejected { status, .. } => {
+                let next = TlsConnSlot {
+                    id: id, fd: move fd, peer_key: move peer_key, rx_enc: move rx_enc, tx_enc: move tx_enc, sent: sent,
+                    plain: move plain, tx_plain: move tx_plain, scan_from: scan_from, state: move cur_state,
+                    deadline_ns: deadline_ns, reading_req: reading_req, close_after_tx: true, has_tx: false,
+                }
+                return queue_tls_err(move next, status, "bad_request", "malformed or oversized HTTP/1.1 request", "Check request line and headers.", date, now_ns, mut poller)
+            },
+        }
+        tx_plain.clear()
+        if !check_request_head(mut app, head, plain.view_of(), peer_key, date, mut tx_plain) {
+            match cur_state {
+                .Open { sess } => { let _ = finish_tls_resp_and_close(move sess, tx_plain.view_of(), mut tx_enc) },
+                .Handshaking { hs } => { let _ = hs.abort() },
+                .Closing => {},
+            }
+            tx_plain.clear()
+            let next = TlsConnSlot {
+                id: id, fd: move fd, peer_key: move peer_key, rx_enc: move rx_enc, tx_enc: move tx_enc, sent: 0u64,
+                plain: move plain, tx_plain: move tx_plain, scan_from: scan_from, state: .Closing,
+                deadline_ns: now_ns + CONN_TIMEOUT_NS, reading_req: reading_req, close_after_tx: true, has_tx: !tx_enc.is_empty(),
+            }
+            if next.has_tx && step_tls_tx(mut next, now_ns) { return .Some(move next) }
+            close_tls_slot(move next, mut poller)
+            return .None
+        }
+        if head.chunked {
+            let next = TlsConnSlot {
+                id: id, fd: move fd, peer_key: move peer_key, rx_enc: move rx_enc, tx_enc: move tx_enc, sent: sent,
+                plain: move plain, tx_plain: move tx_plain, scan_from: scan_from, state: move cur_state,
+                deadline_ns: deadline_ns, reading_req: reading_req, close_after_tx: true, has_tx: false,
+            }
+            return queue_tls_err(move next, 501u16, "chunked_unsupported", "Transfer-Encoding: chunked not supported", "Send Content-Length.", date, now_ns, mut poller)
+        }
+        if head.content_length > max_body {
+            let next = TlsConnSlot {
+                id: id, fd: move fd, peer_key: move peer_key, rx_enc: move rx_enc, tx_enc: move tx_enc, sent: sent,
+                plain: move plain, tx_plain: move tx_plain, scan_from: scan_from, state: move cur_state,
+                deadline_ns: deadline_ns, reading_req: reading_req, close_after_tx: true, has_tx: false,
+            }
+            return queue_tls_err(move next, 413u16, "payload_too_large", "body exceeds ${max_body} bytes", "Reduce body size.", date, now_ns, mut poller)
+        }
+        let need = head_end + head.content_length
+        while plain.len() < need {
+            if !rx_enc.is_empty() {
+                match cur_state {
+                    .Open { sess } => {
+                        let (nst, rc) = drain_tls_open(move sess, mut rx_enc, mut plain, mut tx_enc)
+                        cur_state = move nst
+                        if !tx_enc.is_empty() { has_tx = true; sent = 0u64 }
+                        if rc != 0i32 {
+                            let next = TlsConnSlot {
+                                id: id, fd: move fd, peer_key: move peer_key, rx_enc: move rx_enc, tx_enc: move tx_enc, sent: sent,
+                                plain: move plain, tx_plain: move tx_plain, scan_from: scan_from, state: move cur_state,
+                                deadline_ns: now_ns + CONN_TIMEOUT_NS, reading_req: reading_req, close_after_tx: true, has_tx: has_tx,
+                            }
+                            if next.has_tx && step_tls_tx(mut next, now_ns) { return .Some(move next) }
+                            close_tls_slot(move next, mut poller)
+                            return .None
+                        }
+                    },
+                    other => { cur_state = move other },
+                }
+                if plain.len() >= need { break }
+            }
+            match (try std.sys.Net.recv_upto(fd, mut rx_enc, 16384u64)) {
+                .Ok(0u64) => {
+                    let next = TlsConnSlot {
+                        id: id, fd: move fd, peer_key: move peer_key, rx_enc: move rx_enc, tx_enc: move tx_enc, sent: sent,
+                        plain: move plain, tx_plain: move tx_plain, scan_from: scan_from, state: move cur_state,
+                        deadline_ns: deadline_ns, reading_req: reading_req, close_after_tx: true, has_tx: false,
+                    }
+                    close_tls_slot(move next, mut poller)
+                    return .None
+                },
+                .Ok(_) => {},
+                .Err(e) => if is_would_block(e) {
+                    return .Some(TlsConnSlot {
+                        id: id, fd: move fd, peer_key: move peer_key, rx_enc: move rx_enc, tx_enc: move tx_enc, sent: sent,
+                        plain: move plain, tx_plain: move tx_plain, scan_from: scan_from, state: move cur_state,
+                        deadline_ns: deadline_ns, reading_req: reading_req, close_after_tx: close_after_tx, has_tx: has_tx,
+                    })
+                } else {
+                    let next = TlsConnSlot {
+                        id: id, fd: move fd, peer_key: move peer_key, rx_enc: move rx_enc, tx_enc: move tx_enc, sent: sent,
+                        plain: move plain, tx_plain: move tx_plain, scan_from: scan_from, state: move cur_state,
+                        deadline_ns: deadline_ns, reading_req: reading_req, close_after_tx: true, has_tx: false,
+                    }
+                    close_tls_slot(move next, mut poller)
+                    return .None
+                },
+            }
+        }
+        let body_span = std.bytes.Span { off: head_end.to_u32(), len: head.content_length.to_u32() }
+        handle_request(mut app, head, plain.view_of(), body_span, peer_key, date, true, mut tx_plain)
+        match cur_state {
+            .Open { sess } => { let _ = finish_tls_resp_and_close(move sess, tx_plain.view_of(), mut tx_enc) },
+            .Handshaking { hs } => { let _ = hs.abort() },
+            .Closing => {},
+        }
+        tx_plain.clear()
+        let next = TlsConnSlot {
+            id: id, fd: move fd, peer_key: move peer_key, rx_enc: move rx_enc, tx_enc: move tx_enc, sent: 0u64,
+            plain: move plain, tx_plain: move tx_plain, scan_from: scan_from, state: .Closing,
+            deadline_ns: now_ns + CONN_TIMEOUT_NS, reading_req: reading_req, close_after_tx: true, has_tx: !tx_enc.is_empty(),
+        }
+        if next.has_tx && step_tls_tx(mut next, now_ns) { return .Some(move next) }
+        close_tls_slot(move next, mut poller)
+        return .None
+    }
+}
+
+/// Non-blocking opt-in TLS 1.3 server using std.sys.Poll and Blood's pkg/tls
+/// (unaudited; recommended for local dev/testing only).
+pub fn serve_dracula_tls(listener: std.os.Fd, mut app: DraculaApp, cert_path: str, key_path: str, max_body: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } fails { std.sys.IoError, tls.ServerConfigError } {
+    let chain_pem = std.sys.Fs.read(cert_path)?
+    let key_pem = std.sys.Fs.read(key_path)?
+    let ident_res = try tls.ServerIdentity.from_pem(chain_pem.view_of(), key_pem.view_of(), [])
+    std.crypto.Wipe.wipe_in_place(mut key_pem)
+    let ident = ident_res?
+    let server = tls.TlsServer.from_config(tls.ServerConfig { identities: [move ident], fallback: .Some(0u64), alpn: ["http/1.1"] })?
+    defer tls.TlsServer.close(move server)
+    let safe_max_body = if max_body > std.u32.MAX.to_u64() { std.u32.MAX.to_u64() } else { max_body }
+    let limits = http.ConnLimits { max_head: MAX_HEAD_BYTES, max_headers: 64u64, max_body: safe_max_body }
+    std.sys.Net.set_nonblocking(listener, true)?
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: LISTENER_TOKEN }, std.sys.Interest.of(.Readable))?
+    let listener_armed = true
+
+    let slots = Vec.new_linear<TlsConnSlot>()
+    let events = Vec.with_capacity<std.sys.PollEvent>(64u64)
+    let dates = http.DateCache.new()
+    let next_id: u64 = 1u64
+    app.last_tick_ns = std.sys.Clock.now()
+
+    while true {
+        events.clear()
+        match (try std.sys.Poll.wait(mut poller, mut events, .Some(1_000_000_000u64))) {
+            .Ok(_) => {},
+            .Err(e) => if is_eintr(e) { continue } else {
+                Vec.drain_with(move slots) { move s => close_tls_slot(move s, mut poller) }
+                fail e
+            },
+        }
+        let now_ns = std.sys.Clock.now()
+        let date = dates.header(std.sys.Clock.wall())
+        tick_scheduler(mut app, now_ns)
+
+        for i: u64 in 0..events.len() {
+            if events[i].token.raw == LISTENER_TOKEN {
+                while slots.len() < MAX_CONNS {
+                    match (try std.sys.Net.accept_nonblocking(listener)) {
+                        .Ok(conn) => {
+                            if (try std.sys.Net.set_nonblocking(conn, true)) is .Err(_) {
+                                std.sys.Net.close_quiet(move conn)
+                                continue
+                            }
+                            let seed_vec = std.sys.Random.bytes(32u64) catch {
+                                _ => { std.sys.Net.close_quiet(move conn); continue },
+                            }
+                            let seed = [0u8; 32]
+                            for j: u64 in 0..32u64 { seed[j] = seed_vec[j] }
+                            std.crypto.Wipe.wipe_in_place(mut seed_vec)
+                            let hs = server.handshake(seed)
+                            std.mem.volatile_zero(mut seed)
+                            let pk = peer_key_of(conn)
+                            let id = next_id
+                            next_id += 1u64
+                            if (try std.sys.Poll.register_fd(mut poller, conn.borrow(), std.sys.Token { raw: id }, std.sys.Interest.of(.Readable))) is .Err(_) {
+                                let _ = hs.abort()
+                                std.sys.Net.close_quiet(move conn)
+                                continue
+                            }
+                            slots.push_linear(TlsConnSlot {
+                                id: id,
+                                fd: move conn,
+                                peer_key: move pk,
+                                rx_enc: std.bytes.Bytes.with_capacity(8192u64),
+                                tx_enc: std.bytes.Bytes.with_capacity(8192u64),
+                                sent: 0u64,
+                                plain: std.bytes.Bytes.with_capacity(4096u64),
+                                tx_plain: std.bytes.Bytes.with_capacity(4096u64),
+                                scan_from: 0u64,
+                                state: .Handshaking { hs: move hs },
+                                deadline_ns: now_ns + CONN_TIMEOUT_NS,
+                                reading_req: true,
+                                close_after_tx: false,
+                                has_tx: false,
+                            })
+                        },
+                        .Err(_) => break,
+                    }
+                }
+            }
+        }
+
+        let kept = Vec.new_linear<TlsConnSlot>()
+        while !slots.is_empty() {
+            let s = slots.pop_linear() catch { _ => break }
+            let ev_hit = false
+            let ev_err = false
+            for i: u64 in 0..events.len() {
+                if events[i].token.raw == s.id {
+                    ev_hit = true
+                    ev_err = events[i].error || (events[i].hangup && !events[i].readable)
+                    break
+                }
+            }
+            if ev_err || now_ns >= s.deadline_ns {
+                close_tls_slot(move s, mut poller)
+                continue
+            }
+            if !ev_hit {
+                kept.push_linear(move s)
+                continue
+            }
+            if s.has_tx {
+                if !step_tls_tx(mut s, now_ns) {
+                    close_tls_slot(move s, mut poller)
+                    continue
+                }
+            }
+            let next_opt: Option<TlsConnSlot> = if s.has_tx {
+                .Some(move s)
+            } else {
+                process_tls_slot(move s, mut app, safe_max_body, limits, date, now_ns, mut poller)
+            }
+            match next_opt {
+                .Some(ns) => {
+                    let interest = if ns.has_tx { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
+                    let _ = try std.sys.Poll.modify_fd(mut poller, ns.fd.borrow(), std.sys.Token { raw: ns.id }, interest)
+                    kept.push_linear(move ns)
+                },
+                .None => {},
+            }
+        }
+        Vec.drain_with(move slots) { move s => close_tls_slot(move s, mut poller) }
+        slots = move kept
+        sync_listener_arm(mut poller, listener.borrow(), slots.len(), mut listener_armed)
+    }
+    Vec.drain_with(move slots) { move s => close_tls_slot(move s, mut poller) }
 }

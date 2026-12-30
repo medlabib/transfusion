@@ -19,3 +19,7 @@ __pycache__/
 ports/query_spec/.blood-anything/cache/
 ports/query_spec/blood/*/*.so
 ports/query_spec/blood/*/.ba_build_cache*
+*.pem
+*.key
+*.crt
+*.p12

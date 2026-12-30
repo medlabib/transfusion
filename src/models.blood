@@ -1,4 +1,4 @@
-/// Django-style `items` model CRUD backed by bsqlite and blood-anything query_spec.
+/// Django-style `items` model CRUD backed by orm.blood QuerySet, bsqlite, and blood-anything query_spec.
 namespace dracula
 
 const MAX_NOTES_BYTES: u64 = 16384u64
@@ -9,6 +9,7 @@ pub struct CreateItemInput {
     pub status: Option<str> = .None
     pub priority: Option<i64> = .None
     pub notes: Option<str> = .None
+    pub project_id: Option<i64> = .None
 }
 
 @derive(std.Json)
@@ -17,6 +18,7 @@ pub struct PatchItemInput {
     pub status: Option<str> = .None
     pub priority: Option<i64> = .None
     pub notes: Option<str> = .None
+    pub project_id: Option<i64> = .None
 }
 
 pub struct ModelReply {
@@ -25,38 +27,11 @@ pub struct ModelReply {
     pub target_id: str
 }
 
-fn is_valid_item_field(name: str) -> bool {
-    match name {
-        "id" | "title" | "status" | "priority" | "notes" | "created_at" | "updated_at" => true,
-        _ => false,
-    }
-}
-
-fn is_numeric_item_field(name: str) -> bool {
-    match name {
-        "id" | "priority" | "created_at" | "updated_at" => true,
-        _ => false,
-    }
-}
-
 fn is_valid_status(status: str) -> bool {
     match status {
         "open" | "in_progress" | "done" => true,
         _ => false,
     }
-}
-
-fn escape_like(raw: str) -> str {
-    let b: [u8] = raw
-    let out = std.bytes.Bytes.with_capacity(b.len() + 4u64)
-    for i: u64 in 0..b.len() {
-        let ch = b[i]
-        if ch == '%' || ch == '_' || ch == '\\' {
-            out.push_byte('\\')
-        }
-        out.push_byte(ch)
-    }
-    out.to_str() ?? raw.clone()
 }
 
 fn push_item_row(mut out: std.bytes.Bytes, row: view bsqlite.OutRow) {
@@ -70,10 +45,15 @@ fn push_item_row(mut out: std.bytes.Bytes, row: view bsqlite.OutRow) {
     out.push_i64(cell_i64(row, 3u64))
     out.push_str(",\"notes\":")
     push_json_str(mut out, cell_str(row, 4u64))
+    out.push_str(",\"project_id\":")
+    match cell_opt_i64(row, 5u64) {
+        .Some(pid) => out.push_i64(pid),
+        .None => out.push_str("null"),
+    }
     out.push_str(",\"created_at\":")
-    out.push_i64(cell_i64(row, 5u64))
-    out.push_str(",\"updated_at\":")
     out.push_i64(cell_i64(row, 6u64))
+    out.push_str(",\"updated_at\":")
+    out.push_i64(cell_i64(row, 7u64))
     out.push_str("}")
 }
 
@@ -96,7 +76,7 @@ pub fn items_list(
                 body: error_envelope(
                     "invalid_query",
                     message,
-                    "Use fields id, title, status, priority, notes, created_at, updated_at with ops eq|ne|gt|gte|lt|lte|contains.",
+                    "Use fields id, title, status, priority, notes, project_id, created_at, updated_at with ops eq|ne|gt|gte|lt|lte|contains.",
                     false,
                     request_id,
                 ),
@@ -105,113 +85,42 @@ pub fn items_list(
         },
     }
     let dry_run = spec.dry_run || dry_run_header
-    let sql = std.bytes.Bytes.new()
-    sql.push_str("SELECT id, title, status, priority, notes, created_at, updated_at FROM items")
-    let params = Vec.new<bsqlite.OwnedVal>()
-    let has_where = false
-
-    for i: u64 in 0..spec.filters.len() {
-        let f = spec.filters[i].clone()
-        if !is_valid_item_field(f.field) {
-            return ModelReply {
-                status: 400u16,
-                body: error_envelope(
-                    "unknown_field",
-                    "unknown filter field: ${f.field}",
-                    "Allowed fields: id, title, status, priority, notes, created_at, updated_at.",
-                    false,
-                    request_id,
-                ),
-                target_id: "",
-            }
-        }
-        sql.push_str(if has_where { " AND " } else { " WHERE " })
-        has_where = true
-        sql.push_str(f.field)
-        match f.op {
-            "eq" => sql.push_str(" = ?"),
-            "ne" => sql.push_str(" != ?"),
-            "gt" => sql.push_str(" > ?"),
-            "gte" => sql.push_str(" >= ?"),
-            "lt" => sql.push_str(" < ?"),
-            "lte" => sql.push_str(" <= ?"),
-            "contains" => sql.push_str(" LIKE ? ESCAPE '\\'"),
-            _ => sql.push_str(" = ?"),
-        }
-        if f.op == "contains" {
-            let escaped = escape_like(f.value)
-            params.push(.Text(std.bytes.of_str("%${escaped}%")))
-        } else if is_numeric_item_field(f.field) {
-            let n = std.num.parse_i64(f.value) catch {
-                _ => {
-                    return ModelReply {
-                        status: 400u16,
-                        body: error_envelope(
-                            "invalid_number",
-                            "field '${f.field}' expects an integer",
-                            "Pass a base-10 integer value.",
-                            false,
-                            request_id,
-                        ),
-                        target_id: "",
-                    }
-                },
-            }
-            params.push(.Int(n))
-        } else {
-            params.push(.Text(std.bytes.of_str(f.value)))
-        }
-    }
-
-    if spec.sorts.is_empty() {
-        sql.push_str(" ORDER BY id DESC")
-    } else {
-        sql.push_str(" ORDER BY ")
-        for i: u64 in 0..spec.sorts.len() {
-            let s = spec.sorts[i].clone()
-            if !is_valid_item_field(s.field) {
-                return ModelReply {
-                    status: 400u16,
-                    body: error_envelope(
-                        "unknown_sort_field",
-                        "unknown sort field: ${s.field}",
-                        "Allowed sort fields: id, title, status, priority, notes, created_at, updated_at.",
-                        false,
-                        request_id,
-                    ),
-                    target_id: "",
-                }
-            }
-            if i > 0u64 { sql.push_str(", ") }
-            sql.push_str(s.field)
-            sql.push_str(if s.dir == "desc" { " DESC" } else { " ASC" })
-        }
-    }
-    sql.push_str(" LIMIT ? OFFSET ?")
-    params.push(.Int(spec.limit.to_i64()))
-    params.push(.Int(spec.offset.to_i64()))
-
-    let sql_str = sql.to_str() ?? ""
+    let limit = spec.limit
+    let offset = spec.offset
     let spec_json = ba.query_spec_py_parse_query_spec.encode_spec(spec)
+    let qs = match QuerySet.for_model(items_model()).apply_spec(spec) {
+        .Ok(q) => move q,
+        .Err(msg) => return ModelReply {
+            status: 400u16,
+            body: error_envelope("unknown_field", msg, "Allowed fields: id, title, status, priority, notes, project_id, created_at, updated_at.", false, request_id),
+            target_id: "",
+        },
+    }
+    let plan = match qs.to_select_sql(["id", "title", "status", "priority", "notes", "project_id", "created_at", "updated_at"]) {
+        .Ok(p) => move p,
+        .Err(msg) => return ModelReply {
+            status: 400u16,
+            body: error_envelope("invalid_query", msg, "Check filter field names and integer values.", false, request_id),
+            target_id: "",
+        },
+    }
     if dry_run {
         let out = std.bytes.Bytes.new()
         out.push_str("{\"dry_run\":true,\"sql\":")
-        push_json_str(mut out, sql_str)
+        push_json_str(mut out, plan.sql)
         out.push_str(",\"param_count\":")
-        out.push_u64(params.len())
+        out.push_u64(plan.params.len())
         out.push_str(",\"query_spec\":")
         out.push_str(spec_json)
         out.push_str("}")
         return ModelReply { status: 200u16, body: out.to_str() ?? "{}", target_id: "" }
     }
 
-    let rs = db.query_params(sql_str, params.view_of()) catch {
-        _ => {
-            return ModelReply {
-                status: 500u16,
-                body: error_envelope("db_error", "query failed", "Retry or inspect dracula check.", true, request_id),
-                target_id: "",
-            }
+    let rs = db.query_params(plan.sql, plan.params.view_of()) catch {
+        _ => return ModelReply {
+            status: 500u16,
+            body: error_envelope("db_error", "query failed", "Retry or inspect dracula check.", true, request_id),
+            target_id: "",
         },
     }
     let out = std.bytes.Bytes.new()
@@ -225,9 +134,9 @@ pub fn items_list(
     out.push_str("],\"count\":")
     out.push_u64(rs.len())
     out.push_str(",\"limit\":")
-    out.push_u64(spec.limit)
+    out.push_u64(limit)
     out.push_str(",\"offset\":")
-    out.push_u64(spec.offset)
+    out.push_u64(offset)
     out.push_str(",\"query_spec\":")
     out.push_str(spec_json)
     out.push_str("}")
@@ -236,15 +145,13 @@ pub fn items_list(
 
 pub fn items_get(mut db: bsqlite.Database, id: i64, request_id: str) -> ModelReply needs { std.sys.Fs } {
     let rs = db.query_params(
-        "SELECT id, title, status, priority, notes, created_at, updated_at FROM items WHERE id = ?",
+        "SELECT id, title, status, priority, notes, project_id, created_at, updated_at FROM items WHERE id = ?",
         [.Int(id)],
     ) catch {
-        _ => {
-            return ModelReply {
-                status: 500u16,
-                body: error_envelope("db_error", "lookup failed", "Retry the request.", true, request_id),
-                target_id: "${id}",
-            }
+        _ => return ModelReply {
+            status: 500u16,
+            body: error_envelope("db_error", "lookup failed", "Retry the request.", true, request_id),
+            target_id: "${id}",
         },
     }
     if rs.get(0u64) is .Some(row) {
@@ -252,15 +159,16 @@ pub fn items_get(mut db: bsqlite.Database, id: i64, request_id: str) -> ModelRep
     } else {
         ModelReply {
             status: 404u16,
-            body: error_envelope(
-                "not_found",
-                "item ${id} not found",
-                "Call GET /api/v1/items or list_items to inspect valid IDs.",
-                false,
-                request_id,
-            ),
+            body: error_envelope("not_found", "item ${id} not found", "Call GET /api/v1/items or list_items to inspect valid IDs.", false, request_id),
             target_id: "${id}",
         }
+    }
+}
+
+fn project_val(opt: Option<i64>) -> bsqlite.OwnedVal {
+    match opt {
+        .Some(pid) if pid > 0i64 => .Int(pid),
+        _ => .Null,
     }
 }
 
@@ -271,50 +179,31 @@ pub fn items_create(
     request_id: str,
 ) -> ModelReply needs { std.sys.Fs, std.sys.Clock } {
     let input = std.json.decode<CreateItemInput>(body_json) catch {
-        _ => {
-            return ModelReply {
-                status: 400u16,
-                body: error_envelope(
-                    "invalid_json",
-                    "could not decode CreateItemInput",
-                    "Send JSON object with required 'title' (string) and optional 'status', 'priority' (1-5), 'notes'.",
-                    false,
-                    request_id,
-                ),
-                target_id: "",
-            }
+        _ => return ModelReply {
+            status: 400u16,
+            body: error_envelope("invalid_json", "could not decode CreateItemInput", "Send JSON object with required 'title' and optional 'status', 'priority' (1-5), 'notes', 'project_id'.", false, request_id),
+            target_id: "",
         },
     }
     let title = input.title.trim()
     if title.is_empty() || title.len() > 200u64 {
-        return ModelReply {
-            status: 400u16,
-            body: error_envelope("validation_error", "title must be 1..200 bytes", "Provide a short non-empty title.", false, request_id),
-            target_id: "",
-        }
+        return ModelReply { status: 400u16, body: error_envelope("validation_error", "title must be 1..200 bytes", "Provide a short non-empty title.", false, request_id), target_id: "" }
     }
     let status = input.status ?? "open"
     if !is_valid_status(status) {
-        return ModelReply {
-            status: 400u16,
-            body: error_envelope("validation_error", "invalid status: ${status}", "Use one of: open, in_progress, done.", false, request_id),
-            target_id: "",
-        }
+        return ModelReply { status: 400u16, body: error_envelope("validation_error", "invalid status: ${status}", "Use one of: open, in_progress, done.", false, request_id), target_id: "" }
     }
     let priority = input.priority ?? 3i64
     if priority < 1i64 || priority > 5i64 {
-        return ModelReply {
-            status: 400u16,
-            body: error_envelope("validation_error", "priority must be between 1 and 5", "Set priority to an integer in 1..5.", false, request_id),
-            target_id: "",
-        }
+        return ModelReply { status: 400u16, body: error_envelope("validation_error", "priority must be between 1 and 5", "Set priority to an integer in 1..5.", false, request_id), target_id: "" }
     }
     let notes = input.notes ?? ""
     if notes.len() > MAX_NOTES_BYTES {
-        return ModelReply {
-            status: 400u16,
-            body: error_envelope("validation_error", "notes exceeds ${MAX_NOTES_BYTES} bytes", "Shorten the notes field.", false, request_id),
-            target_id: "",
+        return ModelReply { status: 400u16, body: error_envelope("validation_error", "notes exceeds ${MAX_NOTES_BYTES} bytes", "Shorten the notes field.", false, request_id), target_id: "" }
+    }
+    if input.project_id is .Some(pid) {
+        if pid <= 0i64 {
+            return ModelReply { status: 400u16, body: error_envelope("validation_error", "project_id must be positive", "Pass an existing project id or omit project_id.", false, request_id), target_id: "" }
         }
     }
     if dry_run {
@@ -327,38 +216,32 @@ pub fn items_create(
         out.push_i64(priority)
         out.push_str(",\"notes\":")
         push_json_str(mut out, notes)
+        out.push_str(",\"project_id\":")
+        match input.project_id { .Some(pid) => out.push_i64(pid), .None => out.push_str("null") }
         out.push_str("}}")
         return ModelReply { status: 200u16, body: out.to_str() ?? "{}", target_id: "dry_run" }
     }
     let now = unix_now_s()
     let rs = db.returning_params(
-        "INSERT INTO items (title, status, priority, notes, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?) RETURNING id, title, status, priority, notes, created_at, updated_at",
+        "INSERT INTO items (title, status, priority, notes, project_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id, title, status, priority, notes, project_id, created_at, updated_at",
         [
             .Text(std.bytes.of_str(title)),
             .Text(std.bytes.of_str(status)),
             .Int(priority),
             .Text(std.bytes.of_str(notes)),
+            project_val(input.project_id),
             .Int(now),
             .Int(now),
         ],
     ) catch {
-        _ => {
-            return ModelReply {
-                status: 500u16,
-                body: error_envelope("db_error", "insert failed", "Retry with the same Idempotency-Key.", true, request_id),
-                target_id: "",
-            }
-        },
+        bsqlite.Error.Constraint => return ModelReply { status: 400u16, body: error_envelope("foreign_key_error", "referenced project_id does not exist", "Create the project first via POST /api/v1/projects.", false, request_id), target_id: "" },
+        _ => return ModelReply { status: 500u16, body: error_envelope("db_error", "insert failed", "Retry with the same Idempotency-Key.", true, request_id), target_id: "" },
     }
     if rs.get(0u64) is .Some(row) {
         let tid = "${cell_i64(row, 0u64)}"
         ModelReply { status: 201u16, body: row_to_json(row), target_id: move tid }
     } else {
-        ModelReply {
-            status: 500u16,
-            body: error_envelope("db_error", "insert returned no row", "Inspect dracula check.", true, request_id),
-            target_id: "",
-        }
+        ModelReply { status: 500u16, body: error_envelope("db_error", "insert returned no row", "Inspect dracula check.", true, request_id), target_id: "" }
     }
 }
 
@@ -370,63 +253,37 @@ pub fn items_patch(
     request_id: str,
 ) -> ModelReply needs { std.sys.Fs, std.sys.Clock } {
     let input = std.json.decode<PatchItemInput>(body_json) catch {
-        _ => {
-            return ModelReply {
-                status: 400u16,
-                body: error_envelope("invalid_json", "could not decode PatchItemInput", "Send a JSON object with optional title, status, priority, notes.", false, request_id),
-                target_id: "${id}",
-            }
-        },
+        _ => return ModelReply { status: 400u16, body: error_envelope("invalid_json", "could not decode PatchItemInput", "Send a JSON object with optional title, status, priority, notes, project_id.", false, request_id), target_id: "${id}" },
     }
     let existing = db.query_params(
-        "SELECT id, title, status, priority, notes, created_at, updated_at FROM items WHERE id = ?",
+        "SELECT id, title, status, priority, notes, project_id, created_at, updated_at FROM items WHERE id = ?",
         [.Int(id)],
     ) catch {
-        _ => {
-            return ModelReply {
-                status: 500u16,
-                body: error_envelope("db_error", "lookup failed", "Retry the request.", true, request_id),
-                target_id: "${id}",
-            }
-        },
+        _ => return ModelReply { status: 500u16, body: error_envelope("db_error", "lookup failed", "Retry the request.", true, request_id), target_id: "${id}" },
     }
     let .Some(cur) = existing.get(0u64) else {
-        return ModelReply {
-            status: 404u16,
-            body: error_envelope("not_found", "item ${id} not found", "Check item ID before patching.", false, request_id),
-            target_id: "${id}",
-        }
+        return ModelReply { status: 404u16, body: error_envelope("not_found", "item ${id} not found", "Check item ID before patching.", false, request_id), target_id: "${id}" }
     }
     let title = match input.title { .Some(t) => t.trim(), .None => cell_str(cur, 1u64) }
     if title.is_empty() || title.len() > 200u64 {
-        return ModelReply {
-            status: 400u16,
-            body: error_envelope("validation_error", "title must be 1..200 bytes", "Provide a non-empty title.", false, request_id),
-            target_id: "${id}",
-        }
+        return ModelReply { status: 400u16, body: error_envelope("validation_error", "title must be 1..200 bytes", "Provide a non-empty title.", false, request_id), target_id: "${id}" }
     }
     let status = match input.status { .Some(s) => s, .None => cell_str(cur, 2u64) }
     if !is_valid_status(status) {
-        return ModelReply {
-            status: 400u16,
-            body: error_envelope("validation_error", "invalid status: ${status}", "Use one of: open, in_progress, done.", false, request_id),
-            target_id: "${id}",
-        }
+        return ModelReply { status: 400u16, body: error_envelope("validation_error", "invalid status: ${status}", "Use one of: open, in_progress, done.", false, request_id), target_id: "${id}" }
     }
     let priority = match input.priority { .Some(p) => p, .None => cell_i64(cur, 3u64) }
     if priority < 1i64 || priority > 5i64 {
-        return ModelReply {
-            status: 400u16,
-            body: error_envelope("validation_error", "priority must be between 1 and 5", "Set priority in 1..5.", false, request_id),
-            target_id: "${id}",
-        }
+        return ModelReply { status: 400u16, body: error_envelope("validation_error", "priority must be between 1 and 5", "Set priority in 1..5.", false, request_id), target_id: "${id}" }
     }
     let notes = match input.notes { .Some(n) => n, .None => cell_str(cur, 4u64) }
     if notes.len() > MAX_NOTES_BYTES {
-        return ModelReply {
-            status: 400u16,
-            body: error_envelope("validation_error", "notes exceeds ${MAX_NOTES_BYTES} bytes", "Shorten the notes field.", false, request_id),
-            target_id: "${id}",
+        return ModelReply { status: 400u16, body: error_envelope("validation_error", "notes exceeds ${MAX_NOTES_BYTES} bytes", "Shorten the notes field.", false, request_id), target_id: "${id}" }
+    }
+    let proj_id: Option<i64> = match input.project_id { .Some(p) => .Some(p), .None => cell_opt_i64(cur, 5u64) }
+    if input.project_id is .Some(pid) {
+        if pid <= 0i64 {
+            return ModelReply { status: 400u16, body: error_envelope("validation_error", "project_id must be positive", "Use an existing project id.", false, request_id), target_id: "${id}" }
         }
     }
     if dry_run {
@@ -446,32 +303,24 @@ pub fn items_patch(
     }
     let now = unix_now_s()
     let rs = db.returning_params(
-        "UPDATE items SET title = ?, status = ?, priority = ?, notes = ?, updated_at = ? WHERE id = ? RETURNING id, title, status, priority, notes, created_at, updated_at",
+        "UPDATE items SET title = ?, status = ?, priority = ?, notes = ?, project_id = ?, updated_at = ? WHERE id = ? RETURNING id, title, status, priority, notes, project_id, created_at, updated_at",
         [
             .Text(std.bytes.of_str(title)),
             .Text(std.bytes.of_str(status)),
             .Int(priority),
             .Text(std.bytes.of_str(notes)),
+            project_val(proj_id),
             .Int(now),
             .Int(id),
         ],
     ) catch {
-        _ => {
-            return ModelReply {
-                status: 500u16,
-                body: error_envelope("db_error", "update failed", "Retry with the same Idempotency-Key.", true, request_id),
-                target_id: "${id}",
-            }
-        },
+        bsqlite.Error.Constraint => return ModelReply { status: 400u16, body: error_envelope("foreign_key_error", "referenced project_id does not exist", "Check project id.", false, request_id), target_id: "${id}" },
+        _ => return ModelReply { status: 500u16, body: error_envelope("db_error", "update failed", "Retry with the same Idempotency-Key.", true, request_id), target_id: "${id}" },
     }
     if rs.get(0u64) is .Some(row) {
         ModelReply { status: 200u16, body: row_to_json(row), target_id: "${id}" }
     } else {
-        ModelReply {
-            status: 404u16,
-            body: error_envelope("not_found", "item ${id} not found", "Check item ID.", false, request_id),
-            target_id: "${id}",
-        }
+        ModelReply { status: 404u16, body: error_envelope("not_found", "item ${id} not found", "Check item ID.", false, request_id), target_id: "${id}" }
     }
 }
 
@@ -483,47 +332,22 @@ pub fn items_delete(
 ) -> ModelReply needs { std.sys.Fs } {
     if dry_run {
         let rs = db.query_params("SELECT id FROM items WHERE id = ?", [.Int(id)]) catch {
-            _ => {
-                return ModelReply {
-                    status: 500u16,
-                    body: error_envelope("db_error", "lookup failed", "Retry the request.", true, request_id),
-                    target_id: "${id}",
-                }
-            },
+            _ => return ModelReply { status: 500u16, body: error_envelope("db_error", "lookup failed", "Retry the request.", true, request_id), target_id: "${id}" },
         }
         if rs.is_empty() {
-            return ModelReply {
-                status: 404u16,
-                body: error_envelope("not_found", "item ${id} not found", "Check item ID before deleting.", false, request_id),
-                target_id: "${id}",
-            }
+            return ModelReply { status: 404u16, body: error_envelope("not_found", "item ${id} not found", "Check item ID before deleting.", false, request_id), target_id: "${id}" }
         }
-        return ModelReply {
-            status: 200u16,
-            body: "{\"dry_run\":true,\"action\":\"delete_item\",\"would_delete_id\":${id}}",
-            target_id: "${id}",
-        }
+        return ModelReply { status: 200u16, body: "{\"dry_run\":true,\"action\":\"delete_item\",\"would_delete_id\":${id}}", target_id: "${id}" }
     }
     let changed = db.exec_params("DELETE FROM items WHERE id = ?", [.Int(id)]) catch {
-        _ => {
-            return ModelReply {
-                status: 500u16,
-                body: error_envelope("db_error", "delete failed", "Retry with the same Idempotency-Key.", true, request_id),
-                target_id: "${id}",
-            }
-        },
+        _ => return ModelReply { status: 500u16, body: error_envelope("db_error", "delete failed", "Retry with the same Idempotency-Key.", true, request_id), target_id: "${id}" },
     }
     if changed == 0i64 {
-        return ModelReply {
-            status: 404u16,
-            body: error_envelope("not_found", "item ${id} not found", "Check item ID before deleting.", false, request_id),
-            target_id: "${id}",
-        }
+        return ModelReply { status: 404u16, body: error_envelope("not_found", "item ${id} not found", "Check item ID before deleting.", false, request_id), target_id: "${id}" }
     }
     ModelReply { status: 200u16, body: "{\"deleted\":true,\"id\":${id}}", target_id: "${id}" }
 }
 
-/// Runs a mutation alongside its audit row and optional 2xx idempotency cache in one transaction.
 pub fn run_item_tx(
     mut db: bsqlite.Database,
     op: str,
@@ -538,27 +362,5 @@ pub fn run_item_tx(
     body_hash: str,
     request_id: str,
 ) -> ModelReply needs { std.sys.Fs, std.sys.Clock } {
-    db.transaction_immediate() { tx =>
-        let r = match op {
-            "create" => items_create(mut tx, body_json, dry_run, request_id),
-            "patch" => items_patch(mut tx, item_id, body_json, dry_run, request_id),
-            "delete" => items_delete(mut tx, item_id, dry_run, request_id),
-            _ => ModelReply {
-                status: 500u16,
-                body: error_envelope("internal_error", "unknown mutation op", "Report bug.", false, request_id),
-                target_id: "",
-            },
-        }
-        record_audit(mut tx, request_id, actor, action, "items", r.target_id, dry_run, r.status)?
-        if !dry_run && !idem_key.is_empty() && r.status >= 200u16 && r.status < 300u16 {
-            save_idempotency(mut tx, idem_key, req_method, path, body_hash, r.status, r.body)?
-        }
-        r
-    } catch {
-        _ => ModelReply {
-            status: 500u16,
-            body: error_envelope("db_error", "transaction failed and rolled back", "Retry with the same Idempotency-Key.", true, request_id),
-            target_id: "",
-        },
-    }
+    run_resource_tx(mut db, "items", op, item_id, body_json, dry_run, actor, action, req_method, path, idem_key, body_hash, request_id)
 }

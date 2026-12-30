@@ -1,7 +1,7 @@
-/// Agent-first JSON helpers and structured error envelopes.
+/// Agent-first JSON helpers, structured error envelopes, and hardened HTTP response writers.
 namespace dracula
 
-pub const VERSION: str = "0.1.0-prealpha"
+pub const VERSION: str = "0.2.0-alpha"
 
 pub fn push_json_str(mut out: std.bytes.Bytes, s: str) {
     std.json.push_str_with(
@@ -39,6 +39,46 @@ pub fn error_envelope(
     out.to_str() ?? "{\"error\":{\"code\":\"internal\"}}"
 }
 
+fn push_security_headers(mut tx: std.bytes.Bytes, r: http.ResponseWriter) {
+    let _ = http.push_header(mut tx, r, "X-Content-Type-Options", "nosniff")
+    let _ = http.push_header(mut tx, r, "X-Frame-Options", "DENY")
+    let _ = http.push_header(mut tx, r, "Referrer-Policy", "same-origin")
+    let _ = http.push_header(mut tx, r, "Content-Security-Policy", "default-src 'self'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
+}
+
+pub fn write_full_response(
+    mut tx: std.bytes.Bytes,
+    status: u16,
+    content_type: str,
+    body: str,
+    request_id: str,
+    extra_headers: [(str, str)],
+    date: [u8],
+    close: bool,
+) {
+    let b: [u8] = body
+    let r = http.begin_response(mut tx, status, date)
+    if !content_type.is_empty() {
+        let _ = http.push_header(mut tx, r, "Content-Type", content_type)
+    }
+    let _ = http.push_header(mut tx, r, "X-Request-Id", request_id)
+    let _ = http.push_header(mut tx, r, "X-Dracula-Version", VERSION)
+    push_security_headers(mut tx, r)
+    for i: u64 in 0..extra_headers.len() {
+        let _ = http.push_header(mut tx, r, extra_headers[i].0, extra_headers[i].1)
+    }
+    if close {
+        let _ = http.push_header(mut tx, r, "Connection", "close")
+    }
+    if status != 204u16 && status != 304u16 {
+        let _ = http.push_header(mut tx, r, "Content-Length", "${b.len()}")
+    }
+    http.finish_headers(mut tx, move r)
+    if b.len() > 0u64 && status != 204u16 && status != 304u16 {
+        tx.push_bytes(b)
+    }
+}
+
 pub fn write_json_response(
     mut tx: std.bytes.Bytes,
     status: u16,
@@ -48,21 +88,10 @@ pub fn write_json_response(
     date: [u8],
     close: bool,
 ) {
-    let b: [u8] = body
-    let r = http.begin_response(mut tx, status, date)
-    let _ = http.push_header(mut tx, r, "Content-Type", "application/json; charset=utf-8")
-    let _ = http.push_header(mut tx, r, "X-Request-Id", request_id)
-    let _ = http.push_header(mut tx, r, "X-Dracula-Version", VERSION)
     if replayed {
-        let _ = http.push_header(mut tx, r, "X-Idempotency-Replayed", "true")
-    }
-    if close {
-        let _ = http.push_header(mut tx, r, "Connection", "close")
-    }
-    let _ = http.push_header(mut tx, r, "Content-Length", "${b.len()}")
-    http.finish_headers(mut tx, move r)
-    if b.len() > 0u64 {
-        tx.push_bytes(b)
+        write_full_response(mut tx, status, "application/json; charset=utf-8", body, request_id, [("X-Idempotency-Replayed", "true")], date, close)
+    } else {
+        write_full_response(mut tx, status, "application/json; charset=utf-8", body, request_id, [], date, close)
     }
 }
 
@@ -73,13 +102,35 @@ pub fn write_empty_response(
     date: [u8],
     close: bool,
 ) {
-    let r = http.begin_response(mut tx, status, date)
-    let _ = http.push_header(mut tx, r, "X-Request-Id", request_id)
-    let _ = http.push_header(mut tx, r, "X-Dracula-Version", VERSION)
-    if close {
-        let _ = http.push_header(mut tx, r, "Connection", "close")
+    write_full_response(mut tx, status, "", "", request_id, [], date, close)
+}
+
+pub fn write_html_response(
+    mut tx: std.bytes.Bytes,
+    status: u16,
+    body: str,
+    request_id: str,
+    extra_headers: [(str, str)],
+    date: [u8],
+    close: bool,
+) {
+    write_full_response(mut tx, status, "text/html; charset=utf-8", body, request_id, extra_headers, date, close)
+}
+
+pub fn write_redirect(
+    mut tx: std.bytes.Bytes,
+    location: str,
+    request_id: str,
+    extra_headers: [(str, str)],
+    date: [u8],
+    close: bool,
+) {
+    let hdrs = Vec.new<(str, str)>()
+    hdrs.push(("Location", location.clone()))
+    for i: u64 in 0..extra_headers.len() {
+        hdrs.push((extra_headers[i].0.clone(), extra_headers[i].1.clone()))
     }
-    http.finish_headers(mut tx, move r)
+    write_full_response(mut tx, 303u16, "text/plain; charset=utf-8", "", request_id, hdrs.view_of(), date, close)
 }
 
 pub fn parse_ipv4(host: str) -> u32 fails { std.Malformed } {

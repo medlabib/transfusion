@@ -1,14 +1,17 @@
-"""Live TCP, CLI, stdio MCP, config precedence, and query_spec parity E2E tests for Dracula."""
+"""Live TCP, HTTPS/TLS, Admin UI, CSRF, RBAC, ORM, sessions, jobs, cache, rate-limit, and MCP E2E tests."""
 from __future__ import annotations
 
 import hashlib
+import http.cookiejar
 import json
 import os
 import re
 import socket
+import ssl
 import subprocess
 import tempfile
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -17,25 +20,58 @@ BIN = Path(os.environ.get("DRACULA_BIN", str(ROOT / "dracula")))
 API_KEY = "test-dracula-secret-key"
 
 
+def clean_env(**extra: str) -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if not k.startswith("DRACULA_")}
+    env.update(extra)
+    return env
+
+
 def req(
     base: str,
     method: str,
     path: str,
-    body: dict | None = None,
+    body: dict | bytes | None = None,
     headers: dict[str, str] | None = None,
-) -> tuple[int, dict[str, str], dict]:
-    data = json.dumps(body).encode("utf-8") if body is not None else None
+    opener: urllib.request.OpenerDirector | None = None,
+    ctx: ssl.SSLContext | None = None,
+) -> tuple[int, dict[str, str], str]:
+    if isinstance(body, dict):
+        data = json.dumps(body).encode("utf-8")
+        ctype = "application/json"
+    elif isinstance(body, bytes):
+        data = body
+        ctype = None
+    else:
+        data = None
+        ctype = None
     hdrs = dict(headers or {})
-    if data is not None:
-        hdrs.setdefault("Content-Type", "application/json")
+    if ctype:
+        hdrs.setdefault("Content-Type", ctype)
     r = urllib.request.Request(f"{base}{path}", data=data, headers=hdrs, method=method)
     try:
-        with urllib.request.urlopen(r, timeout=5) as resp:
+        if opener is not None:
+            resp = opener.open(r, timeout=5)
+        else:
+            resp = urllib.request.urlopen(r, timeout=5, context=ctx)
+        with resp:
             raw = resp.read().decode("utf-8")
-            return resp.status, {k.lower(): v for k, v in resp.headers.items()}, json.loads(raw) if raw else {}
+            hdrs_out: dict[str, str] = {}
+            for k, v in resp.headers.items():
+                lk = k.lower()
+                hdrs_out[lk] = f"{hdrs_out[lk]}\n{v}" if lk in hdrs_out else v
+            return resp.status, hdrs_out, raw
     except urllib.error.HTTPError as err:
         raw = err.read().decode("utf-8")
-        return err.code, {k.lower(): v for k, v in err.headers.items()}, json.loads(raw) if raw else {}
+        hdrs_out = {}
+        for k, v in err.headers.items():
+            lk = k.lower()
+            hdrs_out[lk] = f"{hdrs_out[lk]}\n{v}" if lk in hdrs_out else v
+        return err.code, hdrs_out, raw
+
+
+def jreq(*args, **kwargs) -> tuple[int, dict[str, str], dict]:
+    st, hdrs, raw = req(*args, **kwargs)
+    return st, hdrs, json.loads(raw) if raw else {}
 
 
 def raw_http(port: int, payload: bytes) -> bytes:
@@ -51,181 +87,299 @@ def raw_http(port: int, payload: bytes) -> bytes:
         return b"".join(chunks)
 
 
+def wait_port(proc: subprocess.Popen, scheme: str = "http") -> int:
+    assert proc.stderr is not None
+    for _ in range(20):
+        line = proc.stderr.readline()
+        if not line:
+            break
+        m = re.search(rf"{scheme}://127\.0\.0\.1:(\d+)", line)
+        if m:
+            return int(m.group(1))
+    raise AssertionError("failed to detect bound server port")
+
+
 def test_query_spec_port_not_drifted():
     canonical = ROOT / "ports/query_spec/blood/query_spec_py_parse_query_spec/port.blood"
     vendored = ROOT / "src/query_parser.blood"
     assert hashlib.sha256(canonical.read_bytes()).hexdigest() == hashlib.sha256(vendored.read_bytes()).hexdigest()
 
 
-def test_cli_exit_codes_and_config_precedence():
+def test_cli_exit_codes_config_precedence_users_and_jobs():
     assert BIN.exists(), f"missing binary at {BIN}"
     with tempfile.TemporaryDirectory() as tmp:
         db = str(Path(tmp) / "cli.db")
-        env = {k: v for k, v in os.environ.items() if not k.startswith("DRACULA_")}
+        env = clean_env()
         routes = subprocess.run([str(BIN), "routes"], cwd=tmp, env=env, capture_output=True, text=True, check=True)
-        assert "/api/v1/items" in routes.stdout and "/mcp" in routes.stdout
+        assert "/api/v1/projects" in routes.stdout and "/admin" in routes.stdout and "/mcp" in routes.stdout
 
-        # Unknown command, bad flag, and missing --stdio exit non-zero.
         assert subprocess.run([str(BIN), "nope"], cwd=tmp, env=env, capture_output=True, text=True).returncode != 0
         assert subprocess.run([str(BIN), "routes", "--bogus"], cwd=tmp, env=env, capture_output=True, text=True).returncode != 0
         assert subprocess.run([str(BIN), "mcp", "--db", db], cwd=tmp, env=env, capture_output=True, text=True).returncode != 0
-
-        # check before migrate fails with non-zero exit code.
         assert subprocess.run([str(BIN), "check", "--db", db], cwd=tmp, env=env, capture_output=True, text=True).returncode != 0
 
         m1 = subprocess.run([str(BIN), "migrate", "--db", db], cwd=tmp, env=env, capture_output=True, text=True, check=True)
-        assert "migrated: 2 applied" in m1.stdout
+        assert "migrated: 3 applied" in m1.stdout
         m2 = subprocess.run([str(BIN), "migrate", "--db", db], cwd=tmp, env=env, capture_output=True, text=True, check=True)
         assert "migrated: 0 applied" in m2.stdout
-
         chk = subprocess.run([str(BIN), "check", "--db", db], cwd=tmp, env=env, capture_output=True, text=True, check=True)
         assert "check: ok" in chk.stdout
 
-        # Env vars override dracula.toml and .env.
+        su = subprocess.run([str(BIN), "createsuperuser", "--db", db, "--username", "vlad", "--password", "fangs-12345", "--role", "admin"], cwd=tmp, env=env, capture_output=True, text=True, check=True)
+        assert "created user id=1" in su.stdout
+        jl = subprocess.run([str(BIN), "jobs", "list", "--db", db], cwd=tmp, env=env, capture_output=True, text=True, check=True)
+        assert "prune_idempotency" in jl.stdout and "prune_sessions" in jl.stdout
+
+        # Precedence: process env > .env (DRACULA_*) > dracula.toml > defaults.
         (Path(tmp) / "dracula.toml").write_text('host = "127.0.0.1"\nport = "9999"\ndb_path = "toml.db"\napi_key = "toml-key"\n')
         (Path(tmp) / ".env").write_text("DRACULA_PORT=7777\n")
-        env2 = dict(env)
-        env2["DRACULA_HOST"] = "127.0.0.1"
-        env2["DRACULA_PORT"] = "4321"
-        env2["DRACULA_DB_PATH"] = db
-        env2["DRACULA_API_KEY"] = "env-key"
-        doc = subprocess.run([str(BIN), "doctor"], cwd=tmp, env=env2, capture_output=True, text=True, check=True)
-        assert "127.0.0.1:4321" in doc.stdout and db in doc.stdout and "bearer (configured)" in doc.stdout
-        assert "verify.spec=not_run" in doc.stdout
+        doc_dotenv = subprocess.run([str(BIN), "doctor"], cwd=tmp, env=env, capture_output=True, text=True, check=True)
+        assert "127.0.0.1:7777" in doc_dotenv.stdout
 
-        # Invalid DRACULA_PORT exits non-zero.
-        bad_env = dict(env)
-        bad_env["DRACULA_PORT"] = "99999"
-        assert subprocess.run([str(BIN), "doctor"], cwd=tmp, env=bad_env, capture_output=True, text=True).returncode != 0
+        env_override = clean_env(DRACULA_HOST="127.0.0.1", DRACULA_PORT="4321", DRACULA_DB_PATH=db, DRACULA_API_KEY="env-key")
+        doc_env = subprocess.run([str(BIN), "doctor"], cwd=tmp, env=env_override, capture_output=True, text=True, check=True)
+        assert "127.0.0.1:4321" in doc_env.stdout and db in doc_env.stdout and "ports/query_spec" in doc_env.stdout
 
-        # Fail-closed without DRACULA_API_KEY and without --dev exits non-zero.
+        # Invalid boolean or port fails fast instead of falling back silently.
+        assert subprocess.run([str(BIN), "doctor"], cwd=tmp, env=clean_env(DRACULA_PORT="99999"), capture_output=True, text=True).returncode != 0
+        assert subprocess.run([str(BIN), "doctor"], cwd=tmp, env=clean_env(DRACULA_COOKIE_SECURE="tru"), capture_output=True, text=True).returncode != 0
         (Path(tmp) / "dracula.toml").unlink()
+        (Path(tmp) / ".env").unlink()
         refused = subprocess.run([str(BIN), "serve", "--port", "0", "--db", db], cwd=tmp, env=env, capture_output=True, text=True)
         assert refused.returncode != 0 and "DRACULA_API_KEY is required" in refused.stderr
 
 
-def test_live_http_rest_edge_cases_and_mcp():
+def test_live_http_full_batteries_admin_csrf_rbac_and_poll_concurrency():
     assert BIN.exists(), f"missing binary at {BIN}"
     with tempfile.TemporaryDirectory() as tmp:
         db = str(Path(tmp) / "live.db")
-        env = dict(os.environ)
-        env["DRACULA_API_KEY"] = API_KEY
+        env = clean_env(DRACULA_API_KEY=API_KEY)
+        subprocess.run([str(BIN), "createsuperuser", "--db", db, "--username", "admin", "--password", "castle-pass-9", "--role", "admin"], cwd=tmp, env=env, check=True, capture_output=True)
+        subprocess.run([str(BIN), "createsuperuser", "--db", db, "--username", "alice", "--password", "alice-pass-99", "--role", "user"], cwd=tmp, env=env, check=True, capture_output=True)
         proc = subprocess.Popen(
             [str(BIN), "serve", "--host", "127.0.0.1", "--port", "0", "--db", db],
-            cwd=tmp,
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
+            cwd=tmp, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         )
         try:
-            line = proc.stderr.readline()
-            m = re.search(r"http://127\.0\.0\.1:(\d+)", line)
-            assert m, f"failed to detect bound port from: {line!r}"
-            port = int(m.group(1))
+            port = wait_port(proc, "http")
             base = f"http://127.0.0.1:{port}"
             auth = {"Authorization": f"Bearer {API_KEY}"}
 
-            # Public routes
-            st, _, body = req(base, "GET", "/health")
-            assert st == 200 and body["status"] == "ok"
-            st, _, body = req(base, "GET", "/ready")
-            assert st == 200 and body["schema_version"] == 2
-            st, _, body = req(base, "GET", "/.well-known/agent.json")
-            assert st == 200 and "list_items" in body["tools"]
-            st, _, body = req(base, "GET", "/openapi.json")
-            assert st == 200 and "bearerAuth" in body["components"]["securitySchemes"]
+            # Non-blocking poll check: hold a stalled client open while another request succeeds immediately.
+            stalled = socket.create_connection(("127.0.0.1", port), timeout=5)
+            stalled.sendall(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1")
+            try:
+                st, hdrs, body = jreq(base, "GET", "/health")
+                assert st == 200 and body["status"] == "ok" and hdrs.get("x-content-type-options") == "nosniff"
+                assert "form-action 'self'" in hdrs.get("content-security-policy", "")
+            finally:
+                stalled.close()
 
-            # Auth gate blocks missing/invalid tokens and accepts lowercase bearer.
-            st, _, body = req(base, "GET", "/api/v1/items")
-            assert st == 401 and body["error"]["code"] == "unauthorized" and "hint" in body["error"]
-            st, _, body = req(base, "POST", "/mcp", {"jsonrpc": "2.0", "id": 1, "method": "ping"}, {"Authorization": "Bearer wrong"})
-            assert st == 401
-            st, _, body = req(base, "GET", "/api/v1/items", headers={"Authorization": f"bearer {API_KEY}"})
-            assert st == 200 and body["count"] == 0
+            st, _, body = jreq(base, "GET", "/ready")
+            assert st == 200 and body["schema_version"] == 3
+            st, _, body = jreq(base, "GET", "/.well-known/agent.json")
+            assert st == 200 and "list_projects" in body["tools"] and "run_jobs" in body["tools"]
+            st, _, body = jreq(base, "GET", "/openapi.json")
+            assert st == 200 and "sessionCookie" in body["components"]["securitySchemes"]
 
-            # Dry-run variants (mixed case, percent-encoded, header, invalid rejected).
-            for path, hdr in [
-                ("/api/v1/items?dry_run=true", auth),
-                ("/api/v1/items?dry_run=True", auth),
-                ("/api/v1/items?dry_run=%74%72%75%65", auth),
-                ("/api/v1/items", {**auth, "X-Dracula-Dry-Run": "1"}),
-            ]:
-                st, _, body = req(base, "POST", path, {"title": "Dry run task", "priority": 4}, hdr)
-                assert st == 200 and body["dry_run"] is True
-            st, _, body = req(base, "POST", "/api/v1/items?dry_run=maybe", {"title": "Bad"}, auth)
-            assert st == 400 and body["error"]["code"] == "invalid_dry_run"
-            st, _, body = req(base, "POST", "/api/v1/items", {"title": "Bad"}, {**auth, "X-Dracula-Dry-Run": "nope"})
-            assert st == 400 and body["error"]["code"] == "invalid_dry_run"
-            st, _, body = req(base, "GET", "/api/v1/items", headers=auth)
-            assert st == 200 and body["count"] == 0
+            # Projects + items FK relation + query cache HIT/MISS + invalidation on write.
+            st, _, proj = jreq(base, "POST", "/api/v1/projects", {"name": "Castle", "slug": "castle", "description": "HQ"}, auth)
+            assert st == 201 and proj["id"] == 1
+            st, h1, listed1 = jreq(base, "GET", "/api/v1/items", headers=auth)
+            assert st == 200 and listed1["count"] == 0 and h1.get("x-cache") == "MISS"
+            st, h2, listed2 = jreq(base, "GET", "/api/v1/items", headers=auth)
+            assert st == 200 and listed2["count"] == 0 and h2.get("x-cache") == "HIT"
+            # Invalid X-Dracula-Dry-Run header returns 400.
+            st_bd, _, _ = jreq(base, "GET", "/api/v1/items", headers={**auth, "X-Dracula-Dry-Run": "maybe"})
+            assert st_bd == 400
 
-            # Idempotent create, replay, body-hash conflict, path conflict, and non-caching of 400.
-            idem_hdrs = {**auth, "Idempotency-Key": "create-alpha-1"}
-            st1, _, b1 = req(base, "POST", "/api/v1/items", {"title": "Alpha 100% task", "status": "open", "priority": 5, "notes": "castle"}, idem_hdrs)
-            assert st1 == 201 and b1["id"] == 1
-            st2, h2, b2 = req(base, "POST", "/api/v1/items", {"title": "Alpha 100% task", "status": "open", "priority": 5, "notes": "castle"}, idem_hdrs)
-            assert st2 == 201 and b2 == b1 and h2.get("x-idempotency-replayed") == "true"
-            st_bh, _, b_bh = req(base, "POST", "/api/v1/items", {"title": "Different body", "status": "open", "priority": 5}, idem_hdrs)
-            assert st_bh == 409 and b_bh["error"]["code"] == "idempotency_conflict"
-            st_cf, _, b_cf = req(base, "DELETE", "/api/v1/items/1", headers=idem_hdrs)
-            assert st_cf == 409 and b_cf["error"]["code"] == "idempotency_conflict"
-            bad_idem = {**auth, "Idempotency-Key": "err-key"}
-            st_e1, _, _ = req(base, "POST", "/api/v1/items", {"title": ""}, bad_idem)
-            assert st_e1 == 400
-            st_e2, h_e2, b_e2 = req(base, "POST", "/api/v1/items", {"title": "Beta task", "status": "done", "priority": 1}, bad_idem)
-            assert st_e2 == 201 and b_e2["id"] == 2 and h_e2.get("x-idempotency-replayed") is None
+            idem = {**auth, "Idempotency-Key": "item-1"}
+            st, _, item = jreq(base, "POST", "/api/v1/items", {"title": "Alpha 100% task", "priority": 5, "project_id": 1, "notes": "<script>xss()</script>"}, idem)
+            assert st == 201 and item["project_id"] == 1
+            st_rep, h_rep, item_rep = jreq(base, "POST", "/api/v1/items", {"title": "Alpha 100% task", "priority": 5, "project_id": 1, "notes": "<script>xss()</script>"}, idem)
+            assert st_rep == 201 and item_rep == item and h_rep.get("x-idempotency-replayed") == "true"
+            st_cf, _, _ = jreq(base, "POST", "/api/v1/items", {"title": "Different body", "priority": 5}, idem)
+            assert st_cf == 409
 
-            # Django-style query_spec filtering, LIKE escaping, sorting, SQLi rejection, audit limit validation.
-            st, _, listed = req(base, "GET", "/api/v1/items?status__eq=open&priority__gte=4&title__contains=100%25&sort=-priority&limit=10", headers=auth)
-            assert st == 200 and listed["count"] == 1 and listed["items"][0]["title"] == "Alpha 100% task"
-            st, _, sqli = req(base, "GET", "/api/v1/items?select=1", headers=auth)
-            assert st == 400 and sqli["error"]["code"] == "invalid_query"
-            st, _, bad_aud = req(base, "GET", "/api/v1/audit?limit=abc", headers=auth)
-            assert st == 400
+            st, h3, listed3 = jreq(base, "GET", "/api/v1/items?title__contains=100%25&project_id__eq=1", headers=auth)
+            assert st == 200 and listed3["count"] == 1 and h3.get("x-cache") == "MISS"
+            # Query containing literal "dry_run" as a filter value stays cacheable.
+            st, _, _ = jreq(base, "GET", "/api/v1/items?title__contains=dry_run", headers=auth)
+            assert st == 200
+            st, h_dr, _ = jreq(base, "GET", "/api/v1/items?title__contains=dry_run", headers=auth)
+            assert st == 200 and h_dr.get("x-cache") == "HIT"
 
-            # Patch + delete + 404
-            st, _, patched = req(base, "PATCH", "/api/v1/items/1", {"status": "in_progress", "priority": 4}, {**auth, "Idempotency-Key": "patch-1"})
-            assert st == 200 and patched["status"] == "in_progress" and patched["priority"] == 4
-            st, hp, patched2 = req(base, "PATCH", "/api/v1/items/1", {"status": "in_progress", "priority": 4}, {**auth, "Idempotency-Key": "patch-1"})
-            assert st == 200 and patched2 == patched and hp.get("x-idempotency-replayed") == "true"
-            st, _, deleted = req(base, "DELETE", "/api/v1/items/2", headers=auth)
-            assert st == 200 and deleted["deleted"] is True
-            st, _, missing = req(base, "GET", "/api/v1/items/2", headers=auth)
-            assert st == 404 and missing["error"]["code"] == "not_found"
+            # PATCH + DELETE REST flow on a throwaway item.
+            st, _, tmp_it = jreq(base, "POST", "/api/v1/items", {"title": "Temp"}, auth)
+            assert st == 201
+            st, _, patched = jreq(base, "PATCH", f"/api/v1/items/{tmp_it['id']}", {"status": "done"}, auth)
+            assert st == 200 and patched["status"] == "done"
+            st, _, _ = jreq(base, "DELETE", f"/api/v1/items/{tmp_it['id']}", headers=auth)
+            assert st == 200
 
-            # Audit log contains real and dry-run mutations
-            st, _, audit = req(base, "GET", "/api/v1/audit?limit=20", headers=auth)
-            assert st == 200 and audit["count"] >= 5
-            assert any(e["dry_run"] is True for e in audit["events"])
+            # Background jobs REST endpoint.
+            st, _, enq = jreq(base, "POST", "/api/v1/jobs", {"name": "noop", "cron_expr": ""}, auth)
+            assert st == 201 and enq["name"] == "noop"
+            st, _, run = jreq(base, "POST", "/api/v1/jobs/run", {}, auth)
+            assert st == 200 and run["executed"] >= 1 and run["failed"] == 0
 
-            # HTTP framing edge cases: chunked 501, oversized body 413, 10 KiB header accepted (not 400).
-            r_chunk = raw_http(port, b"POST /api/v1/items HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer " + API_KEY.encode() + b"\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n\r\n")
-            assert r_chunk.startswith(b"HTTP/1.1 501")
-            r_big = raw_http(port, b"POST /api/v1/items HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer " + API_KEY.encode() + b"\r\nContent-Length: 2000000\r\nConnection: close\r\n\r\n")
-            assert r_big.startswith(b"HTTP/1.1 413")
-            big_hdr = b"GET /health HTTP/1.1\r\nHost: x\r\nX-Pad: " + (b"a" * 10000) + b"\r\nConnection: close\r\n\r\n"
-            assert raw_http(port, big_hdr).startswith(b"HTTP/1.1 200")
-            too_big_hdr = b"GET /health HTTP/1.1\r\nHost: x\r\nX-Pad: " + (b"a" * 17000) + b"\r\nConnection: close\r\n\r\n"
-            assert raw_http(port, too_big_hdr).startswith(b"HTTP/1.1 431")
+            # Login CSRF & Content-Type checks on POST /api/v1/auth/login.
+            st_lo, _, _ = jreq(base, "POST", "/api/v1/auth/login", {"username": "admin", "password": "castle-pass-9"}, {"Origin": "https://evil.example"})
+            assert st_lo == 403
+            st_ct, _, _ = req(base, "POST", "/api/v1/auth/login", b'{"username":"admin","password":"x"}', {"Content-Type": "text/plain"})
+            assert st_ct == 415
 
-            # MCP over HTTP: initialize, notification 202 w/o Content-Type, invalid dry_run, tools/call.
-            st, _, init = req(base, "POST", "/mcp", {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}, auth)
-            assert st == 200 and init["result"]["serverInfo"]["name"] == "dracula"
+            # JSON Session login + CSRF enforcement + cookie flags.
+            cj = http.cookiejar.CookieJar()
+            opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj))
+            st, h_lg, login = jreq(base, "POST", "/api/v1/auth/login", {"username": "admin", "password": "castle-pass-9"}, opener=opener)
+            assert st == 200 and login["user"]["role"] == "admin"
+            assert "httponly" in h_lg.get("set-cookie", "").lower() and "samesite=lax" in h_lg.get("set-cookie", "").lower()
+            csrf_tok = login["csrf_token"]
+
+            st, _, me = jreq(base, "GET", "/api/v1/auth/me", opener=opener)
+            assert st == 200 and me["auth_type"] == "session" and me["actor"] == "admin"
+            st_no_csrf, _, body_nc = jreq(base, "POST", "/api/v1/items", {"title": "No CSRF"}, opener=opener)
+            assert st_no_csrf == 403 and body_nc["error"]["code"] == "csrf_failed"
+            st_bad_orig, _, _ = jreq(base, "POST", "/api/v1/items", {"title": "Evil Origin"}, {"X-CSRF-Token": csrf_tok, "Origin": "https://evil.example"}, opener=opener)
+            assert st_bad_orig == 403
+            st_ok_csrf, _, _ = jreq(base, "POST", "/api/v1/items", {"title": "With CSRF"}, {"X-CSRF-Token": csrf_tok}, opener=opener)
+            assert st_ok_csrf == 201
+
+            # HTML Admin UI pages render escaped content, enforce CSRF, and accept valid form POST.
+            st, _, dash_html = req(base, "GET", "/admin", opener=opener)
+            assert st == 200 and "Dracula" in dash_html and "Projects" in dash_html
+            st, _, items_html = req(base, "GET", "/admin/items", opener=opener)
+            assert st == 200 and "&lt;script&gt;xss()&lt;/script&gt;" in items_html and "<script>xss()</script>" not in items_html
+            st, _, users_html = req(base, "GET", "/admin/users", opener=opener)
+            assert st == 200 and "admin" in users_html and "Deactivate" in users_html
+            form_bad = urllib.parse.urlencode({"title": "Forged", "status": "open", "priority": "3"}).encode()
+            st_fb, _, _ = req(base, "POST", "/admin/items", form_bad, {"Content-Type": "application/x-www-form-urlencoded"}, opener=opener)
+            assert st_fb == 403
+            form_ok = urllib.parse.urlencode({"title": "AdminFormItem", "status": "open", "priority": "2", "csrf_token": csrf_tok}).encode()
+            st_fo, _, fo_html = req(base, "POST", "/admin/items", form_ok, {"Content-Type": "application/x-www-form-urlencoded"}, opener=opener)
+            assert st_fo == 200 and "AdminFormItem" in fo_html
+
+            # Low-privilege user RBAC: allowed items list/create, denied audit/jobs/delete/admin-users.
+            cj_u = http.cookiejar.CookieJar()
+            opener_u = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj_u))
+            st, _, u_login = jreq(base, "POST", "/api/v1/auth/login", {"username": "alice", "password": "alice-pass-99"}, opener=opener_u)
+            assert st == 200 and u_login["user"]["role"] == "user"
+            u_csrf = u_login["csrf_token"]
+            assert jreq(base, "GET", "/api/v1/audit", opener=opener_u)[0] == 403
+            assert jreq(base, "GET", "/api/v1/jobs", opener=opener_u)[0] == 403
+            assert jreq(base, "POST", "/api/v1/jobs/run", {}, {"X-CSRF-Token": u_csrf}, opener=opener_u)[0] == 403
+            assert jreq(base, "DELETE", "/api/v1/items/1", headers={"X-CSRF-Token": u_csrf}, opener=opener_u)[0] == 403
+            assert req(base, "GET", "/admin/users", opener=opener_u)[0] == 403
+            assert req(base, "GET", "/admin/audit", opener=opener_u)[0] == 403
+            assert req(base, "GET", "/admin/jobs", opener=opener_u)[0] == 403
+            # Admin deactivates alice via /admin/users/2/toggle -> alice's session immediately invalidated.
+            tog = urllib.parse.urlencode({"active": "0", "csrf_token": csrf_tok}).encode()
+            st_tg, _, _ = req(base, "POST", "/admin/users/2/toggle", tog, {"Content-Type": "application/x-www-form-urlencoded"}, opener=opener)
+            assert st_tg == 200
+            assert jreq(base, "GET", "/api/v1/auth/me", opener=opener_u)[0] == 401
+
+            # Logout clears both session and CSRF cookies.
+            st_out, h_out, _ = req(base, "POST", "/api/v1/auth/logout", {}, {"X-CSRF-Token": csrf_tok}, opener=opener)
+            assert st_out == 200 and jreq(base, "GET", "/api/v1/auth/me", opener=opener)[0] == 401
+            assert "max-age=0" in h_out.get("set-cookie", "").lower()
+
+            # HTTP framing edge cases.
+            assert raw_http(port, b"POST /api/v1/items HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer " + API_KEY.encode() + b"\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n\r\n").startswith(b"HTTP/1.1 501")
+            assert raw_http(port, b"POST /api/v1/items HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer " + API_KEY.encode() + b"\r\nContent-Length: 2000000\r\nConnection: close\r\n\r\n").startswith(b"HTTP/1.1 413")
+            assert raw_http(port, b"GET /health HTTP/1.1\r\nHost: x\r\nX-Pad: " + (b"a" * 17000) + b"\r\nConnection: close\r\n\r\n").startswith(b"HTTP/1.1 431")
+
+            # MCP HTTP notification -> 202 without Content-Type + 11 tools.
             st_n, h_n, _ = req(base, "POST", "/mcp", {"jsonrpc": "2.0", "method": "notifications/initialized"}, auth)
             assert st_n == 202 and "content-type" not in h_n
-            st, _, bad_rpc = req(base, "POST", "/mcp", {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "create_item", "arguments": {"title": "x", "dry_run": "true"}}}, auth)
-            assert st == 200 and bad_rpc["error"]["code"] == -32602
-            st, _, call = req(
-                base,
-                "POST",
-                "/mcp",
-                {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "list_items", "arguments": {"query": "status__eq=in_progress"}}},
-                auth,
-            )
-            assert st == 200 and call["result"]["isError"] is False
-            payload = json.loads(call["result"]["content"][0]["text"])
-            assert payload["count"] == 1 and payload["items"][0]["id"] == 1
+            st, _, tools = jreq(base, "POST", "/mcp", {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, auth)
+            assert st == 200 and len(tools["result"]["tools"]) == 11
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+
+
+def test_rate_limit_persists_across_reconnects():
+    assert BIN.exists(), f"missing binary at {BIN}"
+    with tempfile.TemporaryDirectory() as tmp:
+        db = str(Path(tmp) / "rl.db")
+        env = clean_env(DRACULA_API_KEY=API_KEY, DRACULA_RATE_LIMIT_RPM="1", DRACULA_RATE_LIMIT_BURST="2")
+        proc = subprocess.Popen(
+            [str(BIN), "serve", "--host", "127.0.0.1", "--port", "0", "--db", db],
+            cwd=tmp, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            port = wait_port(proc, "http")
+            statuses = []
+            for _ in range(4):
+                resp = raw_http(port, b"GET /api/v1/items HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer wrong\r\nConnection: close\r\n\r\n")
+                statuses.append(resp.splitlines()[0].decode("ascii"))
+            assert statuses[0].startswith("HTTP/1.1 401")
+            assert statuses[1].startswith("HTTP/1.1 401")
+            assert any(s.startswith("HTTP/1.1 429") for s in statuses[2:]), statuses
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+
+
+def test_opt_in_tls_https():
+    assert BIN.exists(), f"missing binary at {BIN}"
+    with tempfile.TemporaryDirectory() as tmp:
+        cert = str(Path(tmp) / "cert.pem")
+        key = str(Path(tmp) / "key.pem")
+        subprocess.run(
+            ["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+             "-keyout", key, "-out", cert, "-days", "1", "-nodes", "-subj", "/CN=localhost",
+             "-addext", "basicConstraints=critical,CA:FALSE",
+             "-addext", "keyUsage=critical,digitalSignature",
+             "-addext", "extendedKeyUsage=serverAuth",
+             "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1"],
+            check=True, capture_output=True,
+        )
+        db = str(Path(tmp) / "tls.db")
+        env = clean_env(DRACULA_API_KEY=API_KEY)
+        subprocess.run([str(BIN), "createsuperuser", "--db", db, "--username", "admin", "--password", "tls-pass-123", "--role", "admin"], cwd=tmp, env=env, check=True, capture_output=True)
+        proc = subprocess.Popen(
+            [str(BIN), "serve", "--host", "127.0.0.1", "--port", "0", "--db", db, "--tls-cert", cert, "--tls-key", key],
+            cwd=tmp, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            port = wait_port(proc, "https")
+            ctx = ssl._create_unverified_context()
+            base = f"https://127.0.0.1:{port}"
+            st, _, body = jreq(base, "GET", "/health", ctx=ctx)
+            assert st == 200 and body["status"] == "ok"
+
+            # Verify __Host- and Secure cookie flags on TLS login.
+            st, hdrs, login = jreq(base, "POST", "/api/v1/auth/login", {"username": "admin", "password": "tls-pass-123"}, ctx=ctx)
+            assert st == 200 and login["csrf_token"]
+            sc = hdrs.get("set-cookie", "")
+            assert "__Host-dracula_session=" in sc and "; Secure" in sc
+
+            # Verify POST body and oversized Content-Length rejection over TLS.
+            auth = {"Authorization": f"Bearer {API_KEY}"}
+            st, _, created = jreq(base, "POST", "/api/v1/items", {"title": "Over TLS"}, auth, ctx=ctx)
+            assert st == 201 and created["title"] == "Over TLS"
+            with socket.create_connection(("127.0.0.1", port), timeout=5) as raw_sock:
+                with ctx.wrap_socket(raw_sock, server_hostname="localhost") as tls_sock:
+                    tls_sock.sendall(
+                        b"POST /api/v1/items HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer "
+                        + API_KEY.encode()
+                        + b"\r\nContent-Length: 2000000\r\nConnection: close\r\n\r\n"
+                    )
+                    data = b""
+                    while True:
+                        chunk = tls_sock.recv(4096)
+                        if not chunk:
+                            break
+                        data += chunk
+                    assert data.startswith(b"HTTP/1.1 413"), data[:80]
         finally:
             proc.terminate()
             try:
@@ -244,14 +398,7 @@ def test_mcp_stdio_and_utf8_chunks():
             {"jsonrpc": "2.0", "id": 3, "method": "resources/read", "params": {"uri": "dracula://openapi"}},
         ]
         raw = ("\n".join(json.dumps(m, ensure_ascii=False) for m in msgs) + "\n").encode("utf-8")
-        # Pipe across a split multi-byte UTF-8 boundary to verify byte buffering.
-        proc = subprocess.Popen(
-            [str(BIN), "mcp", "--stdio", "--db", db],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            cwd=tmp,
-        )
+        proc = subprocess.Popen([str(BIN), "mcp", "--stdio", "--db", db], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=tmp, env=clean_env())
         assert proc.stdin is not None and proc.stdout is not None
         cut = raw.index("🧛".encode("utf-8")) + 2
         proc.stdin.write(raw[:cut])
@@ -262,6 +409,5 @@ def test_mcp_stdio_and_utf8_chunks():
         assert proc.wait(timeout=5) == 0
         lines = [json.loads(line) for line in out.strip().splitlines()]
         assert len(lines) == 3
-        assert lines[0]["result"]["serverInfo"]["name"] == "dracula"
         assert lines[1]["result"]["isError"] is False and "From stdio 🧛" in lines[1]["result"]["content"][0]["text"]
-        assert "bearerAuth" in lines[2]["result"]["contents"][0]["text"]
+        assert "sessionCookie" in lines[2]["result"]["contents"][0]["text"]

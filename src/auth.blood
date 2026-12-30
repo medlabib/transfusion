@@ -1,34 +1,38 @@
-/// Bearer API key authentication with constant-time comparison.
+/// Bearer API key authentication (constant-time) and public route allowlist.
 namespace dracula
 
 pub struct AuthResult {
     pub ok: bool
     pub actor: str
+    pub role: str
+    pub is_session: bool
+    pub csrf_token: str
+    pub session_hash: str
 }
 
 pub fn check_bearer(cfg: DraculaConfig, auth_header: Option<str>) -> AuthResult {
     if !cfg.require_auth {
-        return AuthResult { ok: true, actor: "dev" }
+        return AuthResult { ok: true, actor: "dev", role: "admin", is_session: false, csrf_token: "", session_hash: "" }
     }
     let expected = cfg.api_key.trim()
     if expected.is_empty() {
-        return AuthResult { ok: false, actor: "" }
+        return AuthResult { ok: false, actor: "", role: "", is_session: false, csrf_token: "", session_hash: "" }
     }
     match auth_header {
-        .None => AuthResult { ok: false, actor: "" },
+        .None => AuthResult { ok: false, actor: "", role: "", is_session: false, csrf_token: "", session_hash: "" },
         .Some(h) => {
-            if h.len() < 7u64 { return AuthResult { ok: false, actor: "" } }
+            if h.len() < 7u64 {
+                return AuthResult { ok: false, actor: "", role: "", is_session: false, csrf_token: "", session_hash: "" }
+            }
             let scheme = std.text.ascii_lower_str(h[0..7u64].clone())
             if scheme != "bearer " {
-                return AuthResult { ok: false, actor: "" }
+                return AuthResult { ok: false, actor: "", role: "", is_session: false, csrf_token: "", session_hash: "" }
             }
             let token = h[7u64..h.len()].trim()
-            let got: [u8] = token
-            let want: [u8] = expected
-            if std.crypto.ct_eq(got, want) {
-                AuthResult { ok: true, actor: "api_key" }
+            if ct_eq_str(token, expected) {
+                AuthResult { ok: true, actor: "api_key", role: "agent", is_session: false, csrf_token: "", session_hash: "" }
             } else {
-                AuthResult { ok: false, actor: "" }
+                AuthResult { ok: false, actor: "", role: "", is_session: false, csrf_token: "", session_hash: "" }
             }
         },
     }
@@ -36,7 +40,7 @@ pub fn check_bearer(cfg: DraculaConfig, auth_header: Option<str>) -> AuthResult 
 
 pub fn is_public_path(path: str) -> bool {
     match path {
-        "/health" | "/ready" | "/.well-known/agent.json" | "/openapi.json" => true,
+        "/health" | "/ready" | "/.well-known/agent.json" | "/openapi.json" | "/api/v1/auth/login" | "/admin/login" => true,
         _ => false,
     }
 }

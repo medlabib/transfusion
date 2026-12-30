@@ -1,0 +1,161 @@
+/// CSRF protection (double-submit cookie + per-session token, constant-time verify, Origin check)
+/// and cookie/form parsing helpers.
+namespace dracula
+
+pub const SESSION_COOKIE: str = "dracula_session"
+pub const CSRF_COOKIE: str = "dracula_csrf"
+
+pub fn random_token_hex(n_bytes: u64) -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let raw = std.sys.Random.bytes(n_bytes)?
+    std.enc.hex_str(raw.view_of())
+}
+
+pub fn cookie_value(cookie_header: Option<str>, name: str) -> Option<str> {
+    let .Some(hdr) = cookie_header else { return .None }
+    let parts = hdr.split(";")
+    for i: u64 in 0..parts.len() {
+        let p = parts[i].trim()
+        if (try p.find("=")) is .Ok(eq) {
+            let k = p[0..eq].trim()
+            if k == name {
+                return .Some(p[eq + 1u64..p.len()].trim())
+            }
+        }
+    }
+    .None
+}
+
+pub fn percent_decode_form(raw: str) -> str {
+    let b: [u8] = raw
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let i: u64 = 0u64
+    while i < b.len() {
+        if b[i] == '+' {
+            out.push_byte(' ')
+            i += 1u64
+        } else if b[i] == '%' && i + 2u64 < b.len() {
+            let hi = form_hex(b[i + 1u64])
+            let lo = form_hex(b[i + 2u64])
+            if hi >= 0 && lo >= 0 {
+                out.push_byte((hi * 16 + lo).to_u8())
+                i += 3u64
+                continue
+            }
+            out.push_byte(b[i])
+            i += 1u64
+        } else {
+            out.push_byte(b[i])
+            i += 1u64
+        }
+    }
+    out.to_str() ?? ""
+}
+
+fn form_hex(ch: u8) -> i32 {
+    if ch >= '0' && ch <= '9' { return (ch - '0').to_i32() }
+    if ch >= 'A' && ch <= 'F' { return (ch - 'A').to_i32() + 10 }
+    if ch >= 'a' && ch <= 'f' { return (ch - 'a').to_i32() + 10 }
+    -1
+}
+
+pub fn parse_form_urlencoded(body: str) -> Map<str, str> {
+    let m = Map.new<str, str>()
+    if body.is_empty() { return move m }
+    let parts = body.split("&")
+    for i: u64 in 0..parts.len() {
+        let p = parts[i].clone()
+        if p.is_empty() { continue }
+        if (try p.find("=")) is .Ok(eq) {
+            let k = percent_decode_form(p[0..eq].clone())
+            let v = percent_decode_form(p[eq + 1u64..p.len()].clone())
+            m.insert(move k, move v)
+        }
+    }
+    move m
+}
+
+pub fn ct_eq_str(a: str, b: str) -> bool {
+    if a.is_empty() || b.is_empty() { return false }
+    let ab: [u8] = a
+    let bb: [u8] = b
+    std.crypto.ct_eq(ab, bb)
+}
+
+pub fn session_cookie_name(secure: bool) -> str {
+    if secure { "__Host-${SESSION_COOKIE}" } else { SESSION_COOKIE }
+}
+
+pub fn csrf_cookie_name(secure: bool) -> str {
+    if secure { "__Host-${CSRF_COOKIE}" } else { CSRF_COOKIE }
+}
+
+fn authority_of_url(u: str) -> Option<str> {
+    let low = std.text.ascii_lower_str(u.trim())
+    if low == "null" { return .None }
+    let rest = if low.starts_with("https://") { low[8..low.len()].clone() }
+        else if low.starts_with("http://") { low[7..low.len()].clone() }
+        else { return .None }
+    let b: [u8] = rest
+    let end = b.len()
+    for i: u64 in 0..b.len() {
+        if b[i] == '/' || b[i] == '?' || b[i] == '#' {
+            end = i
+            break
+        }
+    }
+    .Some(rest[0..end].clone())
+}
+
+/// Checks Origin/Referer host matches Host header; fails closed when Host is missing.
+pub fn same_origin_ok(host_hdr: Option<str>, origin_hdr: Option<str>, referer_hdr: Option<str>) -> bool {
+    let .Some(host) = host_hdr else { return false }
+    let h = std.text.ascii_lower_str(host.trim())
+    if h.is_empty() { return false }
+    if origin_hdr is .Some(orig) {
+        let .Some(auth) = authority_of_url(orig) else { return false }
+        if auth != h { return false }
+    } else if referer_hdr is .Some(ref_u) {
+        let .Some(auth) = authority_of_url(ref_u) else { return false }
+        if auth != h { return false }
+    }
+    true
+}
+
+pub fn verify_csrf(
+    expected_token: str,
+    header_token: Option<str>,
+    form_token: Option<str>,
+    host_hdr: Option<str>,
+    origin_hdr: Option<str>,
+    referer_hdr: Option<str>,
+) -> bool {
+    if !same_origin_ok(host_hdr, origin_hdr, referer_hdr) { return false }
+    let submitted = match header_token {
+        .Some(t) if !t.trim().is_empty() => t.trim(),
+        _ => match form_token {
+            .Some(ft) => ft.trim(),
+            .None => return false,
+        },
+    }
+    ct_eq_str(expected_token, submitted)
+}
+
+pub fn make_session_cookie(token: str, max_age_s: i64, secure: bool) -> str {
+    let sec = if secure { "; Secure" } else { "" }
+    "${session_cookie_name(secure)}=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${max_age_s}${sec}"
+}
+
+pub fn clear_session_cookie(secure: bool) -> str {
+    let sec = if secure { "; Secure" } else { "" }
+    "${session_cookie_name(secure)}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${sec}"
+}
+
+pub fn make_csrf_cookie(token: str, max_age_s: i64, secure: bool) -> str {
+    let sec = if secure { "; Secure" } else { "" }
+    "${csrf_cookie_name(secure)}=${token}; Path=/; SameSite=Lax; Max-Age=${max_age_s}${sec}"
+}
+
+pub fn clear_csrf_cookie(secure: bool) -> str {
+    let sec = if secure { "; Secure" } else { "" }
+    "${csrf_cookie_name(secure)}=; Path=/; SameSite=Lax; Max-Age=0${sec}"
+}

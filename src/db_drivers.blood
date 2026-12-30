@@ -1,0 +1,53 @@
+/// Optional PostgreSQL (sql.pg / pg) and Redis (redis) driver probing helpers.
+/// Runtime default remains embedded SQLite (bsqlite); these adapters compile-verify
+/// against Blood's official pg and redis packages and run live probes when configured.
+namespace dracula
+
+@derive(Eq, Show)
+pub enum DatabaseKind {
+    Sqlite
+    Postgres
+}
+
+pub fn detect_db_kind(database_url: str) -> DatabaseKind {
+    if database_url.starts_with("postgres://") || database_url.starts_with("postgresql://") {
+        .Postgres
+    } else {
+        .Sqlite
+    }
+}
+
+pub fn sqlite_path_from_url(database_url: str, fallback: str) -> str {
+    if database_url.is_empty() { return fallback.clone() }
+    if database_url.starts_with("sqlite:///") {
+        database_url[9..database_url.len()].clone()
+    } else if database_url.starts_with("sqlite://") {
+        database_url[9..database_url.len()].clone()
+    } else {
+        fallback.clone()
+    }
+}
+
+/// Connects to PostgreSQL using Blood's `pg` driver and executes `SELECT 1`.
+pub fn probe_postgres(url: str) -> str needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls } {
+    let cfg = pg.Config.from_url(url) catch { _ => return "invalid postgres URL" }
+    let conn = pg.connect(cfg) catch { _ => return "unreachable" }
+    let ok = match (try conn.query("SELECT 1", [], 1u64, .Auto)) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+    pg.Conn.close(move conn)
+    if ok { "ok (pg SELECT 1)" } else { "query failed" }
+}
+
+/// Connects to Redis using Blood's `redis` driver and executes `PING`.
+pub fn probe_redis(url: str) -> str needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
+    let cfg = redis.Config.from_url(url) catch { _ => return "invalid redis URL" }
+    let client = redis.Client.connect(cfg) catch { _ => return "unreachable" }
+    let res = match (try client.ping()) {
+        .Ok(s) => "ok (${s})",
+        .Err(_) => "ping failed",
+    }
+    redis.Client.close(move client)
+    res
+}

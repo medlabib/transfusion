@@ -1,0 +1,251 @@
+/// Background job queue, cron scheduling (pkg/schedule), and automatic TTL cleanup.
+namespace dracula
+
+@derive(std.Json)
+pub struct CreateJobInput {
+    pub name: str
+    pub cron_expr: Option<str> = .None
+    pub payload: Option<str> = .None
+    pub max_attempts: Option<i64> = .None
+}
+
+pub struct JobRunSummary {
+    pub executed: u64
+    pub succeeded: u64
+    pub failed: u64
+    pub pruned_idempotency: i64
+    pub pruned_sessions: i64
+}
+
+pub fn validate_cron(expr: str) -> Result<i64, str> needs { std.sys.Clock } {
+    let trimmed = expr.trim()
+    if trimmed.is_empty() { return .Ok(unix_now_s()) }
+    let sched = schedule.CronSchedule.parse(trimmed) catch { _ => return .Err("invalid 5-field cron expression") }
+    let now_ns = std.sys.Clock.wall().ns
+    match sched.next_after_utc(now_ns) {
+        .Some(next_ns) => .Ok(next_ns / 1_000_000_000i64),
+        .None => .Err("cron expression has no future run time"),
+    }
+}
+
+pub fn is_allowed_job(name: str) -> bool {
+    match name {
+        "prune_idempotency" | "prune_sessions" | "noop" => true,
+        _ => false,
+    }
+}
+
+pub fn ensure_default_jobs(mut db: bsqlite.Database) needs { std.sys.Fs, std.sys.Clock } {
+    let now = unix_now_s()
+    let idem_next = match validate_cron("0 * * * *") { .Ok(ts) => ts, .Err(_) => now + 3600i64 }
+    let sess_next = match validate_cron("*/15 * * * *") { .Ok(ts) => ts, .Err(_) => now + 900i64 }
+    try {
+        db.transaction_immediate() { tx =>
+            let has_idem = tx.query("SELECT id FROM dracula_jobs WHERE name = 'prune_idempotency' LIMIT 1")?
+            if has_idem.is_empty() {
+                let _ = tx.exec_params(
+                    "INSERT INTO dracula_jobs (name, cron_expr, payload, status, attempts, max_attempts, next_run_at, last_error, created_at, updated_at) VALUES ('prune_idempotency', '0 * * * *', '{}', 'pending', 0, 3, ?, '', ?, ?)",
+                    [.Int(idem_next), .Int(now), .Int(now)],
+                )?
+            }
+            let has_sess = tx.query("SELECT id FROM dracula_jobs WHERE name = 'prune_sessions' LIMIT 1")?
+            if has_sess.is_empty() {
+                let _ = tx.exec_params(
+                    "INSERT INTO dracula_jobs (name, cron_expr, payload, status, attempts, max_attempts, next_run_at, last_error, created_at, updated_at) VALUES ('prune_sessions', '*/15 * * * *', '{}', 'pending', 0, 3, ?, '', ?, ?)",
+                    [.Int(sess_next), .Int(now), .Int(now)],
+                )?
+            }
+            ()
+        }?
+    } catch {
+        _ => {},
+    }
+}
+
+pub fn enqueue_job(mut db: bsqlite.Database, body_json: str, request_id: str) -> ModelReply needs { std.sys.Fs, std.sys.Clock } {
+    let input = std.json.decode<CreateJobInput>(body_json) catch {
+        _ => return ModelReply {
+            status: 400u16,
+            body: error_envelope("invalid_json", "could not decode CreateJobInput", "Provide name (prune_idempotency|prune_sessions|noop) and optional cron_expr, payload, max_attempts.", false, request_id),
+            target_id: "",
+        },
+    }
+    let name = input.name.trim()
+    if !is_allowed_job(name) {
+        return ModelReply {
+            status: 400u16,
+            body: error_envelope("validation_error", "unknown job: ${name}", "Allowed jobs: prune_idempotency, prune_sessions, noop.", false, request_id),
+            target_id: "",
+        }
+    }
+    let cron = (input.cron_expr ?? "").trim()
+    let next_run = match validate_cron(cron) {
+        .Ok(ts) => ts,
+        .Err(msg) => return ModelReply {
+            status: 400u16,
+            body: error_envelope("validation_error", msg, "Use standard 5-field cron (e.g. '*/15 * * * *') or empty for immediate.", false, request_id),
+            target_id: "",
+        },
+    }
+    let payload = input.payload ?? "{}"
+    if payload.len() > 4096u64 {
+        return ModelReply {
+            status: 400u16,
+            body: error_envelope("validation_error", "payload exceeds 4096 bytes", "Shorten job payload.", false, request_id),
+            target_id: "",
+        }
+    }
+    let max_att = input.max_attempts ?? 3i64
+    if max_att < 1i64 || max_att > 10i64 {
+        return ModelReply {
+            status: 400u16,
+            body: error_envelope("validation_error", "max_attempts must be 1..10", "Set max_attempts between 1 and 10.", false, request_id),
+            target_id: "",
+        }
+    }
+    let now = unix_now_s()
+    let rs = db.returning_params(
+        "INSERT INTO dracula_jobs (name, cron_expr, payload, status, attempts, max_attempts, next_run_at, last_error, created_at, updated_at) VALUES (?, ?, ?, 'pending', 0, ?, ?, '', ?, ?) RETURNING id, name, cron_expr, payload, status, attempts, max_attempts, next_run_at, last_error, created_at, updated_at",
+        [
+            .Text(std.bytes.of_str(name)),
+            .Text(std.bytes.of_str(cron)),
+            .Text(std.bytes.of_str(payload)),
+            .Int(max_att),
+            .Int(next_run),
+            .Int(now),
+            .Int(now),
+        ],
+    ) catch {
+        _ => return ModelReply {
+            status: 500u16,
+            body: error_envelope("db_error", "failed to enqueue job", "Retry.", true, request_id),
+            target_id: "",
+        },
+    }
+    if rs.get(0u64) is .Some(row) {
+        let tid = "${cell_i64(row, 0u64)}"
+        let out = std.bytes.Bytes.new()
+        push_job_row(mut out, row)
+        ModelReply { status: 201u16, body: out.to_str() ?? "{}", target_id: move tid }
+    } else {
+        ModelReply { status: 500u16, body: error_envelope("db_error", "job insert returned no row", "Retry.", true, request_id), target_id: "" }
+    }
+}
+
+fn push_job_row(mut out: std.bytes.Bytes, row: view bsqlite.OutRow) {
+    out.push_str("{\"id\":")
+    out.push_i64(cell_i64(row, 0u64))
+    out.push_str(",\"name\":")
+    push_json_str(mut out, cell_str(row, 1u64))
+    out.push_str(",\"cron_expr\":")
+    push_json_str(mut out, cell_str(row, 2u64))
+    out.push_str(",\"payload\":")
+    push_json_str(mut out, cell_str(row, 3u64))
+    out.push_str(",\"status\":")
+    push_json_str(mut out, cell_str(row, 4u64))
+    out.push_str(",\"attempts\":")
+    out.push_i64(cell_i64(row, 5u64))
+    out.push_str(",\"max_attempts\":")
+    out.push_i64(cell_i64(row, 6u64))
+    out.push_str(",\"next_run_at\":")
+    out.push_i64(cell_i64(row, 7u64))
+    out.push_str(",\"last_error\":")
+    push_json_str(mut out, cell_str(row, 8u64))
+    out.push_str(",\"created_at\":")
+    out.push_i64(cell_i64(row, 9u64))
+    out.push_str(",\"updated_at\":")
+    out.push_i64(cell_i64(row, 10u64))
+    out.push_str("}")
+}
+
+pub fn list_jobs_json(mut db: bsqlite.Database, limit: u64, request_id: str) -> ModelReply needs { std.sys.Fs } {
+    let qs = QuerySet.for_model(jobs_model()).order_by("id", true).limit(limit)
+    let rs = qs.all(mut db, ["id", "name", "cron_expr", "payload", "status", "attempts", "max_attempts", "next_run_at", "last_error", "created_at", "updated_at"]) catch {
+        _ => return ModelReply { status: 500u16, body: error_envelope("db_error", "job query failed", "Retry.", true, request_id), target_id: "" },
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"jobs\":[")
+    for i: u64 in 0..rs.len() {
+        if i > 0u64 { out.push_str(",") }
+        if rs.get(i) is .Some(row) { push_job_row(mut out, row) }
+    }
+    out.push_str("],\"count\":")
+    out.push_u64(rs.len())
+    out.push_str("}")
+    ModelReply { status: 200u16, body: out.to_str() ?? "{}", target_id: "" }
+}
+
+/// Runs all due pending jobs (or all pending when `force` is true) plus TTL pruning.
+pub fn run_due_jobs(mut db: bsqlite.Database, idempotency_ttl_s: i64, force: bool) -> JobRunSummary needs { std.sys.Fs, std.sys.Clock } {
+    let now = unix_now_s()
+    let summary = JobRunSummary { executed: 0u64, succeeded: 0u64, failed: 0u64, pruned_idempotency: 0i64, pruned_sessions: 0i64 }
+    let rs = if force {
+        db.query("SELECT id, name, cron_expr, attempts, max_attempts FROM dracula_jobs WHERE status = 'pending' ORDER BY id ASC LIMIT 50") catch { _ => return summary }
+    } else {
+        db.query_params("SELECT id, name, cron_expr, attempts, max_attempts FROM dracula_jobs WHERE status = 'pending' AND next_run_at <= ? ORDER BY next_run_at ASC LIMIT 50", [.Int(now)]) catch { _ => return summary }
+    }
+    for i: u64 in 0..rs.len() {
+        let .Some(row) = rs.get(i) else { continue }
+        let job_id = cell_i64(row, 0u64)
+        let name = cell_str(row, 1u64)
+        let cron = cell_str(row, 2u64)
+        let attempts = cell_i64(row, 3u64) + 1i64
+        let max_attempts = cell_i64(row, 4u64)
+        let claimed = try {
+            db.transaction_immediate() { tx =>
+                let ch = tx.exec_params(
+                    "UPDATE dracula_jobs SET status = 'running', attempts = attempts + 1, updated_at = ? WHERE id = ? AND status = 'pending'",
+                    [.Int(now), .Int(job_id)],
+                )?
+                ch > 0i64
+            }?
+        } catch {
+            _ => false,
+        }
+        if !claimed { continue }
+        summary.executed += 1u64
+        let ok = true
+        let err_msg = ""
+        match name {
+            "prune_idempotency" => match (try prune_idempotency(mut db, idempotency_ttl_s)) {
+                .Ok(n) => summary.pruned_idempotency += n,
+                .Err(_) => { ok = false; err_msg = "prune_idempotency failed" },
+            },
+            "prune_sessions" => match (try prune_sessions(mut db)) {
+                .Ok(n) => summary.pruned_sessions += n,
+                .Err(_) => { ok = false; err_msg = "prune_sessions failed" },
+            },
+            "noop" => {},
+            _ => { ok = false; err_msg = "unknown job handler" },
+        }
+        if ok {
+            summary.succeeded += 1u64
+            if !cron.trim().is_empty() {
+                let next_s = match validate_cron(cron) { .Ok(ts) => ts, .Err(_) => now + 3600i64 }
+                let _ = try db.exec_params(
+                    "UPDATE dracula_jobs SET status = 'pending', attempts = 0, next_run_at = ?, last_error = '', updated_at = ? WHERE id = ?",
+                    [.Int(next_s), .Int(now), .Int(job_id)],
+                )
+            } else {
+                let _ = try db.exec_params(
+                    "UPDATE dracula_jobs SET status = 'done', attempts = ?, last_error = '', updated_at = ? WHERE id = ?",
+                    [.Int(attempts), .Int(now), .Int(job_id)],
+                )
+            }
+        } else {
+            summary.failed += 1u64
+            let next_st = if attempts >= max_attempts { "failed" } else { "pending" }
+            let shift: i64 = if attempts > 10i64 { 10i64 } else { attempts }
+            let backoff: i64 = 15i64 * (1i64 << shift)
+            let _ = try db.exec_params(
+                "UPDATE dracula_jobs SET status = ?, attempts = ?, next_run_at = ?, last_error = ?, updated_at = ? WHERE id = ?",
+                [.Text(std.bytes.of_str(next_st)), .Int(attempts), .Int(now + backoff), .Text(std.bytes.of_str(err_msg)), .Int(now), .Int(job_id)],
+            )
+        }
+    }
+    summary
+}
+
+pub fn job_summary_json(s: JobRunSummary) -> str {
+    "{\"executed\":${s.executed},\"succeeded\":${s.succeeded},\"failed\":${s.failed},\"pruned_idempotency\":${s.pruned_idempotency},\"pruned_sessions\":${s.pruned_sessions}}"
+}

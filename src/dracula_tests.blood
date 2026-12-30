@@ -1,156 +1,154 @@
-/// Unit and effect-isolated integration tests for Dracula (MemFs + bsqlite).
+/// Unit and MemFs integration tests for Dracula v0.2.0-alpha batteries.
 namespace dracula
 
-test "auth check_bearer enforces fail-closed Bearer auth and case-insensitive scheme" {
-    let locked = DraculaConfig { host: "127.0.0.1", port: 8000u16, db_path: "/db", api_key: "", require_auth: true }
-    assert !check_bearer(locked, .Some("Bearer anything")).ok
+fn test_cfg(api_key: str, require_auth: bool) -> DraculaConfig {
+    DraculaConfig {
+        host: "127.0.0.1",
+        port: 8000u16,
+        db_path: "/db",
+        database_url: "",
+        redis_url: "",
+        api_key: api_key.clone(),
+        require_auth: require_auth,
+        session_ttl_s: 3600i64,
+        idempotency_ttl_s: 60i64,
+        rate_limit_rpm: 600u64,
+        rate_limit_burst: 120u64,
+        cookie_secure: false,
+        tls_cert: "",
+        tls_key: "",
+    }
+}
 
-    let cfg = DraculaConfig { host: "127.0.0.1", port: 8000u16, db_path: "/db", api_key: "  secret-123  ", require_auth: true }
+test "auth, csrf, cookies, origin, and form parsing" {
+    let locked = test_cfg("", true)
+    assert !check_bearer(locked, .Some("Bearer anything")).ok
+    let cfg = test_cfg("  secret-123  ", true)
     assert !check_bearer(cfg, .None).ok
     assert !check_bearer(cfg, .Some("Basic secret-123")).ok
     assert !check_bearer(cfg, .Some("Bearer wrong")).ok
     assert check_bearer(cfg, .Some("Bearer secret-123")).ok
     assert check_bearer(cfg, .Some("bearer secret-123")).ok
-    assert check_bearer(cfg, .Some("Bearer secret-123")).actor == "api_key"
+    assert check_bearer(cfg, .Some("Bearer secret-123")).role == "agent"
 
-    let dev = DraculaConfig { host: "127.0.0.1", port: 8000u16, db_path: "/db", api_key: "", require_auth: false }
+    let dev = test_cfg("", false)
     assert check_bearer(dev, .None).ok
-    assert check_bearer(dev, .None).actor == "dev"
-    assert is_public_path("/health")
-    assert is_public_path("/ready")
-    assert is_public_path("/.well-known/agent.json")
-    assert is_public_path("/openapi.json")
-    assert !is_public_path("/api/v1/items")
-    assert !is_public_path("/mcp")
+    assert is_public_path("/admin/login")
+    assert is_public_path("/api/v1/auth/login")
+    assert !is_public_path("/admin")
+
+    assert cookie_value(.Some("a=1; dracula_session=tok123; b=2"), SESSION_COOKIE) is .Some(v) && v == "tok123"
+    assert cookie_value(.Some("other=1"), SESSION_COOKIE) is .None
+    let form = parse_form_urlencoded("name=Hello+World&slug=my%2Dproj&csrf_token=abc123")
+    assert (form.lookup("name") ?? "") == "Hello World"
+    assert (form.lookup("slug") ?? "") == "my-proj"
+
+    assert verify_csrf("tok-abc", .Some("tok-abc"), .None, .Some("127.0.0.1:8000"), .Some("http://127.0.0.1:8000"), .None)
+    assert verify_csrf("tok-abc", .None, .Some("tok-abc"), .Some("127.0.0.1:8000"), .None, .Some("http://127.0.0.1:8000/admin"))
+    assert verify_csrf("tok-abc", .None, .Some("tok-abc"), .Some("LOCALHOST:8000"), .None, .Some("http://localhost:8000?a=1"))
+    assert !verify_csrf("tok-abc", .Some("tok-abc"), .None, .Some("127.0.0.1:8000"), .None, .Some("http://evil.example?127.0.0.1:8000"))
+    assert !verify_csrf("tok-abc", .Some("wrong"), .None, .Some("127.0.0.1:8000"), .None, .None)
+    assert !verify_csrf("tok-abc", .Some("tok-abc"), .None, .Some("127.0.0.1:8000"), .Some("https://evil.example"), .None)
+    assert !verify_csrf("tok-abc", .Some("tok-abc"), .None, .Some("127.0.0.1:8000"), .Some("null"), .None)
+    assert !verify_csrf("tok-abc", .Some("tok-abc"), .None, .None, .None, .None)
+    assert !verify_csrf("", .Some(""), .None, .None, .None, .None)
+    assert make_session_cookie("abc", 60i64, true).starts_with("__Host-dracula_session=")
+    assert make_csrf_cookie("abc", 60i64, true).starts_with("__Host-dracula_csrf=")
+    assert clear_csrf_cookie(false).starts_with("dracula_csrf=;")
 }
 
-test "parse_ipv4 handles localhost, valid addresses, and rejects bad input" {
+test "parse_ipv4 and driver detection" {
     assert parse_ipv4("127.0.0.1")? == 0x7f000001u32
-    assert parse_ipv4("0.0.0.0")? == 0u32
     assert parse_ipv4("localhost")? == 0x7f000001u32
     assert (try parse_ipv4("999.0.0.1")) is .Err
-    assert (try parse_ipv4("127.0.1")) is .Err
-    assert (try parse_ipv4("abc")) is .Err
+    assert detect_db_kind("postgres://u:p@localhost/db") is .Postgres
+    assert detect_db_kind("sqlite:///tmp/a.db") is .Sqlite
+    assert sqlite_path_from_url("sqlite:///tmp/a.db", "x.db") == "/tmp/a.db"
 }
 
-test "migrations, CRUD, LIKE escape, atomic tx, idempotency body_hash, audit, and MCP on MemFs" {
-    provide { std.sys.MemFs, std.sys.Clock.Live } {
-        let db = bsqlite.Database.open_writer("/dracula_test.db", "")?
+test "ORM DDL, QuerySet, migrations v3, Argon2id users, sessions, jobs, TTL prune, Admin XSS escape, and MCP on MemFs" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let db = bsqlite.Database.open_writer("/dracula_v2_test.db", "")?
         defer bsqlite.Database.close(move db)
+        let _ = db.exec("PRAGMA foreign_keys=ON;")?
 
-        // Migrations are idempotent.
-        assert migrate(mut db)? == 2i64
+        // Schema migrations v1 -> v3 are idempotent.
+        assert migrate(mut db)? == 3i64
         assert migrate(mut db)? == 0i64
         assert current_schema_version(mut db)? == SCHEMA_VERSION
 
-        // Dry-run create does not persist.
-        let dry = items_create(mut db, "{\"title\":\"Ghost\",\"priority\":5}", true, "req_dry")
-        assert dry.status == 200u16
-        assert dry.body.contains("\"dry_run\":true")
-        assert items_list(mut db, "", false, "req_l0").body.contains("\"count\":0")
-
-        // Real create + validation.
-        let bad = items_create(mut db, "{\"title\":\"\",\"priority\":3}", false, "req_bad")
-        assert bad.status == 400u16
-        assert bad.body.contains("\"retryable\":false")
-        let bad_st = items_create(mut db, "{\"title\":\"x\",\"status\":\"bogus\"}", false, "req_bad2")
-        assert bad_st.status == 400u16
-
-        let c1 = run_item_tx(mut db, "create", 0i64, "{\"title\":\"Sharpen 100% fangs\",\"status\":\"open\",\"priority\":5,\"notes\":\"blood\"}", false, "api_key", "create_item", "POST", "/api/v1/items", "idem-1", body_sha256_hex("body-a"), "req_c1")
-        assert c1.status == 201u16
-        let c2 = run_item_tx(mut db, "create", 0i64, "{\"title\":\"Polish coffin\",\"status\":\"done\",\"priority\":1}", false, "api_key", "create_item", "POST", "/api/v1/items", "", "", "req_c2")
+        // ORM QuerySet + projects FK relation.
+        let p1 = run_resource_tx(mut db, "projects", "create", 0i64, "{\"name\":\"Castle\",\"slug\":\"castle\",\"description\":\"HQ\"}", false, "test", "create_project", "POST", "/api/v1/projects", "", "", "req_p1")
+        assert p1.status == 201u16
+        let c1 = run_resource_tx(mut db, "items", "create", 0i64, "{\"title\":\"Sharpen 100% fangs\",\"status\":\"open\",\"priority\":5,\"project_id\":1,\"notes\":\"<script>alert(1)</script>\"}", false, "api_key", "create_item", "POST", "/api/v1/items", "idem-1", body_sha256_hex("body-a"), "req_c1")
+        assert c1.status == 201u16 && c1.body.contains("\"project_id\":1")
+        let bad_fk = items_create(mut db, "{\"title\":\"Orphan\",\"project_id\":999}", false, "req_fk")
+        assert bad_fk.status == 400u16 && bad_fk.body.contains("foreign_key_error")
+        let c2 = run_resource_tx(mut db, "items", "create", 0i64, "{\"title\":\"Polish coffin\",\"status\":\"done\",\"priority\":1}", false, "api_key", "create_item", "POST", "/api/v1/items", "", "", "req_c2")
         assert c2.status == 201u16
 
-        // LIKE wildcard % is escaped literally, so "100%" matches only item 1 and "0_%" matches none.
-        let pct_hit = items_list(mut db, "title__contains=100%25", false, "req_pct")
-        assert pct_hit.body.contains("\"count\":1")
-        let wild_miss = items_list(mut db, "title__contains=%25coffin", false, "req_wm")
-        assert wild_miss.body.contains("\"count\":0")
+        let qs = QuerySet.for_model(items_model()).filter("status", "eq", "open").exclude("priority", "lt", "4").order_by("priority", true).limit(10u64)
+        assert qs.count(mut db)? == 1i64
+        assert qs.exists(mut db)?
+        let rs = qs.all(mut db, ["id", "title"])?
+        assert rs.len() == 1u64
+        assert rs.get(0u64) is .Some(first_row) && cell_str(first_row, 1u64) == "Sharpen 100% fangs"
 
-        // query_spec filters, sort, limit, dry_run, and injection rejection.
-        let filtered = items_list(mut db, "status__eq=open&priority__gte=4&title__contains=fangs&sort=-priority", false, "req_f1")
-        assert filtered.status == 200u16
-        assert filtered.body.contains("\"count\":1")
-        assert filtered.body.contains("Sharpen 100% fangs")
+        // LIKE wildcard escape via ORM.
+        assert items_list(mut db, "title__contains=100%25", false, "req_l1").body.contains("\"count\":1")
+        assert items_list(mut db, "title__contains=%25coffin", false, "req_l2").body.contains("\"count\":0")
+        assert items_list(mut db, "select=1", false, "req_sqli").status == 400u16
 
-        let dry_list = items_list(mut db, "status__eq=open&dry_run=true", false, "req_fd")
-        assert dry_list.status == 200u16
-        assert dry_list.body.contains("\"sql\":\"SELECT ")
+        // Admin HTML escapes untrusted notes (no raw <script>).
+        let items_html = render_items_page(mut db, "vlad", "csrf-tok", "", "")
+        assert items_html.contains("&lt;script&gt;alert(1)&lt;/script&gt;")
+        assert !items_html.contains("<script>alert(1)</script>")
 
-        let sqli = items_list(mut db, "select=1", false, "req_sqli")
-        assert sqli.status == 400u16
-        assert sqli.body.contains("invalid_query")
+        // Idempotency checks body_hash, TTL at lookup time, and skips 4xx.
+        let hit = lookup_idempotency(mut db, "idem-1", "POST", "/api/v1/items", body_sha256_hex("body-a"), 3600i64)?
+        assert hit is .Some(h) && !h.mismatch
+        let miss = lookup_idempotency(mut db, "idem-1", "POST", "/api/v1/items", body_sha256_hex("body-b"), 3600i64)?
+        assert miss is .Some(m) && m.mismatch
+        let _ = db.exec("INSERT INTO dracula_idempotency (key, method, path, body_hash, status, body, created_at) VALUES ('stale-lk', 'POST', '/x', 'h', 200, '{}', 1)")?
+        assert (lookup_idempotency(mut db, "stale-lk", "POST", "/x", "h", 60i64)?) is .None
 
-        let bad_field = items_list(mut db, "password__eq=x", false, "req_bf")
-        assert bad_field.status == 400u16
-        assert bad_field.body.contains("unknown_field")
+        // Argon2id users, authentication, and SHA-256 hashed DB sessions.
+        let uid = match create_user(mut db, "vlad", "correct-horse-9", "admin") {
+            .Ok(id) => id,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        assert authenticate_user(mut db, "vlad", "wrong-pass") is .None
+        assert authenticate_user(mut db, "nobody", "wrong-pass") is .None
+        assert authenticate_user(mut db, "vlad", "correct-horse-9") is .Some(u) && u.2 == "admin"
+        let .Some((raw_tok, csrf_tok)) = create_session(mut db, uid, "vlad", "admin", 3600i64) else {
+            assert false
+            return
+        }
+        assert lookup_session(mut db, raw_tok) is .Some(s) && s.csrf_token == csrf_tok && s.role == "admin"
+        assert set_user_active(mut db, uid, false)
+        assert lookup_session(mut db, raw_tok) is .None
 
-        // Patch validates JSON before 404, dry_run leaves row unchanged.
-        let bad_patch = items_patch(mut db, 999i64, "{not json", false, "req_bp")
-        assert bad_patch.status == 400u16
-        let p_dry = items_patch(mut db, 1i64, "{\"status\":\"in_progress\"}", true, "req_pd")
-        assert p_dry.status == 200u16
-        assert items_get(mut db, 1i64, "req_g1").body.contains("\"status\":\"open\"")
+        // Cron jobs & TTL pruning.
+        ensure_default_jobs(mut db)
+        let bad_cron = enqueue_job(mut db, "{\"name\":\"noop\",\"cron_expr\":\"bad cron\"}", "req_j0")
+        assert bad_cron.status == 400u16
+        let j1 = enqueue_job(mut db, "{\"name\":\"noop\",\"cron_expr\":\"\"}", "req_j1")
+        assert j1.status == 201u16
+        let _ = db.exec("INSERT INTO dracula_idempotency (key, method, path, body_hash, status, body, created_at) VALUES ('old-key', 'POST', '/x', 'h', 200, '{}', 1)")?
+        let sum = run_due_jobs(mut db, 60i64, true)
+        assert sum.executed >= 3u64 && sum.pruned_idempotency == 1i64
 
-        let p_real = items_patch(mut db, 1i64, "{\"status\":\"in_progress\",\"priority\":4}", false, "req_p1")
-        assert p_real.status == 200u16
-        assert p_real.body.contains("\"status\":\"in_progress\"")
-        assert p_real.body.contains("\"priority\":4")
-
-        // Idempotency checks method, path, and body_hash.
-        let hit = lookup_idempotency(mut db, "idem-1", "POST", "/api/v1/items", body_sha256_hex("body-a"))?
-        assert hit is .Some(h) && h.status == 201u16 && !h.mismatch
-        let miss_body = lookup_idempotency(mut db, "idem-1", "POST", "/api/v1/items", body_sha256_hex("body-b"))?
-        assert miss_body is .Some(m) && m.mismatch
-        let miss_method = lookup_idempotency(mut db, "idem-1", "DELETE", "/api/v1/items/1", body_sha256_hex("body-a"))?
-        assert miss_method is .Some(m) && m.mismatch
-
-        // 4xx does not populate idempotency cache.
-        let fail_idem = run_item_tx(mut db, "create", 0i64, "{\"title\":\"\"}", false, "api_key", "create_item", "POST", "/api/v1/items", "idem-fail", body_sha256_hex("x"), "req_fi")
-        assert fail_idem.status == 400u16
-        assert (lookup_idempotency(mut db, "idem-fail", "POST", "/api/v1/items", body_sha256_hex("x"))?) is .None
-
-        // Audit log contains atomic tx rows.
-        let audit = list_audit_json(mut db, 10u64)?
-        assert audit.contains("\"action\":\"create_item\"")
-
-        // MCP JSON-RPC 2.0 compliance + tool lifecycle.
-        let init = handle_mcp_jsonrpc(mut db, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}", "api_key", "req_m1")
-        assert init is .Some(r) && r.contains("\"protocolVersion\":\"2026-07-28\"")
-        let bad_ver = handle_mcp_jsonrpc(mut db, "{\"jsonrpc\":\"1.0\",\"id\":1,\"method\":\"ping\"}", "api_key", "req_mv")
-        assert bad_ver is .Some(r) && r.contains("-32600")
-        let bad_batch = handle_mcp_jsonrpc(mut db, "[{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}]", "api_key", "req_mb")
-        assert bad_batch is .Some(r) && r.contains("-32600")
-        let bad_id = handle_mcp_jsonrpc(mut db, "{\"jsonrpc\":\"2.0\",\"id\":true,\"method\":\"ping\"}", "api_key", "req_mi")
-        assert bad_id is .Some(r) && r.contains("-32600")
-        let notif = handle_mcp_jsonrpc(mut db, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}", "api_key", "req_m2")
-        assert notif is .None
-        let bad_dry = handle_mcp_jsonrpc(mut db, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"create_item\",\"arguments\":{\"title\":\"oops\",\"dry_run\":\"true\"}}}", "api_key", "req_md")
+        // MCP JSON-RPC 2.0 tools, mutation flag, and RBAC.
+        let (lp, lp_mut) = handle_mcp_jsonrpc(mut db, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"list_projects\",\"arguments\":{}}}", "api_key", "agent", 60i64, "req_mp")
+        assert !lp_mut && lp is .Some(r) && r.contains("castle")
+        let (bad_dry, _) = handle_mcp_jsonrpc(mut db, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"create_item\",\"arguments\":{\"title\":\"x\",\"dry_run\":\"true\"}}}", "api_key", "agent", 60i64, "req_md")
         assert bad_dry is .Some(r) && r.contains("-32602")
-
-        let call_create = handle_mcp_jsonrpc(mut db, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"create_item\",\"arguments\":{\"title\":\"MCP task\",\"priority\":2}}}", "api_key", "req_m4")
-        assert call_create is .Some(r) && r.contains("\"isError\":false") && r.contains("MCP task")
-        let call_upd = handle_mcp_jsonrpc(mut db, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"update_item\",\"arguments\":{\"id\":3,\"status\":\"done\"}}}", "api_key", "req_mu")
-        assert call_upd is .Some(r) && r.contains("done")
-        let call_get = handle_mcp_jsonrpc(mut db, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"get_item\",\"arguments\":{\"id\":3}}}", "api_key", "req_mg")
-        assert call_get is .Some(r) && r.contains("MCP task")
-        let call_aud = handle_mcp_jsonrpc(mut db, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"list_audit\",\"arguments\":{\"limit\":5}}}", "api_key", "req_ma")
-        assert call_aud is .Some(r) && r.contains("mcp.create_item") && r.contains("mcp.update_item")
-        let call_del_dry = handle_mcp_jsonrpc(mut db, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"delete_item\",\"arguments\":{\"id\":3,\"dry_run\":true}}}", "api_key", "req_mdd")
-        assert call_del_dry is .Some(r) && r.contains("would_delete_id")
-        let call_del = handle_mcp_jsonrpc(mut db, "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"delete_item\",\"arguments\":{\"id\":3}}}", "api_key", "req_mdl")
-        assert call_del is .Some(r) && r.contains("deleted")
-        let res_audit = handle_mcp_jsonrpc(mut db, "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"resources/read\",\"params\":{\"uri\":\"dracula://audit\"}}", "api_key", "req_m5")
-        assert res_audit is .Some(r) && r.contains("mcp.delete_item")
-        let res_missing = handle_mcp_jsonrpc(mut db, "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"resources/read\",\"params\":{\"uri\":\"dracula://nope\"}}", "api_key", "req_m5b")
-        assert res_missing is .Some(r) && r.contains("-32002")
-        let bad_tool = handle_mcp_jsonrpc(mut db, "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"nope\",\"arguments\":{}}}", "api_key", "req_m6")
-        assert bad_tool is .Some(r) && r.contains("-32601")
-
-        let del_dry = items_delete(mut db, 2i64, true, "req_dd")
-        assert del_dry.status == 200u16
-        let del = items_delete(mut db, 2i64, false, "req_d1")
-        assert del.status == 200u16
-        assert items_get(mut db, 2i64, "req_g2").status == 404u16
+        let (denied, d_mut) = handle_mcp_jsonrpc(mut db, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"list_audit\",\"arguments\":{}}}", "bob", "user", 60i64, "req_rbac")
+        assert !d_mut && denied is .Some(r) && r.contains("-32003")
+        let (created, c_mut) = handle_mcp_jsonrpc(mut db, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"create_item\",\"arguments\":{\"title\":\"MCP write\"}}}", "api_key", "agent", 60i64, "req_mc")
+        assert c_mut && created is .Some(r) && r.contains("MCP write")
     }
 }

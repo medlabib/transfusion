@@ -6,15 +6,26 @@ pub struct DraculaConfig {
     pub host: str
     pub port: u16
     pub db_path: str
+    pub database_url: str
+    pub redis_url: str
     pub api_key: str
     pub require_auth: bool
+    pub session_ttl_s: i64
+    pub idempotency_ttl_s: i64
+    pub rate_limit_rpm: u64
+    pub rate_limit_burst: u64
+    pub cookie_secure: bool
+    pub tls_cert: str
+    pub tls_key: str
 }
 
-fn parse_bool(raw: str, fallback: bool) -> bool {
+fn parse_bool_cfg(raw: str, key: str) -> bool fails { config.Error } {
     let low = std.text.ascii_lower_str(raw.trim())
     if low == "true" || low == "1" || low == "yes" { return true }
     if low == "false" || low == "0" || low == "no" { return false }
-    fallback
+    let err = config.Error.new()
+    err.push(config.Issue.invalid_value(key, "true|false|1|0|yes|no", raw, .None, false))
+    fail err
 }
 
 fn snap_opt(snap: config.Snapshot, key: str) -> Option<str> {
@@ -24,12 +35,29 @@ fn snap_opt(snap: config.Snapshot, key: str) -> Option<str> {
     }
 }
 
-// with_env_prefixed stores keys with exact casing (UPPERCASE), while dracula.toml uses lowercase.
-// Check uppercase first so DRACULA_* env vars always override .env, dracula.toml, and defaults.
+// Precedence: process env (stripped UPPERCASE by with_env_prefixed) > .env (verbatim DRACULA_*)
+// > .env lowercase / dracula.toml / defaults (lowercase).
 fn snap_env_or_key(snap: config.Snapshot, env_key: str, lower_key: str, fallback: str) -> str {
     if snap_opt(snap, env_key) is .Some(v) { return v }
+    if snap_opt(snap, "DRACULA_${env_key}") is .Some(v) { return v }
     if snap_opt(snap, lower_key) is .Some(v) { return v }
     fallback.clone()
+}
+
+fn parse_u64_cfg(raw: str, key: str, min_v: u64, max_v: u64) -> u64 fails { config.Error } {
+    let v = std.num.parse_u64(raw.trim()) catch {
+        _ => {
+            let err = config.Error.new()
+            err.push(config.Issue.invalid_value(key, "${min_v}..${max_v}", raw, .None, false))
+            fail err
+        },
+    }
+    if v < min_v || v > max_v {
+        let err = config.Error.new()
+        err.push(config.Issue.invalid_value(key, "${min_v}..${max_v}", raw, .None, false))
+        fail err
+    }
+    v
 }
 
 pub fn load_config() -> DraculaConfig needs { std.sys.Env, std.sys.Fs } fails { config.Error } {
@@ -38,35 +66,64 @@ pub fn load_config() -> DraculaConfig needs { std.sys.Env, std.sys.Fs } fails { 
             ("host", "127.0.0.1"),
             ("port", "8000"),
             ("db_path", "dracula.db"),
+            ("database_url", ""),
+            ("redis_url", ""),
             ("require_auth", "true"),
             ("api_key", ""),
+            ("session_ttl_s", "86400"),
+            ("idempotency_ttl_s", "86400"),
+            ("rate_limit_rpm", "600"),
+            ("rate_limit_burst", "120"),
+            ("cookie_secure", "false"),
+            ("tls_cert", ""),
+            ("tls_key", ""),
         ])
         .with_toml_file("dracula.toml", true)
         .with_dotenv_file(".env", true)
-        .with_env_prefixed("DRACULA_", ["HOST", "PORT", "DB_PATH", "REQUIRE_AUTH", "API_KEY"])
+        .with_env_prefixed(
+            "DRACULA_",
+            [
+                "HOST", "PORT", "DB_PATH", "DATABASE_URL", "REDIS_URL",
+                "REQUIRE_AUTH", "API_KEY", "SESSION_TTL_S", "IDEMPOTENCY_TTL_S",
+                "RATE_LIMIT_RPM", "RATE_LIMIT_BURST", "COOKIE_SECURE",
+                "TLS_CERT", "TLS_KEY",
+            ],
+        )
     let snap = ldr.finish()?
     let host = snap_env_or_key(snap, "HOST", "host", "127.0.0.1")
-    let port_raw = snap_env_or_key(snap, "PORT", "port", "8000")
-    let port_u64 = std.num.parse_u64(port_raw.trim()) catch {
-        _ => {
-            let err = config.Error.new()
-            err.push(config.Issue.invalid_value("port", "0..65535", port_raw, .None, false))
-            fail err
-        },
+    let port_u64 = parse_u64_cfg(snap_env_or_key(snap, "PORT", "port", "8000"), "port", 0u64, 65535u64)?
+    let database_url = snap_env_or_key(snap, "DATABASE_URL", "database_url", "").trim()
+    let raw_db_path = snap_env_or_key(snap, "DB_PATH", "db_path", "dracula.db")
+    let db_path = if detect_db_kind(database_url) is .Sqlite && !database_url.is_empty() {
+        sqlite_path_from_url(database_url, raw_db_path)
+    } else {
+        raw_db_path
     }
-    if port_u64 > 65535u64 {
-        let err = config.Error.new()
-        err.push(config.Issue.invalid_value("port", "0..65535", port_raw, .None, false))
-        fail err
-    }
-    let db_path = snap_env_or_key(snap, "DB_PATH", "db_path", "dracula.db")
+    let redis_url = snap_env_or_key(snap, "REDIS_URL", "redis_url", "").trim()
     let api_key = snap_env_or_key(snap, "API_KEY", "api_key", "").trim()
     let req_auth_raw = snap_env_or_key(snap, "REQUIRE_AUTH", "require_auth", "true")
+    let require_auth = parse_bool_cfg(req_auth_raw, "require_auth")?
+    let sess_ttl = parse_u64_cfg(snap_env_or_key(snap, "SESSION_TTL_S", "session_ttl_s", "86400"), "session_ttl_s", 60u64, 2592000u64)?
+    let idem_ttl = parse_u64_cfg(snap_env_or_key(snap, "IDEMPOTENCY_TTL_S", "idempotency_ttl_s", "86400"), "idempotency_ttl_s", 60u64, 2592000u64)?
+    let rpm = parse_u64_cfg(snap_env_or_key(snap, "RATE_LIMIT_RPM", "rate_limit_rpm", "600"), "rate_limit_rpm", 1u64, 1000000u64)?
+    let burst = parse_u64_cfg(snap_env_or_key(snap, "RATE_LIMIT_BURST", "rate_limit_burst", "120"), "rate_limit_burst", 1u64, 100000u64)?
+    let tls_cert = snap_env_or_key(snap, "TLS_CERT", "tls_cert", "").trim()
+    let tls_key = snap_env_or_key(snap, "TLS_KEY", "tls_key", "").trim()
+    let cookie_secure = parse_bool_cfg(snap_env_or_key(snap, "COOKIE_SECURE", "cookie_secure", "false"), "cookie_secure")? || (!tls_cert.is_empty() && !tls_key.is_empty())
     DraculaConfig {
         host: move host,
         port: port_u64.to_u16(),
         db_path: move db_path,
+        database_url: move database_url,
+        redis_url: move redis_url,
         api_key: move api_key,
-        require_auth: parse_bool(req_auth_raw, true),
+        require_auth: require_auth,
+        session_ttl_s: sess_ttl.to_i64(),
+        idempotency_ttl_s: idem_ttl.to_i64(),
+        rate_limit_rpm: rpm,
+        rate_limit_burst: burst,
+        cookie_secure: cookie_secure,
+        tls_cert: move tls_cert,
+        tls_key: move tls_key,
     }
 }

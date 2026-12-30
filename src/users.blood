@@ -1,0 +1,185 @@
+/// Django-style users (Argon2id password hashing), RBAC roles, and opaque DB-backed sessions.
+namespace dracula
+
+// Balanced pre-alpha Argon2id parameters: 8 MiB, 2 iterations, 1 lane.
+// Raise mem_kib >= 19456 for internet-facing production deployments.
+const ARGON2_MEM_KIB: u32 = 8192u32
+const ARGON2_ITERS: u32 = 2u32
+const ARGON2_PAR: u32 = 1u32
+const ARGON2_TAG_LEN: u64 = 32u64
+const MAX_PASSWORD_BYTES: u64 = 1024u64
+const DUMMY_ARGON2_HASH: str = "argon2id:8192:2:1:000102030405060708090a0b0c0d0e0f:0000000000000000000000000000000000000000000000000000000000000000"
+
+pub struct SessionInfo {
+    pub user_id: i64
+    pub username: str
+    pub role: str
+    pub csrf_token: str
+    pub token_hash: str
+}
+
+pub fn is_valid_role(role: str) -> bool {
+    match role {
+        "admin" | "user" | "agent" => true,
+        _ => false,
+    }
+}
+
+pub fn is_valid_username(name: str) -> bool {
+    let n = name.len()
+    if n < 2u64 || n > 64u64 { return false }
+    for i: u64 in 0..n {
+        let c = name.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.'
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn hash_password(password: str) -> str needs { std.sys.Random } fails { std.os.Errno, std.crypto.Argon2Error } {
+    let salt = std.sys.Random.bytes(16u64)?
+    let pw: [u8] = password
+    let tag = std.crypto.argon2id(pw, salt.view_of(), ARGON2_MEM_KIB, ARGON2_ITERS, ARGON2_PAR, ARGON2_TAG_LEN)?
+    let salt_hex = std.enc.hex_str(salt.view_of())
+    let tag_hex = std.enc.hex_str(tag.view_of())
+    "argon2id:${ARGON2_MEM_KIB}:${ARGON2_ITERS}:${ARGON2_PAR}:${salt_hex}:${tag_hex}"
+}
+
+pub fn verify_password(password: str, stored: str) -> bool {
+    let parts = stored.split(":")
+    if parts.len() != 6u64 || parts[0] != "argon2id" { return false }
+    let mem = std.num.parse_u64(parts[1]) catch { _ => return false }
+    let iters = std.num.parse_u64(parts[2]) catch { _ => return false }
+    let par = std.num.parse_u64(parts[3]) catch { _ => return false }
+    let salt = std.enc.hex_decode_vec(parts[4]) catch { _ => return false }
+    let want = std.enc.hex_decode_vec(parts[5]) catch { _ => return false }
+    if salt.len() < 8u64 || want.len() < 16u64 || mem < 8u64 || mem > 262144u64 || iters < 1u64 || iters > 16u64 || par < 1u64 || par > 16u64 {
+        return false
+    }
+    let pw: [u8] = password
+    let got = std.crypto.argon2id(pw, salt.view_of(), mem.to_u32(), iters.to_u32(), par.to_u32(), want.len()) catch {
+        _ => return false,
+    }
+    std.crypto.ct_eq(got.view_of(), want.view_of())
+}
+
+pub fn create_user(
+    mut db: bsqlite.Database,
+    username: str,
+    password: str,
+    role: str,
+) -> Result<i64, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let u = username.trim()
+    if !is_valid_username(u) { return .Err("username must be 2..64 chars [a-zA-Z0-9_.-]") }
+    if password.len() < 8u64 || password.len() > MAX_PASSWORD_BYTES { return .Err("password must be 8..1024 bytes") }
+    if !is_valid_role(role) { return .Err("role must be admin, user, or agent") }
+    let pw_hash = hash_password(password) catch { _ => return .Err("password hashing failed") }
+    let now = unix_now_s()
+    let rs = db.returning_params(
+        "INSERT INTO dracula_users (username, password_hash, role, is_active, created_at) VALUES (?, ?, ?, 1, ?) RETURNING id",
+        [.Text(std.bytes.of_str(u)), .Text(std.bytes.of_str(pw_hash)), .Text(std.bytes.of_str(role)), .Int(now)],
+    ) catch {
+        bsqlite.Error.Constraint => return .Err("username already exists"),
+        _ => return .Err("database error creating user"),
+    }
+    if rs.get(0u64) is .Some(row) {
+        .Ok(cell_i64(row, 0u64))
+    } else {
+        .Err("user insert returned no id")
+    }
+}
+
+pub fn set_user_active(mut db: bsqlite.Database, user_id: i64, active: bool) -> bool needs { std.sys.Fs } {
+    try {
+        db.transaction_immediate() { tx =>
+            let ch = tx.exec_params(
+                "UPDATE dracula_users SET is_active = ? WHERE id = ?",
+                [.Int(if active { 1i64 } else { 0i64 }), .Int(user_id)],
+            )?
+            if !active {
+                let _ = tx.exec_params("DELETE FROM dracula_sessions WHERE user_id = ?", [.Int(user_id)])?
+            }
+            ch > 0i64
+        }?
+    } catch {
+        _ => false,
+    }
+}
+
+pub fn authenticate_user(
+    mut db: bsqlite.Database,
+    username: str,
+    password: str,
+) -> Option<(i64, str, str)> needs { std.sys.Fs } {
+    if password.len() > MAX_PASSWORD_BYTES { return .None }
+    let rs = db.query_params(
+        "SELECT id, username, password_hash, role, is_active FROM dracula_users WHERE username = ?",
+        [.Text(std.bytes.of_str(username.trim()))],
+    ) catch { _ => return .None }
+    let .Some(row) = rs.get(0u64) else {
+        let _ = verify_password(password, DUMMY_ARGON2_HASH)
+        return .None
+    }
+    if cell_i64(row, 4u64) == 0i64 {
+        let _ = verify_password(password, DUMMY_ARGON2_HASH)
+        return .None
+    }
+    let pw_hash = cell_str(row, 2u64)
+    if !verify_password(password, pw_hash) { return .None }
+    .Some((cell_i64(row, 0u64), cell_str(row, 1u64), cell_str(row, 3u64)))
+}
+
+/// Creates a DB-backed session returning `(raw_session_token, csrf_token)`.
+/// Only SHA-256(raw_session_token) is stored in SQLite.
+pub fn create_session(
+    mut db: bsqlite.Database,
+    user_id: i64,
+    username: str,
+    role: str,
+    ttl_s: i64,
+) -> Option<(str, str)> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let raw_tok = random_token_hex(32u64) catch { _ => return .None }
+    let csrf_tok = random_token_hex(24u64) catch { _ => return .None }
+    let tok_hash = body_sha256_hex(raw_tok)
+    let now = unix_now_s()
+    let exp = now + ttl_s
+    let _ = db.exec_params(
+        "INSERT INTO dracula_sessions (token_hash, user_id, username, role, csrf_token, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        [
+            .Text(std.bytes.of_str(tok_hash)),
+            .Int(user_id),
+            .Text(std.bytes.of_str(username)),
+            .Text(std.bytes.of_str(role)),
+            .Text(std.bytes.of_str(csrf_tok)),
+            .Int(exp),
+            .Int(now),
+        ],
+    ) catch { _ => return .None }
+    .Some((move raw_tok, move csrf_tok))
+}
+
+pub fn lookup_session(mut db: bsqlite.Database, raw_token: str) -> Option<SessionInfo> needs { std.sys.Fs, std.sys.Clock } {
+    if raw_token.len() < 32u64 || raw_token.len() > 128u64 { return .None }
+    let tok_hash = body_sha256_hex(raw_token)
+    let now = unix_now_s()
+    let rs = db.query_params(
+        "SELECT s.user_id, u.username, u.role, s.csrf_token, s.expires_at, u.is_active FROM dracula_sessions s JOIN dracula_users u ON u.id = s.user_id WHERE s.token_hash = ?",
+        [.Text(std.bytes.of_str(tok_hash))],
+    ) catch { _ => return .None }
+    let .Some(row) = rs.get(0u64) else { return .None }
+    if cell_i64(row, 4u64) <= now || cell_i64(row, 5u64) == 0i64 {
+        let _ = try db.exec_params("DELETE FROM dracula_sessions WHERE token_hash = ?", [.Text(std.bytes.of_str(tok_hash))])
+        return .None
+    }
+    .Some(SessionInfo {
+        user_id: cell_i64(row, 0u64),
+        username: cell_str(row, 1u64),
+        role: cell_str(row, 2u64),
+        csrf_token: cell_str(row, 3u64),
+        token_hash: move tok_hash,
+    })
+}
+
+pub fn delete_session(mut db: bsqlite.Database, token_hash: str) needs { std.sys.Fs } {
+    let _ = try db.exec_params("DELETE FROM dracula_sessions WHERE token_hash = ?", [.Text(std.bytes.of_str(token_hash))])
+}

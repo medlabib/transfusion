@@ -1,7 +1,15 @@
-/// Dracula CLI entrypoint: serve, migrate, check, routes, mcp --stdio, doctor.
+/// Dracula CLI entrypoint: serve, migrate, check, routes, createsuperuser, jobs, mcp --stdio, doctor.
 namespace dracula
 
 const MAX_STDIO_LINE_BYTES: u64 = 1048576u64
+
+struct CliFlags {
+    pub stdio: bool
+    pub username: str
+    pub password: str
+    pub role: str
+    pub subcmd: str
+}
 
 fn collect_args() -> Vec<str> needs { std.sys.Env } {
     let args = Vec.new<str>()
@@ -24,8 +32,8 @@ fn println_out(s: str) needs { std.sys.Stdio } {
     let _ = try std.sys.Stdio.write_out(b)
 }
 
-fn apply_cli_overrides(mut cfg: DraculaConfig, args: [str]) -> Result<bool, str> {
-    let stdio_flag = false
+fn apply_cli_overrides(mut cfg: DraculaConfig, args: [str]) -> Result<CliFlags, str> {
+    let flags = CliFlags { stdio: false, username: "", password: "", role: "admin", subcmd: "" }
     let i: u64 = 1u64
     while i < args.len() {
         let a = args[i]
@@ -33,7 +41,7 @@ fn apply_cli_overrides(mut cfg: DraculaConfig, args: [str]) -> Result<bool, str>
             cfg.require_auth = false
             i += 1u64
         } else if a == "--stdio" {
-            stdio_flag = true
+            flags.stdio = true
             i += 1u64
         } else if a == "--host" {
             if i + 1u64 >= args.len() { return .Err("--host requires a value") }
@@ -49,11 +57,36 @@ fn apply_cli_overrides(mut cfg: DraculaConfig, args: [str]) -> Result<bool, str>
             if i + 1u64 >= args.len() { return .Err("--db requires a value") }
             cfg.db_path = args[i + 1u64].clone()
             i += 2u64
+        } else if a == "--tls-cert" {
+            if i + 1u64 >= args.len() { return .Err("--tls-cert requires a value") }
+            cfg.tls_cert = args[i + 1u64].clone()
+            cfg.cookie_secure = true
+            i += 2u64
+        } else if a == "--tls-key" {
+            if i + 1u64 >= args.len() { return .Err("--tls-key requires a value") }
+            cfg.tls_key = args[i + 1u64].clone()
+            cfg.cookie_secure = true
+            i += 2u64
+        } else if a == "--username" {
+            if i + 1u64 >= args.len() { return .Err("--username requires a value") }
+            flags.username = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--password" {
+            if i + 1u64 >= args.len() { return .Err("--password requires a value") }
+            flags.password = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--role" {
+            if i + 1u64 >= args.len() { return .Err("--role requires a value") }
+            flags.role = args[i + 1u64].clone()
+            i += 2u64
+        } else if !a.starts_with("-") && flags.subcmd.is_empty() {
+            flags.subcmd = a.clone()
+            i += 1u64
         } else {
             return .Err("unknown flag: ${a}")
         }
     }
-    .Ok(stdio_flag)
+    .Ok(move flags)
 }
 
 fn find_byte(bs: [u8], target: u8) -> Option<u64> {
@@ -78,7 +111,8 @@ fn handle_stdio_line(mut db: bsqlite.Database, raw: [u8], mut seq: u64) needs { 
     if trimmed.is_empty() { return }
     seq += 1u64
     let req_id = make_request_id(seq)
-    if handle_mcp_jsonrpc(mut db, trimmed, "stdio", req_id) is .Some(reply) {
+    let (rpc_opt, _) = handle_mcp_jsonrpc(mut db, trimmed, "stdio", "admin", 86400i64, req_id)
+    if rpc_opt is .Some(reply) {
         println_out(reply)
     }
 }
@@ -118,7 +152,7 @@ fn run_mcp_stdio(mut db: bsqlite.Database) needs { std.sys.Fs, std.sys.Clock, st
 }
 
 fn usage() -> str {
-    "dracula ${VERSION} — agent-first backend in Blood\n\nCommands:\n  serve [--host H] [--port P] [--db PATH] [--dev]\n  migrate [--db PATH]\n  check [--db PATH]\n  routes\n  mcp --stdio [--db PATH]\n  doctor\n"
+    "dracula ${VERSION} — agent-first batteries-included backend in Blood\n\nCommands:\n  serve [--host H] [--port P] [--db PATH] [--dev] [--tls-cert CERT --tls-key KEY]\n  migrate [--db PATH]\n  check [--db PATH]\n  createsuperuser --username U [--password P] [--role admin|user|agent] [--db PATH]\n  jobs list|run [--db PATH]\n  routes\n  mcp --stdio [--db PATH]\n  doctor\n"
 }
 
 fn fail_exit(msg: str) needs { std.sys.Stdio, std.sys.Process } {
@@ -127,7 +161,7 @@ fn fail_exit(msg: str) needs { std.sys.Stdio, std.sys.Process } {
 }
 
 pub fn main() {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let args = collect_args()
         if args.len() == 0u64 {
             let _ = try std.sys.Stdio.write_out(usage())
@@ -140,12 +174,12 @@ pub fn main() {
         }
         let cfg = load_config() catch {
             _ => {
-                fail_exit("failed to load configuration (check dracula.toml / .env / DRACULA_PORT)")
+                fail_exit("failed to load configuration (check dracula.toml / .env / DRACULA_*)")
                 return
             },
         }
-        let stdio_flag = match apply_cli_overrides(mut cfg, args.view_of()) {
-            .Ok(f) => f,
+        let flags = match apply_cli_overrides(mut cfg, args.view_of()) {
+            .Ok(f) => move f,
             .Err(msg) => {
                 fail_exit(msg)
                 return
@@ -165,24 +199,43 @@ pub fn main() {
                     },
                     .Err(_) => "error",
                 }
+                let pg_status = if detect_db_kind(cfg.database_url) is .Postgres {
+                    "configured (driver compile-verified; runtime uses SQLite fallback)"
+                } else {
+                    "not configured"
+                }
+                let redis_status = if !cfg.redis_url.is_empty() {
+                    "configured (driver compile-verified; runtime uses in-process cache)"
+                } else {
+                    "not configured"
+                }
                 let auth_mode = if !cfg.require_auth {
                     "disabled (--dev)"
                 } else if cfg.api_key.is_empty() {
-                    "missing DRACULA_API_KEY"
+                    "missing DRACULA_API_KEY (required by 'dracula serve')"
                 } else {
-                    "bearer (configured)"
+                    "bearer + session/csrf"
+                }
+                let tls_mode = if !cfg.tls_cert.is_empty() && !cfg.tls_key.is_empty() {
+                    "enabled (pkg/tls unaudited)"
+                } else {
+                    "disabled"
                 }
                 println_out("dracula:     ${VERSION}")
                 println_out("host:        ${cfg.host}:${cfg.port}")
                 println_out("db:          ${cfg.db_path} -> ${db_status}")
+                println_out("postgres:    ${pg_status}")
+                println_out("redis:       ${redis_status}")
                 println_out("auth:        ${auth_mode}")
-                println_out("query_spec:  ported via medlabib/bloodanything (gate=PASS, verify.spec=not_run)")
+                println_out("tls:         ${tls_mode}")
+                println_out("query_spec:  ports/query_spec (ported via medlabib/bloodanything)")
             },
             "migrate" => {
                 match (try open_db(cfg.db_path)) {
                     .Ok(db) => {
                         let ok = match (try migrate(mut db)) {
                             .Ok(n) => {
+                                ensure_default_jobs(mut db)
                                 println_out("migrated: ${n} applied (schema_version=${SCHEMA_VERSION})")
                                 true
                             },
@@ -208,8 +261,60 @@ pub fn main() {
                     .Err(_) => fail_exit("could not open database ${cfg.db_path}"),
                 }
             },
+            "createsuperuser" => {
+                let pw = if !flags.password.is_empty() {
+                    flags.password
+                } else {
+                    std.sys.Env.var("DRACULA_ADMIN_PASSWORD") ?? ""
+                }
+                if flags.username.is_empty() || pw.is_empty() {
+                    fail_exit("provide --username and --password (or DRACULA_ADMIN_PASSWORD)")
+                    return
+                }
+                match (try open_db(cfg.db_path)) {
+                    .Ok(db) => {
+                        if (try migrate(mut db)) is .Err(_) {
+                            bsqlite.Database.close(move db)
+                            fail_exit("migration failed")
+                            return
+                        }
+                        let res = create_user(mut db, flags.username, pw, flags.role)
+                        bsqlite.Database.close(move db)
+                        match res {
+                            .Ok(uid) => println_out("created user id=${uid} username=${flags.username} role=${flags.role}"),
+                            .Err(msg) => fail_exit(msg),
+                        }
+                    },
+                    .Err(_) => fail_exit("could not open database ${cfg.db_path}"),
+                }
+            },
+            "jobs" => {
+                match (try open_db(cfg.db_path)) {
+                    .Ok(db) => {
+                        if (try migrate(mut db)) is .Err(_) {
+                            bsqlite.Database.close(move db)
+                            fail_exit("migration failed")
+                            return
+                        }
+                        ensure_default_jobs(mut db)
+                        if flags.subcmd == "run" {
+                            let sum = run_due_jobs(mut db, cfg.idempotency_ttl_s, true)
+                            println_out(job_summary_json(sum))
+                        } else if flags.subcmd.is_empty() || flags.subcmd == "list" {
+                            let r = list_jobs_json(mut db, 50u64, "cli")
+                            println_out(r.body)
+                        } else {
+                            bsqlite.Database.close(move db)
+                            fail_exit("unknown jobs subcommand: ${flags.subcmd} (use list or run)")
+                            return
+                        }
+                        bsqlite.Database.close(move db)
+                    },
+                    .Err(_) => fail_exit("could not open database ${cfg.db_path}"),
+                }
+            },
             "mcp" => {
-                if !stdio_flag {
+                if !flags.stdio {
                     fail_exit("mcp requires --stdio (or use POST /mcp while running 'dracula serve')")
                 }
                 match (try open_db(cfg.db_path)) {
@@ -219,6 +324,7 @@ pub fn main() {
                             fail_exit("migration failed")
                             return
                         }
+                        ensure_default_jobs(mut db)
                         run_mcp_stdio(mut db)
                         bsqlite.Database.close(move db)
                     },
@@ -231,12 +337,25 @@ pub fn main() {
                 }
                 if !cfg.require_auth {
                     std.sys.Stdio.eprintln("warning: auth disabled (--dev / require_auth=false)")
+                    if cfg.host != "127.0.0.1" && cfg.host != "localhost" {
+                        std.sys.Stdio.eprintln("warning: --dev bound to non-loopback host ${cfg.host}")
+                    }
+                }
+                if !cfg.cookie_secure && cfg.host != "127.0.0.1" && cfg.host != "localhost" {
+                    std.sys.Stdio.eprintln("warning: cookie_secure=false on non-loopback host ${cfg.host}; enable behind TLS")
+                }
+                if detect_db_kind(cfg.database_url) is .Postgres {
+                    std.sys.Stdio.eprintln("warning: postgres driver is compile-verified only; serve uses SQLite at ${cfg.db_path}")
                 }
                 let addr = parse_ipv4(cfg.host) catch {
                     _ => {
                         fail_exit("invalid IPv4 host '${cfg.host}'")
                         return
                     },
+                }
+                let use_tls = !cfg.tls_cert.is_empty() || !cfg.tls_key.is_empty()
+                if use_tls && (cfg.tls_cert.is_empty() || cfg.tls_key.is_empty()) {
+                    fail_exit("both --tls-cert and --tls-key are required for TLS")
                 }
                 match (try open_db(cfg.db_path)) {
                     .Ok(db) => {
@@ -245,6 +364,7 @@ pub fn main() {
                             fail_exit("migration failed")
                             return
                         }
+                        ensure_default_jobs(mut db)
                         let listener = match (try http.listen_on(addr, cfg.port)) {
                             .Ok(fd) => fd,
                             .Err(_) => {
@@ -255,10 +375,36 @@ pub fn main() {
                         }
                         defer std.sys.Net.close_quiet(move listener)
                         let actual_port = std.sys.Net.local_port(listener) catch { _ => cfg.port }
-                        std.sys.Stdio.eprintln("dracula ${VERSION} listening on http://${cfg.host}:${actual_port} (db=${cfg.db_path})")
-                        let app = DraculaApp { db: move db, cfg: move cfg, seq: 0u64 }
+                        let app = DraculaApp.new(move db, move cfg) catch {
+                            _ => {
+                                fail_exit("failed to initialize rate limiter or cache")
+                                return
+                            },
+                        }
                         defer DraculaApp.close(move app)
-                        serve_dracula(listener, mut app, 1048576u64)
+                        if use_tls {
+                            std.sys.Stdio.eprintln("warning: pkg/tls is unaudited; use Caddy/nginx for production TLS")
+                            std.sys.Stdio.eprintln("dracula ${VERSION} listening on https://${app.cfg.host}:${actual_port} (db=${app.cfg.db_path})")
+                            try {
+                                serve_dracula_tls(listener, mut app, app.cfg.tls_cert.clone(), app.cfg.tls_key.clone(), 1048576u64)?
+                            } catch {
+                                std.sys.IoError { .. } => fail_exit("TLS I/O error reading cert/key PEM files"),
+                                tls.ServerConfigError.BadChain { fault, depth } => fail_exit("TLS certificate chain rejected at depth ${depth}: ${std.text.show(fault)}"),
+                                tls.ServerConfigError.EmptyChain => fail_exit("TLS certificate chain is empty"),
+                                tls.ServerConfigError.ChainTooLarge => fail_exit("TLS certificate chain is too large"),
+                                tls.ServerConfigError.BadPem => fail_exit("TLS certificate or key is invalid PEM"),
+                                tls.ServerConfigError.EncryptedKey => fail_exit("TLS private key is encrypted (passphrase keys not supported)"),
+                                tls.ServerConfigError.UnsupportedKey => fail_exit("TLS private key algorithm is unsupported"),
+                                tls.ServerConfigError.KeyMismatch => fail_exit("TLS private key does not match leaf certificate"),
+                                tls.ServerConfigError.BadFallback => fail_exit("TLS fallback identity index is invalid"),
+                                tls.ServerConfigError.BadName => fail_exit("TLS identity name or ALPN entry is invalid"),
+                            }
+                        } else {
+                            std.sys.Stdio.eprintln("dracula ${VERSION} listening on http://${app.cfg.host}:${actual_port} (db=${app.cfg.db_path})")
+                            if (try serve_dracula(listener, mut app, 1048576u64)) is .Err(_) {
+                                fail_exit("HTTP server failed")
+                            }
+                        }
                     },
                     .Err(_) => fail_exit("could not open database ${cfg.db_path}"),
                 }

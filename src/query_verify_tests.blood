@@ -1,0 +1,110 @@
+/// Finite-state model check proving query_parser.blood invariants using Blood's pkg/verify.
+namespace dracula
+
+@derive(Eq, Hash, Show, Copy)
+pub struct QsSpecState {
+    pub filter_count: u64
+    pub sort_count: u64
+    pub limit: u64
+    pub dry_run: bool
+}
+
+@derive(Eq, Hash, Show, Copy)
+pub enum QsSpecAction {
+    AddFilter
+    AddSort
+    SetLimitMin
+    SetLimitOver
+    DryOn
+    DryOff
+}
+
+pub struct QsSpecModel {
+    pub max_filters: u64
+    pub max_sorts: u64
+}
+
+fn build_model_query(s: QsSpecState) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("limit=")
+    b.push_u64(s.limit)
+    b.push_str(if s.dry_run { "&dry_run=true" } else { "&dry_run=false" })
+    if s.sort_count > 0u64 {
+        b.push_str("&sort=-priority")
+        for i: u64 in 1..s.sort_count {
+            b.push_str(",title")
+        }
+    }
+    for i: u64 in 0..s.filter_count {
+        b.push_str("&col")
+        b.push_u64(i)
+        b.push_str("__eq=v")
+    }
+    b.to_str() ?? "limit=50"
+}
+
+impl verify.Model<QsSpecState, QsSpecAction> for QsSpecModel {
+    fn init(_m: QsSpecModel, mut out: Vec<QsSpecState>) {
+        out.push(QsSpecState { filter_count: 0u64, sort_count: 0u64, limit: 50u64, dry_run: false })
+    }
+
+    fn actions(_m: QsSpecModel, _s: QsSpecState, mut out: Vec<QsSpecAction>) {
+        out.push(.AddFilter)
+        out.push(.AddSort)
+        out.push(.SetLimitMin)
+        out.push(.SetLimitOver)
+        out.push(.DryOn)
+        out.push(.DryOff)
+    }
+
+    fn step(m: QsSpecModel, s: QsSpecState, a: QsSpecAction) -> Option<QsSpecState> {
+        match a {
+            .AddFilter => if s.filter_count < m.max_filters {
+                .Some(QsSpecState { filter_count: s.filter_count + 1u64, sort_count: s.sort_count, limit: s.limit, dry_run: s.dry_run })
+            } else { .None },
+            .AddSort => if s.sort_count < m.max_sorts {
+                .Some(QsSpecState { filter_count: s.filter_count, sort_count: s.sort_count + 1u64, limit: s.limit, dry_run: s.dry_run })
+            } else { .None },
+            .SetLimitMin => if s.limit != 1u64 {
+                .Some(QsSpecState { filter_count: s.filter_count, sort_count: s.sort_count, limit: 1u64, dry_run: s.dry_run })
+            } else { .None },
+            .SetLimitOver => if s.limit != 999u64 {
+                .Some(QsSpecState { filter_count: s.filter_count, sort_count: s.sort_count, limit: 999u64, dry_run: s.dry_run })
+            } else { .None },
+            .DryOn => if !s.dry_run {
+                .Some(QsSpecState { filter_count: s.filter_count, sort_count: s.sort_count, limit: s.limit, dry_run: true })
+            } else { .None },
+            .DryOff => if s.dry_run {
+                .Some(QsSpecState { filter_count: s.filter_count, sort_count: s.sort_count, limit: s.limit, dry_run: false })
+            } else { .None },
+        }
+    }
+
+    fn check(m: QsSpecModel, s: QsSpecState, mut broken: Vec<verify.FailureId>) {
+        let q = build_model_query(s)
+        match (try ba.query_spec_py_parse_query_spec.parse_spec(q)) {
+            .Err(_) => broken.push(verify.FailureId.invariant("parses", .Custom("unexpected_err"))),
+            .Ok(spec) => {
+                if spec.filters.len() != s.filter_count || spec.filters.len() > m.max_filters {
+                    broken.push(verify.FailureId.invariant("filter_bound", .Custom("bad_filter_count")))
+                }
+                if spec.sorts.len() != s.sort_count || spec.sorts.len() > m.max_sorts {
+                    broken.push(verify.FailureId.invariant("sort_bound", .Custom("bad_sort_count")))
+                }
+                if spec.limit < 1u64 || spec.limit > 200u64 {
+                    broken.push(verify.FailureId.invariant("limit_bound", .Custom("bad_limit")))
+                }
+                if spec.dry_run != s.dry_run {
+                    broken.push(verify.FailureId.invariant("dry_run_exact", .Custom("bad_dry_run")))
+                }
+            },
+        }
+    }
+}
+
+test "verify_model_proves_query_parser_invariants" {
+    let model = QsSpecModel { max_filters: 3u64, max_sorts: 2u64 }
+    let sp = verify.spec<QsSpecModel, QsSpecState, QsSpecAction>(model)
+    let report = sp.try_explore(.{ name: "dracula_query_parser_invariants", max_states: .Some(128u64), max_depth: .Some(16u64) })
+    assert report.verdict is verify.Proof.Proved { .. }
+}

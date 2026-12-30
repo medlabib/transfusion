@@ -1,0 +1,402 @@
+/// Django-style declarative schema definitions, DDL generator, and fluent QuerySet ORM.
+namespace dracula
+
+@derive(Eq, Show)
+pub enum FieldType {
+    Integer
+    Text
+    Real
+    Bool
+}
+
+@derive(Eq, Show)
+pub struct FieldDef {
+    pub name: str
+    pub kind: FieldType
+    pub primary_key: bool = false
+    pub autoincrement: bool = false
+    pub nullable: bool = false
+    pub unique: bool = false
+    pub default_sql: str = ""
+    pub fk_table: str = ""
+    pub fk_col: str = ""
+    pub fk_on_delete: str = "SET NULL"
+}
+
+pub struct ModelDef {
+    pub table: str
+    pub fields: Vec<FieldDef>
+    pub index_sql: Vec<str>
+}
+
+pub struct FilterCond {
+    pub field: str
+    pub op: str
+    pub value: str
+    pub negated: bool
+}
+
+pub struct SortTerm {
+    pub field: str
+    pub desc: bool
+}
+
+pub struct QuerySet {
+    pub model: ModelDef
+    pub filters: Vec<FilterCond>
+    pub sorts: Vec<SortTerm>
+    pub limit_val: u64
+    pub offset_val: u64
+}
+
+pub struct SqlPlan {
+    pub sql: str
+    pub params: Vec<bsqlite.OwnedVal>
+}
+
+fn sql_type(kind: FieldType) -> str {
+    match kind {
+        .Integer | .Bool => "INTEGER",
+        .Text => "TEXT",
+        .Real => "REAL",
+    }
+}
+
+pub fn escape_like_pattern(raw: str) -> str {
+    let b: [u8] = raw
+    let out = std.bytes.Bytes.with_capacity(b.len() + 4u64)
+    for i: u64 in 0..b.len() {
+        let ch = b[i]
+        if ch == '%' || ch == '_' || ch == '\\' {
+            out.push_byte('\\')
+        }
+        out.push_byte(ch)
+    }
+    out.to_str() ?? raw.clone()
+}
+
+pub fn ModelDef.find_field(m: ModelDef, name: str) -> Option<FieldDef> {
+    for i: u64 in 0..m.fields.len() {
+        if m.fields[i].name == name {
+            return .Some(m.fields[i].clone())
+        }
+    }
+    .None
+}
+
+pub fn ModelDef.has_field(m: ModelDef, name: str) -> bool {
+    m.find_field(name) is .Some(_)
+}
+
+pub fn ModelDef.create_table_sql(m: ModelDef) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("CREATE TABLE IF NOT EXISTS ")
+    out.push_str(m.table)
+    out.push_str(" (")
+    for i: u64 in 0..m.fields.len() {
+        if i > 0u64 { out.push_str(", ") }
+        let f = m.fields[i].clone()
+        out.push_str(f.name)
+        out.push_str(" ")
+        out.push_str(sql_type(f.kind))
+        if f.primary_key {
+            out.push_str(" PRIMARY KEY")
+            if f.autoincrement { out.push_str(" AUTOINCREMENT") }
+        } else {
+            if !f.nullable { out.push_str(" NOT NULL") }
+            if f.unique { out.push_str(" UNIQUE") }
+        }
+        if !f.default_sql.is_empty() {
+            out.push_str(" DEFAULT ")
+            out.push_str(f.default_sql)
+        }
+        if !f.fk_table.is_empty() && !f.fk_col.is_empty() {
+            out.push_str(" REFERENCES ")
+            out.push_str(f.fk_table)
+            out.push_str("(")
+            out.push_str(f.fk_col)
+            out.push_str(") ON DELETE ")
+            out.push_str(f.fk_on_delete)
+        }
+    }
+    out.push_str(");")
+    for i: u64 in 0..m.index_sql.len() {
+        out.push_str(" ")
+        out.push_str(m.index_sql[i])
+    }
+    out.to_str() ?? ""
+}
+
+pub fn ModelDef.field_names(m: ModelDef) -> Vec<str> {
+    let names = Vec.new<str>()
+    for i: u64 in 0..m.fields.len() {
+        names.push(m.fields[i].name.clone())
+    }
+    names
+}
+
+pub fn QuerySet.for_model(move model: ModelDef) -> QuerySet {
+    QuerySet {
+        model: move model,
+        filters: Vec.new<FilterCond>(),
+        sorts: Vec.new<SortTerm>(),
+        limit_val: 50u64,
+        offset_val: 0u64,
+    }
+}
+
+pub fn QuerySet.filter(move qs: QuerySet, field: str, op: str, value: str) -> QuerySet {
+    qs.filters.push(FilterCond { field: field.clone(), op: op.clone(), value: value.clone(), negated: false })
+    move qs
+}
+
+pub fn QuerySet.exclude(move qs: QuerySet, field: str, op: str, value: str) -> QuerySet {
+    qs.filters.push(FilterCond { field: field.clone(), op: op.clone(), value: value.clone(), negated: true })
+    move qs
+}
+
+pub fn QuerySet.order_by(move qs: QuerySet, field: str, desc: bool) -> QuerySet {
+    qs.sorts.push(SortTerm { field: field.clone(), desc: desc })
+    move qs
+}
+
+pub fn QuerySet.limit(move qs: QuerySet, n: u64) -> QuerySet {
+    qs.limit_val = if n == 0u64 { 50u64 } else if n > 200u64 { 200u64 } else { n }
+    move qs
+}
+
+pub fn QuerySet.offset(move qs: QuerySet, n: u64) -> QuerySet {
+    qs.offset_val = n
+    move qs
+}
+
+fn push_where(qs: QuerySet, mut sql: std.bytes.Bytes, mut params: Vec<bsqlite.OwnedVal>) -> Result<(), str> {
+    if qs.filters.is_empty() { return .Ok(()) }
+    sql.push_str(" WHERE ")
+    for i: u64 in 0..qs.filters.len() {
+        let f = qs.filters[i].clone()
+        let .Some(def) = qs.model.find_field(f.field) else {
+            return .Err("unknown filter field: ${f.field}")
+        }
+        if i > 0u64 { sql.push_str(" AND ") }
+        if f.negated { sql.push_str("NOT (") }
+        sql.push_str(f.field)
+        match f.op {
+            "eq" => sql.push_str(" = ?"),
+            "ne" => sql.push_str(" != ?"),
+            "gt" => sql.push_str(" > ?"),
+            "gte" => sql.push_str(" >= ?"),
+            "lt" => sql.push_str(" < ?"),
+            "lte" => sql.push_str(" <= ?"),
+            "contains" => sql.push_str(" LIKE ? ESCAPE '\\'"),
+            _ => return .Err("unknown operator: ${f.op}"),
+        }
+        if f.negated { sql.push_str(")") }
+        if f.op == "contains" {
+            let esc = escape_like_pattern(f.value)
+            params.push(.Text(std.bytes.of_str("%${esc}%")))
+        } else if def.kind is .Integer || def.kind is .Bool {
+            let n = std.num.parse_i64(f.value) catch {
+                _ => return .Err("field '${f.field}' expects an integer"),
+            }
+            params.push(.Int(n))
+        } else if def.kind is .Real {
+            let x = std.num.parse_f64(f.value) catch {
+                _ => return .Err("field '${f.field}' expects a number"),
+            }
+            params.push(.Real(x))
+        } else {
+            params.push(.Text(std.bytes.of_str(f.value)))
+        }
+    }
+    .Ok(())
+}
+
+pub fn QuerySet.apply_spec(move qs: QuerySet, spec: ba.query_spec_py_parse_query_spec.QuerySpec) -> Result<QuerySet, str> {
+    let out = move qs
+    for i: u64 in 0..spec.filters.len() {
+        let f = spec.filters[i].clone()
+        if !out.model.has_field(f.field) {
+            return .Err("unknown filter field: ${f.field}")
+        }
+        out.filters.push(FilterCond { field: move f.field, op: move f.op, value: move f.value, negated: false })
+    }
+    for i: u64 in 0..spec.sorts.len() {
+        let s = spec.sorts[i].clone()
+        if !out.model.has_field(s.field) {
+            return .Err("unknown sort field: ${s.field}")
+        }
+        out.sorts.push(SortTerm { field: move s.field, desc: s.dir == "desc" })
+    }
+    out.limit_val = spec.limit
+    out.offset_val = spec.offset
+    .Ok(move out)
+}
+
+pub fn QuerySet.to_select_sql(qs: QuerySet, cols: [str]) -> Result<SqlPlan, str> {
+    let sql = std.bytes.Bytes.new()
+    sql.push_str("SELECT ")
+    for i: u64 in 0..cols.len() {
+        if !qs.model.has_field(cols[i]) {
+            return .Err("unknown column: ${cols[i]}")
+        }
+        if i > 0u64 { sql.push_str(", ") }
+        sql.push_str(cols[i])
+    }
+    sql.push_str(" FROM ")
+    sql.push_str(qs.model.table)
+    let params = Vec.new<bsqlite.OwnedVal>()
+    push_where(qs, mut sql, mut params)?
+    if qs.sorts.is_empty() {
+        sql.push_str(" ORDER BY id DESC")
+    } else {
+        sql.push_str(" ORDER BY ")
+        for i: u64 in 0..qs.sorts.len() {
+            let s = qs.sorts[i].clone()
+            if !qs.model.has_field(s.field) {
+                return .Err("unknown sort field: ${s.field}")
+            }
+            if i > 0u64 { sql.push_str(", ") }
+            sql.push_str(s.field)
+            sql.push_str(if s.desc { " DESC" } else { " ASC" })
+        }
+    }
+    sql.push_str(" LIMIT ? OFFSET ?")
+    params.push(.Int(qs.limit_val.to_i64()))
+    params.push(.Int(qs.offset_val.to_i64()))
+    .Ok(SqlPlan { sql: sql.to_str() ?? "", params: move params })
+}
+
+pub fn QuerySet.to_count_sql(qs: QuerySet) -> Result<SqlPlan, str> {
+    let sql = std.bytes.Bytes.new()
+    sql.push_str("SELECT COUNT(*) FROM ")
+    sql.push_str(qs.model.table)
+    let params = Vec.new<bsqlite.OwnedVal>()
+    push_where(qs, mut sql, mut params)?
+    .Ok(SqlPlan { sql: sql.to_str() ?? "", params: move params })
+}
+
+pub fn QuerySet.to_delete_sql(qs: QuerySet) -> Result<SqlPlan, str> {
+    let sql = std.bytes.Bytes.new()
+    sql.push_str("DELETE FROM ")
+    sql.push_str(qs.model.table)
+    let params = Vec.new<bsqlite.OwnedVal>()
+    push_where(qs, mut sql, mut params)?
+    .Ok(SqlPlan { sql: sql.to_str() ?? "", params: move params })
+}
+
+pub fn QuerySet.all(qs: QuerySet, mut db: bsqlite.Database, cols: [str]) -> bsqlite.RowSet needs { std.sys.Fs } fails { bsqlite.Error } {
+    let plan = match qs.to_select_sql(cols) {
+        .Ok(p) => move p,
+        .Err(_) => fail bsqlite.Error.Usage,
+    }
+    db.query_params(plan.sql, plan.params.view_of())?
+}
+
+pub fn QuerySet.count(qs: QuerySet, mut db: bsqlite.Database) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let plan = match qs.to_count_sql() {
+        .Ok(p) => move p,
+        .Err(_) => fail bsqlite.Error.Usage,
+    }
+    let rs = db.query_params(plan.sql, plan.params.view_of())?
+    if rs.get(0u64) is .Some(row) { cell_i64(row, 0u64) } else { 0i64 }
+}
+
+pub fn QuerySet.exists(qs: QuerySet, mut db: bsqlite.Database) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    qs.count(mut db)? > 0i64
+}
+
+pub fn QuerySet.delete_all(qs: QuerySet, mut db: bsqlite.Database) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let plan = match qs.to_delete_sql() {
+        .Ok(p) => move p,
+        .Err(_) => fail bsqlite.Error.Usage,
+    }
+    db.exec_params(plan.sql, plan.params.view_of())?
+}
+
+// Built-in Django-style declarative models.
+pub fn projects_model() -> ModelDef {
+    ModelDef {
+        table: "projects",
+        fields: [
+            FieldDef { name: "id", kind: .Integer, primary_key: true, autoincrement: true },
+            FieldDef { name: "name", kind: .Text },
+            FieldDef { name: "slug", kind: .Text, unique: true },
+            FieldDef { name: "description", kind: .Text, default_sql: "''" },
+            FieldDef { name: "created_at", kind: .Integer },
+            FieldDef { name: "updated_at", kind: .Integer },
+        ],
+        index_sql: ["CREATE INDEX IF NOT EXISTS idx_projects_slug ON projects(slug);"],
+    }
+}
+
+pub fn items_model() -> ModelDef {
+    ModelDef {
+        table: "items",
+        fields: [
+            FieldDef { name: "id", kind: .Integer, primary_key: true, autoincrement: true },
+            FieldDef { name: "title", kind: .Text },
+            FieldDef { name: "status", kind: .Text, default_sql: "'open'" },
+            FieldDef { name: "priority", kind: .Integer, default_sql: "3" },
+            FieldDef { name: "notes", kind: .Text, default_sql: "''" },
+            FieldDef { name: "project_id", kind: .Integer, nullable: true, fk_table: "projects", fk_col: "id", fk_on_delete: "SET NULL" },
+            FieldDef { name: "created_at", kind: .Integer },
+            FieldDef { name: "updated_at", kind: .Integer },
+        ],
+        index_sql: [
+            "CREATE INDEX IF NOT EXISTS idx_items_status_priority ON items(status, priority);",
+            "CREATE INDEX IF NOT EXISTS idx_items_project ON items(project_id);",
+        ],
+    }
+}
+
+pub fn users_model() -> ModelDef {
+    ModelDef {
+        table: "dracula_users",
+        fields: [
+            FieldDef { name: "id", kind: .Integer, primary_key: true, autoincrement: true },
+            FieldDef { name: "username", kind: .Text, unique: true },
+            FieldDef { name: "password_hash", kind: .Text },
+            FieldDef { name: "role", kind: .Text, default_sql: "'user'" },
+            FieldDef { name: "is_active", kind: .Bool, default_sql: "1" },
+            FieldDef { name: "created_at", kind: .Integer },
+        ],
+        index_sql: ["CREATE INDEX IF NOT EXISTS idx_users_role ON dracula_users(role);"],
+    }
+}
+
+pub fn sessions_model() -> ModelDef {
+    ModelDef {
+        table: "dracula_sessions",
+        fields: [
+            FieldDef { name: "token_hash", kind: .Text, primary_key: true },
+            FieldDef { name: "user_id", kind: .Integer, fk_table: "dracula_users", fk_col: "id", fk_on_delete: "CASCADE" },
+            FieldDef { name: "username", kind: .Text },
+            FieldDef { name: "role", kind: .Text },
+            FieldDef { name: "csrf_token", kind: .Text },
+            FieldDef { name: "expires_at", kind: .Integer },
+            FieldDef { name: "created_at", kind: .Integer },
+        ],
+        index_sql: ["CREATE INDEX IF NOT EXISTS idx_sessions_expires ON dracula_sessions(expires_at);"],
+    }
+}
+
+pub fn jobs_model() -> ModelDef {
+    ModelDef {
+        table: "dracula_jobs",
+        fields: [
+            FieldDef { name: "id", kind: .Integer, primary_key: true, autoincrement: true },
+            FieldDef { name: "name", kind: .Text },
+            FieldDef { name: "cron_expr", kind: .Text, default_sql: "''" },
+            FieldDef { name: "payload", kind: .Text, default_sql: "'{}'" },
+            FieldDef { name: "status", kind: .Text, default_sql: "'pending'" },
+            FieldDef { name: "attempts", kind: .Integer, default_sql: "0" },
+            FieldDef { name: "max_attempts", kind: .Integer, default_sql: "3" },
+            FieldDef { name: "next_run_at", kind: .Integer },
+            FieldDef { name: "last_error", kind: .Text, default_sql: "''" },
+            FieldDef { name: "created_at", kind: .Integer },
+            FieldDef { name: "updated_at", kind: .Integer },
+        ],
+        index_sql: ["CREATE INDEX IF NOT EXISTS idx_jobs_due ON dracula_jobs(status, next_run_at);"],
+    }
+}
