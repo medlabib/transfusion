@@ -736,6 +736,10 @@ def test_graphql_read_only_schema_projection_and_security():
             reference_cases.extend([
                 ("fragment ProjectFields on Project { id name } query Catalog { projects { ...ProjectFields ... on Project { slug name } } projects { id } }", None),
                 ("query List($n: Int = 2) { items(limit: $n) { ...ItemFields } } fragment ItemFields on Item { title project_id }", None),
+                ("query Visible($show: Boolean!, $hide: Boolean = true) { projects @skip(if: $hide) { slug } projects { id ...Details @include(if: $show) ... on Project @skip(if: $hide) { slug } } } fragment Details on Project { name }", {"show": True}),
+                ("query Visible($show: Boolean!) { projects @include(if: $show) { id } items { ... on Item @include(if: false) { title } id @skip(if: true) } }", {"show": False}),
+                ("{ projects { id @include(if: false) id @skip(if: false) } missing: item(id: 999) @skip(if: true) { id } }", None),
+                ("{ projects @skip(if: true) { id } }", None),
             ])
             for doc, variables in reference_cases:
                 expected = graphql_sync(reference_schema, doc, root_value=reference_root, variable_values=variables)
@@ -806,6 +810,11 @@ def test_graphql_read_only_schema_projection_and_security():
                 "{ projects { password_hash } }", "{ items }", "{ item { title } }",
                 "{ items(limit: 21) { id } }", "{ items(offset: -1) { id } }",
                 "{ item(id: 1 extra: 2) { title } }", "{ items { title { id } } }",
+                "{ items @skip(if: true) { secret } }",
+                "{ items(limit: true) { id } }",
+                "{ items @include(if: 1) { id } }",
+                "query Q($v: Boolean) { items @include(if: $v) { id } }",
+                "query Q($v: Int = 1) { items @skip(if: $v) { id } }",
                 "mutation { deleteItem(id: 1) { id } }", "{ a: items { id } a: projects { id } }",
                 "{ a: items { id } b: items { id } c: items { id } d: items { id } e: items { id } }",
             ):

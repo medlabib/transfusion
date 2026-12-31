@@ -27,7 +27,7 @@ test "reject unsupported syntax and enforce budgets" {
     let invalid = [
         "", "{}", "{ x() }", "{ x(a: 1 a: 2) }", "{ x(a: 01) }",
         "{ x(a: 2147483648) }", "{ x(a: 1.5) }",
-        "{ x: a x: b }", "mutation { x }", "{ x @skip(if: true) }",
+        "{ x: a x: b }", "mutation { x }", "{ x @skip(if: 1) }",
         "{ ...Fragment }", "query X($$n: Int) { x }", "{x} {y}",
         "{a{b{c{d{e{f{g}}}}}}}", "{x(a: 1foo)}",
     ]
@@ -190,4 +190,52 @@ test "fragment expansion budgets and HTTP operation selection" {
     }
     oversized = "${oversized} fragment F12 on Query { x }"
     assert parse(oversized) is .Err(_)
+}
+
+test "conditional directives filter fields and merge only active paths" {
+    let document = "query Example($$show: Boolean! $$hide: Boolean = true) { users @skip(if: $$hide) { hidden: id } users { id ...Details @include(if: $$show) ... on User @skip(if: $$hide) { hiddenName: name } ... @include(if: false) { other: name } } } fragment Details on User { name }"
+    let .Ok(q) = parse_with_variables(document, [VariableInput { name: "show", value: 1i64, scalar_type: "Boolean" }]) else { assert false; return }
+    let rules: Vec<FieldRule> = [
+        FieldRule { parent_type: "Query", name: "users", child_type: "User" },
+        FieldRule { parent_type: "User", name: "id" },
+        FieldRule { parent_type: "User", name: "name" },
+    ]
+    assert validate(q, rules, "Query") is .None
+    let .Ok(result) = project(q, 0u64, "{\"users\":[{\"id\":1,\"name\":\"A\"}]}") else { assert false; return }
+    assert result == "{\"users\":[{\"id\":1,\"name\":\"A\"}]}"
+    let .Ok(all_hidden) = parse("{ users { id @skip(if: true) } }") else { assert false; return }
+    let .Ok(empty) = project(all_hidden, 0u64, "{\"users\":[{}]}") else { assert false; return }
+    assert empty == "{\"users\":[{}]}"
+    let .Ok(no_resolve) = parse("{ users @skip(if: true) { id } }") else { assert false; return }
+    let .Ok(empty_root) = project(no_resolve, 0u64, "{}") else { assert false; return }
+    assert empty_root == "{}"
+    let .Ok(merged) = parse("{ users { id @include(if: false) id @skip(if: false) } }") else { assert false; return }
+    let .Ok(merged_result) = project(merged, 0u64, "{\"users\":[{\"id\":1}]}") else { assert false; return }
+    assert merged_result == "{\"users\":[{\"id\":1}]}"
+}
+
+test "directives do not circumvent variable or schema validation" {
+    let invalid = [
+        "{ x @skip }", "{ x @include(if: 1) }", "{ x @unknown(if: true) }",
+        "{ x @skip(if: true) @skip(if: false) }", "{ x @skip(other: true) }",
+        "{ x @skip(if: true, other: true) }", "{ x @skip(if: $$undefined) }",
+        "query Q($$v: Boolean) { x @include(if: $$v) }",
+        "query Q($$v: Int = 1) { x @include(if: $$v) }",
+        "query Q($$v: Boolean = 1) { x @include(if: $$v) }",
+        "query Q @skip(if: true) { x }",
+        "{ ...F } fragment F on Query @skip(if: true) { x }",
+    ]
+    for i: u64 in 0..invalid.len() { assert parse(invalid[i]) is .Err(_) }
+    let .Ok(q) = parse("{ x @skip(if: true) }") else { assert false; return }
+    assert validate(q, [], "Query") is .Some(_)
+    let rules: Vec<FieldRule> = [FieldRule { parent_type: "Query", name: "x", arguments: [ArgumentRule { name: "n", min: 0i64, max: 20i64 }] }]
+    let .Ok(bad_type) = parse("{ x(n: true) }") else { assert false; return }
+    assert validate(bad_type, rules, "Query") is .Some(_)
+    let .Ok(bad_variable_type) = parse("query Q($$v: Boolean = false) { x(n: $$v) }") else { assert false; return }
+    assert validate(bad_variable_type, rules, "Query") is .Some(_)
+    assert parse_operation("query A { x } query B($$v: Int = 1) { x @skip(if: $$v) }", "A", []) is .Err(_)
+    let .Ok(typed) = parse_request("{\"query\":\"query Q($$v: Boolean!) { x @include(if: $$v) }\",\"variables\":{\"v\":true}}") else { assert false; return }
+    assert typed.fields[0].included
+    assert parse_request("{\"query\":\"query Q($$v: Boolean!) { x @include(if: $$v) }\",\"variables\":{\"v\":1}}") is .Err(_)
+    assert parse_request("{\"query\":\"query Q($$v: Boolean!) { x @include(if: $$v) }\",\"variables\":{\"v\":null}}") is .Err(_)
 }

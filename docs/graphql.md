@@ -63,7 +63,22 @@ query Tasks {
 
 Send `operationName: "Catalog"` to execute only that operation. All operations are checked against the schema without executing unselected operations. Compatible repeated selections merge in first-occurrence order; conflicting aliases, arguments or concrete type conditions are rejected.
 
-Variable declarations support `Int`, `Int!` and integer defaults. An omitted nullable variable leaves the argument unset, so its schema default applies. Non-null variables must be supplied or have a default. Nullable variables without a default cannot be passed to required arguments. The subset rejects explicit null variable values, undeclared or unused variables, duplicate definitions and duplicate JSON keys.
+Variable declarations support `Int`, `Int!`, `Boolean`, `Boolean!` and defaults of the declared type. Field arguments in the built-in schema still use Int. An omitted nullable variable leaves the argument unset, so its schema default applies. Non-null variables must be supplied or have a default. Nullable variables without a default cannot be passed to required arguments. The subset rejects explicit null variable values, undeclared or unused variables, duplicate definitions and duplicate JSON keys.
+
+Use the standard conditional directives on fields, inline fragments or named fragment spreads:
+
+```graphql
+query Catalog($showDescription: Boolean! = false) {
+  projects {
+    id
+    name
+    description @include(if: $showDescription)
+    slug @skip(if: true)
+  }
+}
+```
+
+The `if` argument accepts a Boolean literal or a Boolean variable that is non-null or has a default. Both directives can be applied to one selection; all conditions must pass. Merged selections execute if any occurrence is included, and skipped occurrences do not contribute projected subfields. Skipped fields still count toward budgets and must be valid in the schema. A skipped root field does not call its resolver.
 
 Export the schema as SDL without starting the server or configuring credentials:
 
@@ -88,11 +103,11 @@ Dep { name: "transfusion_graphql", source: .Path { path: "libs/transfusion_graph
 
 The public API is in [graphql.blood](../libs/transfusion_graphql/src/graphql.blood).
 
-- `parse(document)` parses one query to a flat `Query` of fields and parent IDs. `parse_with_variables(document, inputs)` binds a vector of `VariableInput` values. `parse_operation(document, operation_name, inputs)` selects from a multi-operation document and expands fragments. `parse_request(json)` parses the HTTP JSON envelope and binds its integer variables.
+- `parse(document)` parses one query to a flat `Query` of fields and parent IDs. `parse_with_variables(document, inputs)` binds a vector of `VariableInput` values. `parse_operation(document, operation_name, inputs)` selects from a multi-operation document and expands fragments. `parse_request(json)` parses the HTTP JSON envelope and binds its Int and Boolean variables. Native `VariableInput` defaults to Int; for Boolean inputs use `scalar_type: "Boolean"` and `value: 0i64` or `1i64`.
 - `schema_sdl(rules, root_type, custom_scalars)` generates SDL from declared `output_type` and argument default values, rejecting inconsistent declarations.
 - `validate(query, rules, root_type)` checks explicitly declared fields, scalar/object selection shape, allowed arguments and bounds. An empty `child_type` marks a scalar field.
 - `argument(field, name)` obtains an integer argument.
-- `project(query, field_id, resolver_json)` projects trusted resolver JSON to only selected fields, respecting aliases. A field ID is its zero-based index plus one; zero is the root.
+- `project(query, field_id, resolver_json)` projects trusted resolver JSON to only selected fields, respecting aliases and conditional directives. Check `Field.included` before invoking a custom resolver. A field ID is its zero-based index plus one; zero is the root.
 - `validated_types(query, rules, root_type)` returns validated type information; `project_with_types(query, field_id, resolver_json, types)` additionally handles `__typename` without trusting the resolver JSON.
 - `error_json(message)` builds a GraphQL-style error response.
 
@@ -114,10 +129,10 @@ The framework exposes the project and item read methods with the same access pol
 | List size / offset | 1–20 (default 20) / 0–10,000 (default 0) |
 | Resolver projection | 4,096 nodes and 1 MiB per root |
 
-The accepted format supports anonymous or named queries, multiple named operations, concrete named and inline fragments, compatible selection merging, aliases, comments, nested selections in the library, and signed 32-bit integer literal arguments and Int variables. The built-in schema currently exposes only one level of project/item fields. Unused/undefined fragments, fragment cycles, duplicate arguments, and conflicting response keys are rejected. Interfaces and unions are not yet supported, so fragment conditions must match the concrete object type. The custom `Long` scalar represents database 64-bit integers; clients should handle integer precision appropriately.
+The accepted format supports anonymous or named queries, multiple named operations, concrete named and inline fragments, compatible selection merging, aliases, comments, nested selections in the library, and signed 32-bit integer literal arguments, Int and Boolean variables, and conditional directives. The built-in schema currently exposes only one level of project/item fields. Unused/undefined fragments, fragment cycles, duplicate arguments, and conflicting response keys are rejected. Interfaces and unions are not yet supported, so fragment conditions must match the concrete object type. The custom `Long` scalar represents database 64-bit integers; clients should handle integer precision appropriately.
 
 Invalid request documents return HTTP 400 with `errors`; unsupported HTTP methods and media types return 405 and 415. Successful queries return 200. GraphQL responses use `application/graphql-response+json`; existing HTTP auth and CSRF errors use the framework's normal error envelope.
 
-Other variable types, explicit null input coercion, directives, abstract types, full standard introspection (`__schema` and `__type`), mutations, subscriptions, persisted queries and full GraphQL content negotiation are not implemented. See the [roadmap](roadmap.md) for what comes next.
+Other variable types, explicit null input coercion, custom directives, abstract types, full standard introspection (`__schema` and `__type`), mutations, subscriptions, persisted queries and full GraphQL content negotiation are not implemented. See the [roadmap](roadmap.md) for what comes next.
 
 The native HTTP result is regression-tested against an independent graphql-core reference executor for the supported subset, using the generated SDL. This is a test dependency only, not part of the Blood runtime.

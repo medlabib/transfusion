@@ -8,13 +8,14 @@ This roadmap is a direction, not a production-readiness claim or release schedul
 
 ## Current milestone: GraphQL foundations and developer tooling
 
-The six-library workspace now includes `transfusion_graphql`, a bounded query parser, integer variable binding with defaults, declarative validation, generated SDL, schema-derived `__typename`, named operation selection, bounded fragments, selection merging and JSON result projection. The framework exposes experimental authenticated read-only GraphQL for its existing project and item models. Full GraphQL remains work in progress. The CLI also exports GraphQL SDL, OpenAPI, JSON Schema and the agent manifest offline, and a single verification script runs all build and regression gates.
+The six-library workspace now includes `transfusion_graphql`, a bounded query parser, Int and Boolean variable binding with defaults, declarative validation, generated SDL, schema-derived `__typename`, named operation selection, bounded fragments, selection merging, conditional directives and JSON result projection. The framework exposes experimental authenticated read-only GraphQL for its existing project and item models. Full GraphQL remains work in progress. The CLI also exports GraphQL SDL, OpenAPI, JSON Schema and the agent manifest offline, and a single verification script runs all build and regression gates.
 
 ## P1 progress
 
 - [x] Bounded native parser, validation, generated SDL and type names.
 - [x] Multiple named operations, concrete named/inline fragments, selection merging, and document-wide schema validation.
-- [ ] Richer scalar/input coercion and conditional directives.
+- [x] Conditional directives on fields and fragments, including Boolean variables and directive-aware selection merging.
+- [ ] Remaining scalar/input coercion (String, Float, ID, explicit null, lists and input objects).
 - [ ] Introspection and abstract type support.
 - [ ] Expanded conformance and malformed-input gates.
 

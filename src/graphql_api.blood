@@ -79,7 +79,7 @@ pub fn execute_graphql(mut db: bsqlite.Database, raw: str, request_id: str) -> G
     let first = true
     for i: u64 in 0..q.fields.len() {
         let field = q.fields[i]
-        if field.parent != 0u64 { continue }
+        if field.parent != 0u64 || !field.included { continue }
         if !first { out.push_str(",") }
         first = false
         push_json_str(mut out, field.response_key)
