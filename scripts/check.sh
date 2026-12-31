@@ -16,8 +16,8 @@ if ! "${BLOOD_CC:-clang}" --version >/dev/null 2>&1; then
   exit 1
 fi
 python="${PYTHON:-python3}"
-if ! "$python" -c 'import pytest' 2>/dev/null; then
-  echo "Install pytest in your Python environment: $python -m pip install pytest==9.2.0" >&2
+if ! "$python" -c 'import pytest, graphql' 2>/dev/null; then
+  echo "Install test dependencies: $python -m pip install -r requirements-test.txt" >&2
   exit 1
 fi
 

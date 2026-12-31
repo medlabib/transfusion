@@ -1,0 +1,3 @@
+# Test-only dependencies. Transfusion's runtime remains native Blood.
+pytest==9.2.0
+graphql-core==3.2.7

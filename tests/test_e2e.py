@@ -699,6 +699,7 @@ def test_graphql_read_only_schema_projection_and_security():
             assert req(base, "GET", "/graphql/schema")[0] == 401
             st, _, sdl = req(base, "GET", "/graphql/schema", headers=auth)
             assert st == 200 and "type Query" in sdl and "type Item" in sdl
+            assert "projects(limit: Int = 20, offset: Int = 0): [Project!]!" in sdl and "scalar Long" in sdl
             offline = subprocess.run([str(BIN), "schema", "graphql"], cwd=tmp, env=env,
                                      check=True, capture_output=True, text=True)
             assert offline.stdout == sdl
@@ -714,6 +715,33 @@ def test_graphql_read_only_schema_projection_and_security():
             st, _, item = jreq(base, "POST", "/api/v1/items",
                                {"title": 'Task "A"', "project_id": proj["id"], "notes": "private notes"}, auth)
             assert st == 201
+
+            # Independent spec implementation as a test oracle only. The generated SDL
+            # must be valid, and the supported subset must produce equivalent results.
+            from graphql import build_schema, graphql_sync
+
+            reference_schema = build_schema(sdl)
+            reference_root = {
+                "projects": lambda _info, limit=20, offset=0: [proj][offset:offset + limit],
+                "items": lambda _info, limit=20, offset=0: [item][offset:offset + limit],
+                "project": lambda _info, id: proj if id == proj["id"] else None,
+                "item": lambda _info, id: item if id == item["id"] else None,
+            }
+            reference_cases = [
+                ("{ __typename projects { __typename id name } items { title project_id } }", None),
+                ("query Compare($id: Int!, $n: Int = 2) { p: project(id: $id) { name } i: items(limit: $n){ id } }", {"id": proj["id"]}),
+                ("query Page($offset: Int) { projects(offset: $offset){ slug } }", None),
+                ("{ missing: item(id: 999) { id } items(offset: 1) { id } }", None),
+            ]
+            for doc, variables in reference_cases:
+                expected = graphql_sync(reference_schema, doc, root_value=reference_root, variable_values=variables)
+                assert not expected.errors, expected.errors
+                body = {"query": doc}
+                if variables is not None:
+                    body["variables"] = variables
+                status, _, actual = jreq(base, "POST", "/graphql", body, auth)
+                assert status == 200 and actual == {"data": expected.data}, (doc, actual, expected.data)
+
             st, hdr, data = jreq(
                 base, "POST", "/graphql",
                 {"query": "query Catalog { p: projects(limit: 1) { id name } items { title project_id } absent: item(id: 999) { id } }",
@@ -728,6 +756,15 @@ def test_graphql_read_only_schema_projection_and_security():
             st, _, data = jreq(base, "POST", "/graphql",
                                {"query": "{ first: project(id: 1) { id } second: project(id: 999) { id } }"}, auth)
             assert st == 200 and data == {"data": {"first": {"id": 1}, "second": None}}
+
+            st, _, data = jreq(base, "POST", "/graphql",
+                               {"query": "{ kind: __typename projects { __typename name } item(id: 1) { type: __typename title } }"}, auth)
+            assert st == 200 and data == {"data": {"kind": "Query",
+                                                    "projects": [{"__typename": "Project", "name": "Castle"}],
+                                                    "item": {"type": "Item", "title": 'Task "A"'}}}
+            for bad in ("{ __typename { id } }", "{ __typename(a: 1) }", "{ item(id: 1) { __typename(a: 1) } }"):
+                st, _, data = jreq(base, "POST", "/graphql", {"query": bad}, auth)
+                assert st == 400 and "errors" in data
 
             query = "query Find($id: Int!, $n: Int = 5) { project(id: $id) { name } items(limit: $n) { title } }"
             st, _, data = jreq(base, "POST", "/graphql",

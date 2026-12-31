@@ -100,3 +100,33 @@ test "reject invalid variable definitions and inputs" {
     ]
     for i: u64 in 0..invalid.len() { assert parse_request(invalid[i]) is .Err(_) }
 }
+
+test "generated SDL and schema-derived typename" {
+    let rules: Vec<FieldRule> = [
+        FieldRule { parent_type: "Query", name: "users", child_type: "User", output_type: "[User!]!", arguments: [
+            ArgumentRule { name: "limit", min: 1i64, max: 20i64, default_value: .Some(20i64) },
+        ] },
+        FieldRule { parent_type: "User", name: "id", output_type: "Long!" },
+        FieldRule { parent_type: "User", name: "name", output_type: "String!" },
+    ]
+    let .Ok(sdl) = schema_sdl(rules, "Query", ["Long"]) else { assert false; return }
+    assert sdl == "scalar Long\n\ntype Query {\n  users(limit: Int = 20): [User!]!\n}\n\ntype User {\n  id: Long!\n  name: String!\n}\n"
+    let .Ok(q) = parse("{ kind: __typename users { kind: __typename name } }") else { assert false; return }
+    let .Ok(types) = validated_types(q, rules, "Query") else { assert false; return }
+    assert types[0] == "Query" && types[2] == "User"
+    let .Ok(result) = project_with_types(q, 0u64, "{\"__typename\":\"Fake\",\"users\":[{\"__typename\":\"Wrong\",\"name\":\"A\"}]}", types) else { assert false; return }
+    assert result == "{\"kind\":\"Query\",\"users\":[{\"kind\":\"User\",\"name\":\"A\"}]}"
+    assert project(q, 0u64, "{\"users\":[]}") is .Err(_)
+    let .Ok(bad) = parse("{ __typename(x: 1) }") else { assert false; return }
+    assert validate(bad, rules, "Query") is .Some(_)
+    let .Ok(nested) = parse("{ users { __typename { id } } }") else { assert false; return }
+    assert validate(nested, rules, "Query") is .Some(_)
+}
+
+test "SDL validation rejects inconsistent declarations" {
+    assert schema_sdl([FieldRule { parent_type: "Query", name: "x", child_type: "Missing", output_type: "Missing" }], "Query", []) is .Err(_)
+    assert schema_sdl([FieldRule { parent_type: "Query", name: "x", output_type: "[Int]" }], "Query", []) is .Err(_)
+    assert schema_sdl([FieldRule { parent_type: "Query", name: "__typename", output_type: "String" }], "Query", []) is .Err(_)
+    assert schema_sdl([FieldRule { parent_type: "Query", name: "x", output_type: "String" }, FieldRule { parent_type: "Query", name: "x", output_type: "Int" }], "Query", []) is .Err(_)
+    assert schema_sdl([FieldRule { parent_type: "Query", name: "x", output_type: "String", arguments: [ArgumentRule { name: "n", min: 1i64, max: 9i64, default_value: .Some(10i64) }] }], "Query", []) is .Err(_)
+}

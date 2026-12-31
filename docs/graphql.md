@@ -17,7 +17,7 @@ curl -s http://127.0.0.1:8000/graphql \
   -d '{"query":"{ projects(limit: 5) { id name } items { title status } }"}'
 ```
 
-The response contains only the requested fields. For example, with a single project:
+The response contains only the requested fields. Include `__typename` wherever you select object fields to get the schema type name (for example, `Project` or `Item`). The root type is `Query`. For example, with a single project:
 
 ```json
 {"data":{"projects":[{"id":1,"name":"Castle"}],"items":[]}}
@@ -52,7 +52,7 @@ Export the schema as SDL without starting the server or configuring credentials:
 ./transfusion schema graphql > schema.graphql
 ```
 
-Or fetch it over authenticated HTTP:
+The SDL is rendered from the same field and argument rules used to validate queries, including declared argument defaults. Or fetch it over authenticated HTTP:
 
 ```sh
 curl -s http://127.0.0.1:8000/graphql/schema \
@@ -70,9 +70,11 @@ Dep { name: "transfusion_graphql", source: .Path { path: "libs/transfusion_graph
 The public API is in [graphql.blood](../libs/transfusion_graphql/src/graphql.blood).
 
 - `parse(document)` parses one query to a flat `Query` of fields and parent IDs. `parse_with_variables(document, inputs)` binds a vector of `VariableInput` values. `parse_request(json)` parses the HTTP JSON envelope and binds its integer variables.
+- `schema_sdl(rules, root_type, custom_scalars)` generates SDL from declared `output_type` and argument default values, rejecting inconsistent declarations.
 - `validate(query, rules, root_type)` checks explicitly declared fields, scalar/object selection shape, allowed arguments and bounds. An empty `child_type` marks a scalar field.
 - `argument(field, name)` obtains an integer argument.
 - `project(query, field_id, resolver_json)` projects trusted resolver JSON to only selected fields, respecting aliases. A field ID is its zero-based index plus one; zero is the root.
+- `validated_types(query, rules, root_type)` returns validated type information; `project_with_types(query, field_id, resolver_json, types)` additionally handles `__typename` without trusting the resolver JSON.
 - `error_json(message)` builds a GraphQL-style error response.
 
 Always validate the parsed query against the application's declared schema before resolving it. The library does not decide which records or fields an authenticated caller is authorized to access.
@@ -87,7 +89,7 @@ The framework exposes the project and item read methods with the same access pol
 | Query | 8 KiB |
 | Selection depth / fields | 6 / 64 |
 | Arguments per field / variables per operation | 8 / 16 |
-| Root resolver calls per HTTP request | 4 |
+| Root fields per HTTP request | 4 |
 | List size / offset | 1–20 (default 20) / 0–10,000 (default 0) |
 | Resolver projection | 4,096 nodes and 1 MiB per root |
 
@@ -95,4 +97,6 @@ The accepted format supports a single anonymous or named query, aliases, comment
 
 Invalid request documents return HTTP 400 with `errors`; unsupported HTTP methods and media types return 405 and 415. Successful queries return 200. GraphQL responses use `application/graphql-response+json`; existing HTTP auth and CSRF errors use the framework's normal error envelope.
 
-Other variable types, explicit null input coercion, fragments, directives, multi-operation documents, standard introspection, mutations, subscriptions, persisted queries, selection merging and full GraphQL content negotiation are not implemented. See the [roadmap](roadmap.md) for what comes next.
+Other variable types, explicit null input coercion, fragments, directives, multi-operation documents, full standard introspection (`__schema` and `__type`), mutations, subscriptions, persisted queries, selection merging and full GraphQL content negotiation are not implemented. See the [roadmap](roadmap.md) for what comes next.
+
+The native HTTP result is regression-tested against an independent graphql-core reference executor for the supported subset, using the generated SDL. This is a test dependency only, not part of the Blood runtime.

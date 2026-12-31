@@ -276,7 +276,7 @@ pub fn error_json(message: str) -> str {
 
 /// Project trusted resolver JSON to only requested scalar fields. For nested fields,
 /// objects and arrays of objects are supported. Validate against your schema FIRST.
-fn project_at(query: Query, parent: u64, cur: std.json.Cursor, depth: u64, mut budget: u64) -> Result<str, str> {
+fn project_at(query: Query, parent: u64, cur: std.json.Cursor, types: Vec<str>, depth: u64, mut budget: u64) -> Result<str, str> {
     if depth > MAX_DEPTH || budget == 0u64 { return .Err("projection budget exceeded") }
     budget -= 1u64
     let kind = cur.kind() catch { _ => return .Err("invalid resolver JSON") }
@@ -290,7 +290,7 @@ fn project_at(query: Query, parent: u64, cur: std.json.Cursor, depth: u64, mut b
             let next = arr.next_elem() catch { _ => return .Err("invalid resolver array") }
             let .Some(obj) = next else { break }
             if !((obj.kind() catch { _ => return .Err("invalid resolver element") }) is .Object) { return .Err("expected resolver array of objects") }
-            let res = match project_at(query, parent, obj, depth, mut budget) {
+            let res = match project_at(query, parent, obj, types, depth, mut budget) {
                 .Ok(s) => move s,
                 .Err(e) => return .Err(move e),
             }
@@ -311,17 +311,23 @@ fn project_at(query: Query, parent: u64, cur: std.json.Cursor, depth: u64, mut b
         if field.parent != parent { continue }
         if budget == 0u64 { return .Err("projection budget exceeded") }
         budget -= 1u64
-        let .Some(value) = (cur.get_field(field.name) catch { _ => return .Err("invalid resolver field") }) else { return .Err("missing resolver field") }
-        let rendered = if has_children(query, i + 1u64) {
-            match project_at(query, i + 1u64, value, depth + 1u64, mut budget) {
-                .Ok(s) => move s,
-                .Err(e) => return .Err(move e),
-            }
+        let rendered = if field.name == "__typename" {
+            if parent >= types.len() || types[parent].is_empty() { return .Err("__typename requires validated schema types") }
+            if !field.arguments.is_empty() || has_children(query, i + 1u64) { return .Err("invalid __typename selection") }
+            quote(types[parent])
         } else {
-            let k = value.kind() catch { _ => return .Err("invalid resolver value") }
-            if k is .Object || k is .Array { return .Err("scalar selection required") }
-            let raw = value.raw() catch { _ => return .Err("invalid resolver value") }
-            std.text.from_utf8_slice(raw) catch { _ => return .Err("invalid UTF-8 resolver value") }
+            let .Some(value) = (cur.get_field(field.name) catch { _ => return .Err("invalid resolver field") }) else { return .Err("missing resolver field") }
+            if has_children(query, i + 1u64) {
+                match project_at(query, i + 1u64, value, types, depth + 1u64, mut budget) {
+                    .Ok(s) => move s,
+                    .Err(e) => return .Err(move e),
+                }
+            } else {
+                let k = value.kind() catch { _ => return .Err("invalid resolver value") }
+                if k is .Object || k is .Array { return .Err("scalar selection required") }
+                let raw = value.raw() catch { _ => return .Err("invalid resolver value") }
+                std.text.from_utf8_slice(raw) catch { _ => return .Err("invalid UTF-8 resolver value") }
+            }
         }
         if !first { out.push_str(",") }
         first = false
@@ -336,13 +342,19 @@ fn project_at(query: Query, parent: u64, cur: std.json.Cursor, depth: u64, mut b
 
 /// Projects one resolved object or list of objects for a given field ID.
 pub fn project(query: Query, parent: u64, raw: str) -> Result<str, str> {
+    project_with_types(query, parent, raw, [])
+}
+
+/// Project with a schema type map from validated_types; __typename is derived
+/// from the schema rather than the returned data.
+pub fn project_with_types(query: Query, parent: u64, raw: str, types: Vec<str>) -> Result<str, str> {
     if raw.len() > MAX_PROJECTION_BYTES { return .Err("resolver byte budget exceeded") }
     let b: [u8] = raw
     let stream = std.json.Cursor.new(b)
     let .Some(cur) = (stream.next_doc() catch { _ => return .Err("invalid resolver JSON") }) else { return .Err("empty resolver JSON") }
     if !stream.at_end() { return .Err("unexpected trailing resolver JSON") }
     let budget = MAX_PROJECTION_NODES
-    project_at(query, parent, cur, 1u64, mut budget)
+    project_at(query, parent, cur, types, 1u64, mut budget)
 }
 
 /// Declarative allowlist for query validation. An empty child type means scalar.
@@ -351,31 +363,49 @@ pub struct ArgumentRule {
     pub min: i64
     pub max: i64
     pub required: bool = false
+    pub default_value: Option<i64> = .None
 }
 
 pub struct FieldRule {
     pub parent_type: str
     pub name: str
     pub child_type: str = ""
+    /// SDL output type for schema generation, e.g. "String!" or "[User!]!".
+    pub output_type: str = ""
     pub arguments: Vec<ArgumentRule> = []
 }
 
 /// Validate the entire query before any resolver runs. Parent types are resolved
 /// from the schema, not from user input or the shape of the returned JSON.
 pub fn validate(query: Query, rules: Vec<FieldRule>, root_type: str) -> Option<str> {
+    match validated_types(query, rules, root_type) {
+        .Ok(_) => .None,
+        .Err(e) => .Some(move e),
+    }
+}
+
+/// Return schema object types indexed by field ID (zero is the root).
+/// Scalars have an empty type-map entry.
+pub fn validated_types(query: Query, rules: Vec<FieldRule>, root_type: str) -> Result<Vec<str>, str> {
     let types = Vec.new<str>()
     types.push(root_type.clone())
     for i: u64 in 0..query.fields.len() {
         let field = query.fields[i]
-        if field.parent >= types.len() { return .Some("invalid selection parent") }
+        if field.parent >= types.len() { return .Err("invalid selection parent") }
         let parent_type = types[field.parent]
+        if parent_type.is_empty() { return .Err("scalar field cannot have children") }
+        if field.name == "__typename" {
+            if !field.arguments.is_empty() || has_children(query, i + 1u64) { return .Err("invalid __typename selection") }
+            types.push("")
+            continue
+        }
         let matched = false
         for j: u64 in 0..rules.len() {
             let rule = rules[j]
             if rule.parent_type != parent_type || rule.name != field.name { continue }
             matched = true
             if has_children(query, i + 1u64) == rule.child_type.is_empty() {
-                return .Some("invalid selection set for field ${field.name}")
+                return .Err("invalid selection set for field ${field.name}")
             }
             for k: u64 in 0..field.arguments.len() {
                 let arg = field.arguments[k]
@@ -384,22 +414,134 @@ pub fn validate(query: Query, rules: Vec<FieldRule>, root_type: str) -> Option<s
                     let ar = rule.arguments[a]
                     if ar.name == arg.name {
                         known = true
-                        if ar.required && arg.nullable_without_default { return .Some("nullable variable cannot supply required argument: ${arg.name}") }
-                        if arg.present && (arg.value < ar.min || arg.value > ar.max) { return .Some("argument out of range: ${arg.name}") }
+                        if ar.required && ar.default_value is .None && arg.nullable_without_default { return .Err("nullable variable cannot supply required argument: ${arg.name}") }
+                        if arg.present && (arg.value < ar.min || arg.value > ar.max) { return .Err("argument out of range: ${arg.name}") }
                     }
                 }
-                if !known { return .Some("unknown argument: ${arg.name}") }
+                if !known { return .Err("unknown argument: ${arg.name}") }
             }
             for a: u64 in 0..rule.arguments.len() {
                 let ar = rule.arguments[a]
-                if ar.required && argument(field, ar.name) is .None { return .Some("required argument: ${ar.name}") }
+                if ar.required && ar.default_value is .None && argument(field, ar.name) is .None { return .Err("required argument: ${ar.name}") }
             }
             types.push(rule.child_type.clone())
             break
         }
-        if !matched { return .Some("unknown field: ${field.name}") }
+        if !matched { return .Err("unknown field: ${field.name}") }
     }
-    .None
+    .Ok(move types)
+}
+
+fn sdl_name(s: str) -> bool {
+    let b: [u8] = s
+    if b.is_empty() || s.starts_with("__") || !name_start(b[0]) { return false }
+    for i: u64 in 1u64..b.len() {
+        if !name_start(b[i]) && !digit(b[i]) { return false }
+    }
+    true
+}
+
+fn builtin_scalar(s: str) -> bool {
+    s == "String" || s == "Int" || s == "Float" || s == "Boolean" || s == "ID"
+}
+
+/// Output-type grammar for this subset: Name, Name!, [Name], [Name!], with
+/// optional non-null list modifier. No lists of scalars in the projection API.
+fn sdl_named_type(raw: str) -> Option<(str, bool)> {
+    if raw.is_empty() { return .None }
+    let s = raw.clone()
+    if s.ends_with("!") { s = s[0..s.len() - 1u64].clone() }
+    let list = s.starts_with("[")
+    if list {
+        if !s.ends_with("]") || s.len() < 3u64 { return .None }
+        s = s[1u64..s.len() - 1u64].clone()
+        if s.ends_with("!") { s = s[0..s.len() - 1u64].clone() }
+    }
+    if !sdl_name(s) { return .None }
+    .Some((move s, list))
+}
+
+/// Render an SDL schema from the same rules used by query validation.
+/// This subset describes named scalars and object/list fields, with Int arguments.
+pub fn schema_sdl(rules: Vec<FieldRule>, root_type: str, custom_scalars: Vec<str>) -> Result<str, str> {
+    let out = std.bytes.Bytes.new()
+    let parents = Vec.new<str>()
+    for i: u64 in 0..rules.len() {
+        let rule = rules[i]
+        if !sdl_name(rule.parent_type) || !sdl_name(rule.name) || rule.output_type.is_empty() || builtin_scalar(rule.parent_type) { return .Err("invalid SDL field declaration") }
+        let found = false
+        for j: u64 in 0..parents.len() {
+            if parents[j] == rule.parent_type { found = true; break }
+        }
+        if !found { parents.push(rule.parent_type.clone()) }
+        for j: u64 in 0..i {
+            if rules[j].parent_type == rule.parent_type && rules[j].name == rule.name { return .Err("duplicate SDL field") }
+        }
+    }
+    let root_found = false
+    for i: u64 in 0..parents.len() {
+        if parents[i] == root_type { root_found = true }
+    }
+    if !root_found { return .Err("missing query root type") }
+    for i: u64 in 0..custom_scalars.len() {
+        let scalar = custom_scalars[i]
+        if !sdl_name(scalar) || builtin_scalar(scalar) { return .Err("invalid custom scalar") }
+        for j: u64 in 0..i {
+            if custom_scalars[j] == scalar { return .Err("duplicate custom scalar") }
+        }
+        for j: u64 in 0..parents.len() {
+            if parents[j] == scalar { return .Err("custom scalar conflicts with object type") }
+        }
+        out.push_str("scalar ${scalar}\n\n")
+    }
+    if root_type != "Query" {
+        out.push_str("schema { query: ${root_type} }\n\n")
+    }
+    for i: u64 in 0..parents.len() {
+        if i > 0u64 { out.push_str("\n") }
+        let parent = parents[i]
+        out.push_str("type ${parent} {\n")
+        for j: u64 in 0..rules.len() {
+            let rule = rules[j]
+            if rule.parent_type != parent { continue }
+            let .Some((named, list)) = sdl_named_type(rule.output_type) else { return .Err("invalid SDL output type") }
+            let scalar = builtin_scalar(named)
+            for k: u64 in 0..custom_scalars.len() {
+                if custom_scalars[k] == named { scalar = true }
+            }
+            if rule.child_type.is_empty() {
+                if list || !scalar { return .Err("scalar SDL type does not match field rule") }
+            } else {
+                let target = false
+                for k: u64 in 0..parents.len() {
+                    if parents[k] == named { target = true }
+                }
+                if scalar || !target || rule.child_type != named { return .Err("object SDL type does not match field rule") }
+            }
+            out.push_str("  ${rule.name}")
+            if !rule.arguments.is_empty() {
+                out.push_str("(")
+                for a: u64 in 0..rule.arguments.len() {
+                    let arg = rule.arguments[a]
+                    if !sdl_name(arg.name) || arg.min > arg.max || arg.min < -2147483648i64 || arg.max > 2147483647i64 { return .Err("invalid SDL argument rule") }
+                    for k: u64 in 0..a {
+                        if rule.arguments[k].name == arg.name { return .Err("duplicate SDL argument") }
+                    }
+                    if a > 0u64 { out.push_str(", ") }
+                    out.push_str("${arg.name}: Int")
+                    if arg.required { out.push_str("!") }
+                    if arg.default_value is .Some(d) {
+                        if d < arg.min || d > arg.max || d < -2147483648i64 || d > 2147483647i64 { return .Err("invalid SDL argument default") }
+                        out.push_str(" = ${d}")
+                    }
+                }
+                out.push_str(")")
+            }
+            out.push_str(": ${rule.output_type}\n")
+        }
+        out.push_str("}\n")
+    }
+    .Ok(out.to_str() ?? "")
 }
 
 /// Accept a single JSON request object. Reject ambiguous duplicate keys, batch

@@ -9,6 +9,7 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/medlabib/transfusion/actions/workflows/ci.yml"><img src="https://github.com/medlabib/transfusion/actions/workflows/ci.yml/badge.svg" alt="Transfusion CI" /></a>
   <a href="https://github.com/medlabib/transfusion/releases/tag/v0.3.0-alpha"><img src="https://img.shields.io/badge/release-v0.3.0--alpha-991b1b.svg" alt="Release: v0.3.0-alpha" /></a>
   <img src="https://img.shields.io/badge/status-pre--alpha%20%7C%20not%20for%20production-dc2626.svg" alt="Status: pre-alpha, not for production" />
   <a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/blood-v0.0.28-7f1d1d.svg" alt="Blood v0.0.28" /></a>
@@ -128,7 +129,7 @@ curl -s http://127.0.0.1:8000/graphql \
 
 Export schemas offline for tooling with `./transfusion schema graphql > schema.graphql`, or use the `openapi`, `json`, or `agent` formats. No server or database is needed.
 
-See [GraphQL usage and limits](docs/graphql.md). Typed integer variables and defaults are supported; fragments, mutations, subscriptions and standard introspection are not implemented yet. The [roadmap](docs/roadmap.md) tracks these and the rest of the framework's next steps.
+See [GraphQL usage and limits](docs/graphql.md). Typed integer variables, defaults, generated SDL and `__typename` are supported; fragments, mutations, subscriptions and full standard introspection are not implemented yet. The [roadmap](docs/roadmap.md) tracks these and the rest of the framework's next steps.
 
 ```sh
 # Public discovery and JSON Schemas
@@ -206,11 +207,11 @@ Run on Linux `x86_64` with Blood `0.0.28` and Python `3.12.16`:
 Run the complete native build and regression suite with the same script used in CI:
 
 ```sh
-python3 -m pip install pytest==9.2.0
+python3 -m pip install -r requirements-test.txt
 bash scripts/check.sh
 ```
 
-The script checks the pinned Blood toolchain, resolves dependencies, type-checks the workspace, runs Blood tests, builds the release binary and runs the Python differential and live HTTP tests.
+The script checks the pinned Blood toolchain, resolves dependencies, type-checks the workspace, runs Blood tests, builds the release binary and runs the Python differential and live HTTP tests, including comparisons against graphql-core as a test-only reference implementation.
 
 ```sh
 blood check --all-errors
@@ -218,7 +219,7 @@ blood test
 python3 -m pytest -q ports/query_spec/test_query_spec.py tests/test_e2e.py
 ```
 
-Latest workspace run on Linux `x86_64` with Blood `0.0.28`: `blood pkg lock` verified 14 dependencies, `blood check --all-errors` returned `ok: check`, `blood test` passed `15/15` (0 failed, 0 skipped, 0 refused), the native release build succeeded, and `pytest` passed `14` tests in `2.02s`. End-to-end tests cover live `transfusion redis-serve` with `.env` `AUTH`, 3-strike disconnects, `--aof` replay across restart, CRLF injection, `WRONGTYPE`, overflow guards, JWT `alg:none` rejection and revocation, HKDF `/api/v1/crypto/*`, CORS on `OPTIONS` and `GET`, `/metrics`, `/api/v1/schemas`, TLS 1.3, Admin UI, CSRF, RBAC, rate limits, MCP stdio/HTTP, GraphQL queries and variables, and offline schema export.
+Latest workspace run on Linux `x86_64` with Blood `0.0.28`: `blood pkg lock` verified 14 dependencies, `blood check --all-errors` returned `ok: check`, `blood test` passed `17/17` (0 failed, 0 skipped, 0 refused), the native release build succeeded, and `pytest` passed `14` tests in `2.54s`. End-to-end tests cover live `transfusion redis-serve` with `.env` `AUTH`, 3-strike disconnects, `--aof` replay across restart, CRLF injection, `WRONGTYPE`, overflow guards, JWT `alg:none` rejection and revocation, HKDF `/api/v1/crypto/*`, CORS on `OPTIONS` and `GET`, `/metrics`, `/api/v1/schemas`, TLS 1.3, Admin UI, CSRF, RBAC, rate limits, MCP stdio/HTTP, GraphQL queries, variables, schema-derived type names, reference-executor comparisons and offline schema export.
 
 Loopback benchmarks ran on the unstripped `0.3.0-alpha` release binary with the rate limit raised (200 keep-alive requests for `/health` and cached `HIT`, 100 for uncached `dry_run=1` `MISS`, 15 cold runs for `transfusion routes`). Latency and RSS were recorded prior to the `19456 KiB` Argon2id, `--aof`, and rename patches.
 
