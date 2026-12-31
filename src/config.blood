@@ -27,12 +27,16 @@ pub struct TransfusionConfig {
     pub json_logs: bool
 }
 
+fn push_invalid(mut err: config.Error, key: str, expected: str, raw: str, secret: bool) {
+    err.push(config.Issue.invalid_value(key, expected, raw, .None, secret))
+}
+
 fn parse_bool_cfg(raw: str, key: str) -> bool fails { config.Error } {
     let low = std.text.ascii_lower_str(raw.trim())
     if low == "true" || low == "1" || low == "yes" { return true }
     if low == "false" || low == "0" || low == "no" { return false }
     let err = config.Error.new()
-    err.push(config.Issue.invalid_value(key, "true|false|1|0|yes|no", raw, .None, false))
+    push_invalid(mut err, key, "true|false|1|0|yes|no", raw, false)
     fail err
 }
 
@@ -56,19 +60,286 @@ fn parse_u64_cfg(raw: str, key: str, min_v: u64, max_v: u64) -> u64 fails { conf
     let v = std.num.parse_u64(raw.trim()) catch {
         _ => {
             let err = config.Error.new()
-            err.push(config.Issue.invalid_value(key, "${min_v}..${max_v}", raw, .None, false))
+            push_invalid(mut err, key, "${min_v}..${max_v}", raw, false)
             fail err
         },
     }
     if v < min_v || v > max_v {
         let err = config.Error.new()
-        err.push(config.Issue.invalid_value(key, "${min_v}..${max_v}", raw, .None, false))
+        push_invalid(mut err, key, "${min_v}..${max_v}", raw, false)
         fail err
     }
     v
 }
 
+pub fn has_ctl_chars(s: str) -> bool {
+    let b: [u8] = s
+    for i: u64 in 0..b.len() {
+        let c = b[i]
+        if c < 0x20u8 || c == 0x7fu8 { return true }
+    }
+    false
+}
+
+pub fn reject_ctl_cfg(val: str, key: str) fails { config.Error } {
+    if has_ctl_chars(val) {
+        let err = config.Error.new()
+        push_invalid(mut err, key, "printable text without control characters", "[REDACTED]", true)
+        fail err
+    }
+}
+
+fn trim_clean_cfg(raw: str, key: str) -> str fails { config.Error } {
+    reject_ctl_cfg(raw, key)?
+    raw.trim()
+}
+
+pub fn validate_host_cfg(raw_host: str) -> str fails { config.Error } {
+    let host = trim_clean_cfg(raw_host, "host")?
+    if host.is_empty() {
+        let err = config.Error.new()
+        push_invalid(mut err, "host", "non-empty host", raw_host, false)
+        fail err
+    }
+    host
+}
+
+pub fn is_known_config_key(key: str) -> bool {
+    match key {
+        "host" | "port" | "db_path" | "database_url" | "redis_url" | "redis_port"
+        | "redis_password" | "redis_aof_path" | "require_auth" | "api_key"
+        | "session_ttl_s" | "idempotency_ttl_s" | "rate_limit_rpm" | "rate_limit_burst"
+        | "cookie_secure" | "tls_cert" | "tls_key" | "encryption_key" | "jwt_secret"
+        | "cors_origins" | "public_metrics" | "json_logs" => true,
+        _ => false,
+    }
+}
+
+fn strip_key_quotes(raw: str) -> str {
+    let k = raw.trim()
+    if k.len() >= 2u64 {
+        let b: [u8] = k
+        let first = b[0]
+        let last = b[b.len() - 1u64]
+        if (first == '"' && last == '"') || (first == '\'' && last == '\'') {
+            return k[1u64..k.len() - 1u64].clone()
+        }
+    }
+    k
+}
+
+fn strip_utf8_bom_and_normalize_eol(raw: str) -> str {
+    let b: [u8] = raw
+    let start: u64 = if b.len() >= 3u64 && b[0] == 0xefu8 && b[1] == 0xbbu8 && b[2] == 0xbfu8 {
+        3u64
+    } else {
+        0u64
+    }
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let i = start
+    while i < b.len() {
+        if b[i] == '\r' {
+            out.push_byte('\n')
+            if i + 1u64 < b.len() && b[i + 1u64] == '\n' { i += 2u64 } else { i += 1u64 }
+        } else {
+            out.push_byte(b[i])
+            i += 1u64
+        }
+    }
+    out.to_str() ?? raw.clone()
+}
+
+fn find_unescaped_triple_dquote(s: str, from: u64) -> Option<u64> {
+    let b: [u8] = s
+    let i = from
+    while i < b.len() {
+        if b[i] == '\\' && i + 1u64 < b.len() {
+            i += 2u64
+            continue
+        }
+        if b[i] == '"' && i + 2u64 < b.len() && b[i + 1u64] == '"' && b[i + 2u64] == '"' {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+// Track array brackets while ignoring strings and comments so multiline array items are not checked as keys.
+fn update_array_depth(s: str, depth: i64) -> i64 {
+    let b: [u8] = s
+    let cur = depth
+    let in_double = false
+    let in_single = false
+    let i: u64 = 0u64
+    while i < b.len() {
+        let c = b[i]
+        if in_double {
+            if c == '\\' && i + 1u64 < b.len() { i += 2u64; continue }
+            if c == '"' { in_double = false }
+            i += 1u64
+            continue
+        }
+        if in_single {
+            if c == '\'' { in_single = false }
+            i += 1u64
+            continue
+        }
+        if c == '#' { break }
+        if c == '"' { in_double = true }
+        else if c == '\'' { in_single = true }
+        else if c == '[' { cur += 1i64 }
+        else if c == ']' && cur > 0i64 { cur -= 1i64 }
+        i += 1u64
+    }
+    cur
+}
+
+/// Rejects unknown top-level keys and inline tables in transfusion.toml while ignoring comments, blanks, and [sections].
+pub fn validate_toml_keys(raw_text: str) fails { config.Error } {
+    let text = strip_utf8_bom_and_normalize_eol(raw_text)
+    let err = config.Error.new()
+    let lines = text.split("\n")
+    let in_section = false
+    let in_multi_basic = false
+    let in_multi_lit = false
+    let array_depth: i64 = 0i64
+    for i: u64 in 0..lines.len() {
+        let line_no = i + 1u64
+        let raw_line = lines[i]
+        if in_multi_basic {
+            if find_unescaped_triple_dquote(raw_line, 0u64) is .Some(_) {
+                in_multi_basic = false
+            }
+            continue
+        }
+        if in_multi_lit {
+            if raw_line.contains("'''") { in_multi_lit = false }
+            continue
+        }
+        if array_depth > 0i64 {
+            array_depth = update_array_depth(raw_line, array_depth)
+            continue
+        }
+        let line = raw_line.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        if line.starts_with("[") {
+            in_section = true
+            continue
+        }
+        if in_section { continue }
+        let line_bytes: [u8] = line
+        let .Some(eq_pos) = find_byte(line_bytes, '=') else { continue }
+        let key = strip_key_quotes(line[0u64..eq_pos].clone())
+        let val = line[eq_pos + 1u64..line.len()].clone()
+        let vtrim = val.trim()
+        if vtrim.starts_with("\"\"\"") {
+            if find_unescaped_triple_dquote(vtrim, 3u64) is .None {
+                in_multi_basic = true
+            }
+        } else if vtrim.starts_with("'''") {
+            if !vtrim[3u64..vtrim.len()].contains("'''") {
+                in_multi_lit = true
+            }
+        } else if vtrim.starts_with("[") {
+            array_depth = update_array_depth(vtrim, 0i64)
+        }
+        if key.is_empty() || !is_known_config_key(key) {
+            err.push(config.Issue {
+                key: key.clone(),
+                kind: .UnknownKey,
+                message: "unknown key '${key}' in transfusion.toml (line ${line_no})",
+                origin: .Some(config.Origin.file("transfusion.toml", key, config.Location.new(line_no, 1u64))),
+                secret: false,
+            })
+        } else if vtrim.starts_with("{") {
+            err.push(config.Issue {
+                key: key.clone(),
+                kind: .InvalidValue,
+                message: "inline table not allowed for key '${key}' in transfusion.toml (line ${line_no})",
+                origin: .Some(config.Origin.file("transfusion.toml", key, config.Location.new(line_no, 1u64))),
+                secret: false,
+            })
+        }
+    }
+    if !err.is_empty() { fail err }
+}
+
+fn read_optional_toml(path: str) -> Option<str> needs { std.sys.Fs } fails { config.Error } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { return .None }
+            let err = config.Error.new()
+            err.push(config.Issue {
+                key: path.clone(),
+                kind: .InvalidSyntax,
+                message: "could not read config file '${path}'",
+                origin: .None,
+                secret: false,
+            })
+            fail err
+        },
+        std.Malformed { .. } => {
+            let err = config.Error.new()
+            err.push(config.Issue {
+                key: path.clone(),
+                kind: .InvalidSyntax,
+                message: "config file '${path}' is not valid UTF-8",
+                origin: .None,
+                secret: false,
+            })
+            fail err
+        },
+    }
+    .Some(move text)
+}
+
+pub fn format_config_error(err: config.Error) -> str {
+    if err.issues.is_empty() {
+        return "failed to load configuration (check transfusion.toml / .env / TRANSFUSION_*)"
+    }
+    let out = std.bytes.Bytes.new()
+    for i: u64 in 0..err.issues.len() {
+        if i > 0u64 { out.push_str("; ") }
+        let iss = err.issues[i].clone()
+        if !iss.message.is_empty() {
+            out.push_str(iss.message)
+        } else {
+            out.push_str(iss.key)
+        }
+    }
+    out.to_str() ?? "invalid configuration"
+}
+
+pub fn default_config() -> TransfusionConfig {
+    TransfusionConfig {
+        host: "127.0.0.1",
+        port: 8000u16,
+        db_path: "transfusion.db",
+        database_url: "",
+        redis_url: "",
+        redis_port: 6379u16,
+        redis_password: "",
+        redis_aof_path: "",
+        api_key: "",
+        require_auth: true,
+        session_ttl_s: 86400i64,
+        idempotency_ttl_s: 86400i64,
+        rate_limit_rpm: 600u64,
+        rate_limit_burst: 120u64,
+        cookie_secure: false,
+        tls_cert: "",
+        tls_key: "",
+        encryption_key: "",
+        jwt_secret: "",
+        cors_origins: "",
+        public_metrics: false,
+        json_logs: false,
+    }
+}
+
 pub fn load_config() -> TransfusionConfig needs { std.sys.Env, std.sys.Fs } fails { config.Error } {
+    let toml_opt = read_optional_toml("transfusion.toml")?
     let ldr = config.Loader.new()
         .with_defaults([
             ("host", "127.0.0.1"),
@@ -94,7 +365,12 @@ pub fn load_config() -> TransfusionConfig needs { std.sys.Env, std.sys.Fs } fail
             ("public_metrics", "false"),
             ("json_logs", "false"),
         ])
-        .with_toml_file("transfusion.toml", true)
+    if toml_opt is .Some(toml_text) {
+        let clean_toml = strip_utf8_bom_and_normalize_eol(toml_text)
+        validate_toml_keys(clean_toml)?
+        ldr = ldr.with_toml_str(clean_toml, "transfusion.toml")
+    }
+    ldr = ldr
         .with_dotenv_file(".env", true)
         .with_env_prefixed(
             "TRANSFUSION_",
@@ -108,35 +384,36 @@ pub fn load_config() -> TransfusionConfig needs { std.sys.Env, std.sys.Fs } fail
             ],
         )
     let snap = ldr.finish()?
-    let host = snap_env_or_key(snap, "HOST", "host", "127.0.0.1")
+    let host = validate_host_cfg(snap_env_or_key(snap, "HOST", "host", "127.0.0.1"))?
     let port_u64 = parse_u64_cfg(snap_env_or_key(snap, "PORT", "port", "8000"), "port", 0u64, 65535u64)?
-    let database_url = snap_env_or_key(snap, "DATABASE_URL", "database_url", "").trim()
+    let database_url = trim_clean_cfg(snap_env_or_key(snap, "DATABASE_URL", "database_url", ""), "database_url")?
     let raw_db_path = snap_env_or_key(snap, "DB_PATH", "db_path", "transfusion.db")
     let db_path = if detect_db_kind(database_url) is .Sqlite && !database_url.is_empty() {
         sqlite_path_from_url(database_url, raw_db_path)
     } else {
         raw_db_path
     }
-    let redis_url = snap_env_or_key(snap, "REDIS_URL", "redis_url", "").trim()
+    reject_ctl_cfg(db_path, "db_path")?
+    let redis_url = trim_clean_cfg(snap_env_or_key(snap, "REDIS_URL", "redis_url", ""), "redis_url")?
     let redis_port_u64 = parse_u64_cfg(snap_env_or_key(snap, "REDIS_PORT", "redis_port", "6379"), "redis_port", 0u64, 65535u64)?
-    let redis_password = snap_env_or_key(snap, "REDIS_PASSWORD", "redis_password", "").trim()
-    let redis_aof_path = snap_env_or_key(snap, "REDIS_AOF_PATH", "redis_aof_path", "").trim()
-    let api_key = snap_env_or_key(snap, "API_KEY", "api_key", "").trim()
+    let redis_password = trim_clean_cfg(snap_env_or_key(snap, "REDIS_PASSWORD", "redis_password", ""), "redis_password")?
+    let redis_aof_path = trim_clean_cfg(snap_env_or_key(snap, "REDIS_AOF_PATH", "redis_aof_path", ""), "redis_aof_path")?
+    let api_key = trim_clean_cfg(snap_env_or_key(snap, "API_KEY", "api_key", ""), "api_key")?
     let req_auth_raw = snap_env_or_key(snap, "REQUIRE_AUTH", "require_auth", "true")
     let require_auth = parse_bool_cfg(req_auth_raw, "require_auth")?
     let sess_ttl = parse_u64_cfg(snap_env_or_key(snap, "SESSION_TTL_S", "session_ttl_s", "86400"), "session_ttl_s", 60u64, 2592000u64)?
     let idem_ttl = parse_u64_cfg(snap_env_or_key(snap, "IDEMPOTENCY_TTL_S", "idempotency_ttl_s", "86400"), "idempotency_ttl_s", 60u64, 2592000u64)?
     let rpm = parse_u64_cfg(snap_env_or_key(snap, "RATE_LIMIT_RPM", "rate_limit_rpm", "600"), "rate_limit_rpm", 1u64, 1000000u64)?
     let burst = parse_u64_cfg(snap_env_or_key(snap, "RATE_LIMIT_BURST", "rate_limit_burst", "120"), "rate_limit_burst", 1u64, 100000u64)?
-    let tls_cert = snap_env_or_key(snap, "TLS_CERT", "tls_cert", "").trim()
-    let tls_key = snap_env_or_key(snap, "TLS_KEY", "tls_key", "").trim()
+    let tls_cert = trim_clean_cfg(snap_env_or_key(snap, "TLS_CERT", "tls_cert", ""), "tls_cert")?
+    let tls_key = trim_clean_cfg(snap_env_or_key(snap, "TLS_KEY", "tls_key", ""), "tls_key")?
     let cookie_secure = parse_bool_cfg(snap_env_or_key(snap, "COOKIE_SECURE", "cookie_secure", "false"), "cookie_secure")? || (!tls_cert.is_empty() && !tls_key.is_empty())
-    let encryption_key = snap_env_or_key(snap, "ENCRYPTION_KEY", "encryption_key", "").trim()
+    let encryption_key = trim_clean_cfg(snap_env_or_key(snap, "ENCRYPTION_KEY", "encryption_key", ""), "encryption_key")?
     if !encryption_key.is_empty() {
         let dec = std.enc.hex_decode_vec(encryption_key) catch {
             _ => {
                 let err = config.Error.new()
-                err.push(config.Issue.invalid_value("encryption_key", "64 hex chars (32 bytes)", "[REDACTED]", .None, false))
+                push_invalid(mut err, "encryption_key", "64 hex chars (32 bytes)", "[REDACTED]", true)
                 fail err
             },
         }
@@ -144,17 +421,17 @@ pub fn load_config() -> TransfusionConfig needs { std.sys.Env, std.sys.Fs } fail
         std.crypto.Wipe.wipe_in_place(mut dec)
         if dlen != 32u64 {
             let err = config.Error.new()
-            err.push(config.Issue.invalid_value("encryption_key", "64 hex chars (32 bytes)", "[REDACTED]", .None, false))
+            push_invalid(mut err, "encryption_key", "64 hex chars (32 bytes)", "[REDACTED]", true)
             fail err
         }
     }
-    let jwt_secret = snap_env_or_key(snap, "JWT_SECRET", "jwt_secret", "").trim()
+    let jwt_secret = trim_clean_cfg(snap_env_or_key(snap, "JWT_SECRET", "jwt_secret", ""), "jwt_secret")?
     if !jwt_secret.is_empty() && jwt_secret.len() < 32u64 {
         let err = config.Error.new()
-        err.push(config.Issue.invalid_value("jwt_secret", ">= 32 bytes", "[REDACTED]", .None, false))
+        push_invalid(mut err, "jwt_secret", ">= 32 bytes", "[REDACTED]", true)
         fail err
     }
-    let cors_origins = snap_env_or_key(snap, "CORS_ORIGINS", "cors_origins", "").trim()
+    let cors_origins = trim_clean_cfg(snap_env_or_key(snap, "CORS_ORIGINS", "cors_origins", ""), "cors_origins")?
     let public_metrics = parse_bool_cfg(snap_env_or_key(snap, "PUBLIC_METRICS", "public_metrics", "false"), "public_metrics")?
     let json_logs = parse_bool_cfg(snap_env_or_key(snap, "JSON_LOGS", "json_logs", "false"), "json_logs")?
     TransfusionConfig {

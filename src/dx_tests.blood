@@ -1,0 +1,248 @@
+/// Unit and MemFs tests for P3 DX: config validation, new, scaffold, fixtures, watch, and TS SDK.
+namespace transfusion
+
+fn braces_balanced(src: str) -> bool {
+    let b: [u8] = src
+    let curly: i64 = 0i64
+    let paren: i64 = 0i64
+    let bracket: i64 = 0i64
+    let in_double = false
+    let in_single = false
+    let i: u64 = 0u64
+    while i < b.len() {
+        let c = b[i]
+        if in_double {
+            if c == '\\' && i + 1u64 < b.len() { i += 2u64; continue }
+            if c == '"' { in_double = false }
+            i += 1u64
+            continue
+        }
+        if in_single {
+            if c == '\\' && i + 1u64 < b.len() { i += 2u64; continue }
+            if c == '\'' { in_single = false }
+            i += 1u64
+            continue
+        }
+        if c == '/' && i + 1u64 < b.len() && b[i + 1u64] == '/' {
+            while i < b.len() && b[i] != '\n' { i += 1u64 }
+            continue
+        }
+        if c == '"' { in_double = true }
+        else if c == '\'' { in_single = true }
+        else if c == '{' { curly += 1i64 }
+        else if c == '}' { curly -= 1i64; if curly < 0i64 { return false } }
+        else if c == '(' { paren += 1i64 }
+        else if c == ')' { paren -= 1i64; if paren < 0i64 { return false } }
+        else if c == '[' { bracket += 1i64 }
+        else if c == ']' { bracket -= 1i64; if bracket < 0i64 { return false } }
+        i += 1u64
+    }
+    !in_double && !in_single && curly == 0i64 && paren == 0i64 && bracket == 0i64
+}
+
+test "dx config validation rejects unknown keys, empty host, control chars, and TOML edge cases" {
+    let valid = "# comment\n\nhost = \"127.0.0.1\"\nport = \"8000\"\ndb_path = \"app.db\"\nrequire_auth = \"true\"\njson_logs = \"false\"\n[extra]\nignored_in_section = \"yes\"\n"
+    assert (try validate_toml_keys(valid)) is .Ok
+
+    // UTF-8 BOM + CRLF / lone CR normalization.
+    let bom_bytes: Vec<u8> = [0xefu8, 0xbbu8, 0xbfu8]
+    let bom = std.text.from_utf8_slice(bom_bytes.view_of())?
+    assert (try validate_toml_keys("${bom}host = \"127.0.0.1\"\r\nport = \"8000\"\rdb_path = \"a.db\"\n")) is .Ok
+    assert (try validate_toml_keys("${bom}bad_bom_key = \"1\"\r\n")) is .Err
+
+    // Escaped triple-quote inside basic multiline string must not close it early.
+    let esc_multi = "host = \"\"\"\n\\\"\"\"\nfake_key = 1\n\"\"\"\nport = \"8000\"\n"
+    assert (try validate_toml_keys(esc_multi)) is .Ok
+    let esc_multi_bad = "host = \"\"\"\n\\\"\"\"\nfake_key = 1\n\"\"\"\nreal_bad = \"x\"\n"
+    match (try validate_toml_keys(esc_multi_bad)) {
+        .Ok(_) => assert false,
+        .Err(err) => assert format_config_error(err).contains("real_bad"),
+    }
+
+    // Multiline array brackets ignore embedded key-like text.
+    let multi_arr = "cors_origins = [\n  \"https://a.example\",\n  \"not_a_key = 1\",\n]\nport = \"8000\"\n"
+    assert (try validate_toml_keys(multi_arr)) is .Ok
+    let multi_arr_bad = "cors_origins = [\n  \"https://a.example\",\n]\nlate_bad = \"1\"\n"
+    match (try validate_toml_keys(multi_arr_bad)) {
+        .Ok(_) => assert false,
+        .Err(err) => assert format_config_error(err).contains("late_bad"),
+    }
+
+    // Inline tables on top-level known keys are rejected.
+    match (try validate_toml_keys("host = { bad = 1 }\n")) {
+        .Ok(_) => assert false,
+        .Err(err) => assert format_config_error(err).contains("inline table"),
+    }
+
+    match (try validate_toml_keys("host = \"127.0.0.1\"\nprot = \"8000\"\n")) {
+        .Ok(_) => assert false,
+        .Err(err) => {
+            let msg = format_config_error(err)
+            assert msg.contains("prot") && msg.contains("unknown key")
+        },
+    }
+
+    assert (try validate_toml_keys("\"bogus\" = \"1\"\n")) is .Err
+    assert (try validate_host_cfg("   ")) is .Err
+    assert (try validate_host_cfg("127.0.0.1\r\n")) is .Err
+    assert (try validate_host_cfg("127.0.0.1")) is .Ok(h) && h == "127.0.0.1"
+    assert (try reject_ctl_cfg("https://ok.example", "cors_origins")) is .Ok
+    match (try reject_ctl_cfg("https://bad.example\r\nX-Inject: 1", "cors_origins")) {
+        .Ok(_) => assert false,
+        .Err(err) => assert err.issues.len() == 1u64 && err.issues[0].secret,
+    }
+    assert (try reject_ctl_cfg("good.db", "db_path")) is .Ok
+    assert (try reject_ctl_cfg("bad\ndb", "db_path")) is .Err
+}
+
+test "dx new_app validates path safety and writes runnable starter layout on MemFs" {
+    provide { std.sys.MemFs } {
+        assert (new_app("")) is .Err
+        assert (new_app("../escape")) is .Err
+        assert (new_app("a/../../escape")) is .Err
+        assert (new_app(".")) is .Err
+        assert (new_app("bad\nname")) is .Err
+
+        assert (new_app("/demo-app")) is .Ok(msg) && msg.contains("transfusion.toml")
+        let toml = std.sys.Fs.read_text("/demo-app/transfusion.toml")?
+        assert (try validate_toml_keys(toml)) is .Ok
+        assert std.sys.Fs.exists("/demo-app/.env.example")?
+        assert std.sys.Fs.exists("/demo-app/README.md")?
+        assert std.sys.Fs.exists("/demo-app/package.blood")?
+        let main_src = std.sys.Fs.read_text("/demo-app/src/main.blood")?
+        assert main_src.contains("namespace demo_app")
+
+        // Non-empty directory must be rejected.
+        assert (new_app("/demo-app")) is .Err
+    }
+}
+
+test "dx scaffold_model validates identifiers, field types, keywords, traversal, and refuses overwrite on MemFs" {
+    provide { std.sys.MemFs } {
+        assert (scaffold_model("Note", "body:str", "/app", true)) is .Err
+        assert (scaffold_model("a", "body:str", "/app", true)) is .Err
+        assert (scaffold_model("1note", "body:str", "/app", true)) is .Err
+        assert (scaffold_model("my-note", "body:str", "/app", true)) is .Err
+        assert (scaffold_model("../note", "body:str", "/app", true)) is .Err
+        assert (scaffold_model("match", "body:str", "/app", true)) is .Err
+        assert (scaffold_model("select", "body:str", "/app", true)) is .Err
+        assert (scaffold_model("note", "body:blob", "/app", true)) is .Err
+        assert (scaffold_model("note", "id:int", "/app", true)) is .Err
+        assert (scaffold_model("note", "order:int", "/app", true)) is .Err
+        assert (scaffold_model("note", "type:str", "/app", true)) is .Err
+        assert (scaffold_model("note", "body:str,body:str", "/app", true)) is .Err
+        assert (scaffold_model("note", "body:str", "../out", false)) is .Err
+
+        let out = match scaffold_model("work_item", "title:str,count:int,active:bool,score:float,slug:slug,email:email,site:url,uid:uuid", "/app", true) {
+            .Ok(s) => move s,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        assert out.contains("pub struct WorkItem")
+        assert out.contains("CREATE TABLE IF NOT EXISTS work_items")
+        assert out.contains("count INTEGER NOT NULL")
+        assert out.contains("active INTEGER NOT NULL")
+        assert out.contains("score REAL NOT NULL")
+        assert out.contains("INSERT INTO work_items")
+        assert out.contains("SELECT id, title, count")
+        assert out.contains("validate_work_item_input")
+
+        assert (scaffold_model("note", "body:str,done:bool", "/proj", false)) is .Ok
+        let saved = std.sys.Fs.read_text("/proj/models/note.blood")?
+        assert saved.contains("pub struct Note")
+        assert std.sys.Fs.exists("/proj/models/note_tests.blood")?
+        assert (scaffold_model("note", "body:str", "/proj", false)) is .Err
+    }
+}
+
+test "dx sdk_ts emits complete typed client with balanced delimiters" {
+    let ts = sdk_ts()
+    assert ts.contains("export type ItemStatus =")
+    assert ts.contains("export interface Project")
+    assert ts.contains("export interface Item")
+    assert ts.contains("export interface ItemFilter")
+    assert !ts.contains("export interface Page<T>")
+    assert ts.contains("export class TransfusionClient")
+    assert ts.contains("Idempotency-Key")
+    assert ts.contains("X-Transfusion-Dry-Run")
+    assert ts.contains("/graphql")
+    assert braces_balanced(ts)
+}
+
+test "dx fixtures load idempotently and reject bad payloads on MemFs" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let db = bsqlite.Database.open_writer("/dx_fixtures_test.db", "")?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("PRAGMA foreign_keys=ON;")?
+        assert migrate(mut db)? == 4i64
+
+        let first = match load_fixtures_json(mut db, default_fixtures_json()) {
+            .Ok(s) => s,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        assert first.created_projects == 2u64 && first.skipped_projects == 0u64
+        assert first.created_items == 3u64 && first.skipped_items == 0u64
+
+        let second = match load_fixtures_json(mut db, default_fixtures_json()) {
+            .Ok(s) => s,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        assert second.created_projects == 0u64 && second.skipped_projects == 2u64
+        assert second.created_items == 0u64 && second.skipped_items == 3u64
+        assert count_table(mut db, "projects") == 2i64
+        assert count_table(mut db, "items") == 3i64
+
+        // Invalid JSON, unknown project_slug, and >64 KiB payload must fail cleanly without partial writes.
+        assert (load_fixtures_json(mut db, "{bad json")) is .Err
+        assert (load_fixtures_json(mut db, "{\"projects\":[{\"name\":\"Temp\",\"slug\":\"temp\"}],\"items\":[{\"title\":\"Bad\",\"project_slug\":\"missing\"}]}")) is .Err
+        assert count_table(mut db, "projects") == 2i64
+
+        let big = std.bytes.Bytes.with_capacity(MAX_FIXTURE_BYTES + 16u64)
+        big.push_str("{\"x\":\"")
+        for _i: u64 in 0..MAX_FIXTURE_BYTES { big.push_byte('a') }
+        big.push_str("\"}")
+        let big_str = big.to_str() ?? ""
+        assert (load_fixtures_json(mut db, big_str)) is .Err
+
+        std.sys.Fs.write("/seed.json", std.bytes.of_str(default_fixtures_json()))?
+        assert (load_fixtures_from_path(mut db, "/seed.json")) is .Ok(s3) && s3.skipped_projects == 2u64 && s3.skipped_items == 3u64
+        assert (load_fixtures_from_path(mut db, "../seed.json")) is .Err
+        std.sys.Fs.write("/big_seed.json", std.bytes.of_str(big_str))?
+        assert (load_fixtures_from_path(mut db, "/big_seed.json")) is .Err
+    }
+}
+
+test "dx watch snapshot tracks file changes and rejects traversal on MemFs" {
+    provide { std.sys.MemFs } {
+        assert (collect_watch_snapshot("../bad")) is .Err
+        std.sys.Fs.make_dir_all("/w/src")?
+        std.sys.Fs.write("/w/src/a.blood", std.bytes.of_str("fn a() {}"))?
+        std.sys.Fs.write("/w/ignore.db", std.bytes.of_str("sqlite"))?
+        let s1 = match collect_watch_snapshot("/w") {
+            .Ok(s) => s,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        assert s1.file_count == 1u64
+        std.sys.Fs.write("/w/src/b.blood", std.bytes.of_str("fn b() {}"))?
+        let s2 = match collect_watch_snapshot("/w") {
+            .Ok(s) => s,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        assert s2.file_count == 2u64
+        assert watch_snapshot_changed(s1, s2)
+    }
+}

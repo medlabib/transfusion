@@ -1,0 +1,746 @@
+/// Developer experience helpers: app scaffolding, model generator, fixtures loader, TypeScript SDK export, and watch snapshots.
+namespace transfusion
+
+pub const MAX_FIXTURE_BYTES: u64 = 65536u64
+const MAX_FIXTURE_PROJECTS: u64 = 100u64
+const MAX_FIXTURE_ITEMS: u64 = 500u64
+const MAX_SCAFFOLD_FIELDS: u64 = 32u64
+const MAX_WATCH_DEPTH: u64 = 4u64
+const MAX_WATCH_FILES: u64 = 512u64
+const MAX_WATCH_DIRS: u64 = 128u64
+const MAX_WATCH_ENTRIES: u64 = 2048u64
+
+@derive(std.Json)
+pub struct FixtureItem {
+    pub title: str
+    pub status: Option<str> = .None
+    pub priority: Option<i64> = .None
+    pub notes: Option<str> = .None
+    pub project_slug: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct FixtureSet {
+    pub projects: Vec<CreateProjectInput> = []
+    pub items: Vec<FixtureItem> = []
+}
+
+@derive(Eq, Show)
+pub struct FixtureSummary {
+    pub created_projects: u64
+    pub skipped_projects: u64
+    pub created_items: u64
+    pub skipped_items: u64
+}
+
+@derive(Eq, Show)
+pub struct WatchSnapshot {
+    pub file_count: u64
+    pub total_bytes: u64
+    pub max_mtime_ns: i64
+}
+
+struct ScaffoldField {
+    name: str
+    kind: str
+}
+
+fn has_parent_segment(path: str) -> bool {
+    let parts = path.split("/")
+    for i: u64 in 0..parts.len() {
+        let sub = parts[i].split("\\")
+        for j: u64 in 0..sub.len() {
+            if sub[j] == ".." { return true }
+        }
+    }
+    false
+}
+
+fn strip_trailing_slashes(path: str) -> str {
+    let end = path.len()
+    let b: [u8] = path
+    while end > 1u64 && (b[end - 1u64] == '/' || b[end - 1u64] == '\\') {
+        end -= 1u64
+    }
+    path[0u64..end].clone()
+}
+
+pub fn validate_safe_dir_path(raw: str) -> Result<str, str> {
+    let p = raw.trim()
+    if p.is_empty() { return .Err("directory path cannot be empty") }
+    if has_ctl_chars(p) { return .Err("directory path contains control characters") }
+    if has_parent_segment(p) { return .Err("directory path must not contain '..'") }
+    .Ok(strip_trailing_slashes(p))
+}
+
+fn reject_if_symlink(path: str) -> Result<(), str> needs { std.sys.Fs } {
+    match (try std.sys.Fs.lstat(path)) {
+        .Ok(st) => {
+            if st.kind is .Symlink {
+                .Err("refusing symlink path '${path}'")
+            } else {
+                .Ok(())
+            }
+        },
+        .Err(std.sys.IoError { kind, .. }) => {
+            if kind is .NotFound { .Ok(()) } else { .Err("cannot inspect '${path}'") }
+        },
+    }
+}
+
+fn join_path(dir: str, rel: str) -> str {
+    if dir == "/" { "/${rel}" } else if dir == "." { rel.clone() } else { "${dir}/${rel}" }
+}
+
+fn sanitize_app_name(dir: str) -> str {
+    let b: [u8] = dir
+    let last_sep: u64 = 0u64
+    let found = false
+    for i: u64 in 0..b.len() {
+        if b[i] == '/' || b[i] == '\\' {
+            last_sep = i + 1u64
+            found = true
+        }
+    }
+    let base = if found && last_sep < dir.len() { dir[last_sep..dir.len()].clone() } else { dir.clone() }
+    let low = std.text.ascii_lower_str(base)
+    let lb: [u8] = low
+    let out = std.bytes.Bytes.new()
+    for i: u64 in 0..lb.len() {
+        let c = lb[i]
+        if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' {
+            out.push_byte(c)
+        } else if c == '-' {
+            out.push_byte('_')
+        }
+    }
+    let name = out.to_str() ?? ""
+    if name.len() < 2u64 { return "transfusion_app" }
+    let nb: [u8] = name
+    if nb[0] < 'a' || nb[0] > 'z' { return "app_${name}" }
+    name
+}
+
+fn write_text_file(path: str, content: str) -> Result<(), str> needs { std.sys.Fs } {
+    match reject_if_symlink(path) { .Ok(_) => {}, .Err(e) => return .Err(e) }
+    let bs = std.bytes.of_str(content)
+    std.sys.Fs.write(path, bs) catch {
+        _ => return .Err("failed to write '${path}'"),
+    }
+    .Ok(())
+}
+
+/// Scaffolds a minimal standalone Blood + Transfusion starter directory.
+pub fn new_app(raw_dir: str) -> Result<str, str> needs { std.sys.Fs } {
+    let dir = match validate_safe_dir_path(raw_dir) {
+        .Ok(d) => move d,
+        .Err(e) => return .Err(e),
+    }
+    if dir == "." {
+        return .Err("choose a new directory name rather than '.'")
+    }
+    let dir_present = false
+    let dir_st_kind: std.sys.FileKind = .Dir
+    match (try std.sys.Fs.lstat(dir)) {
+        .Ok(st) => {
+            dir_present = true
+            dir_st_kind = st.kind
+        },
+        .Err(std.sys.IoError { kind, .. }) => {
+            if !(kind is .NotFound) {
+                return .Err("cannot inspect target path '${dir}'")
+            }
+        },
+    }
+    if dir_present {
+        if dir_st_kind is .Symlink {
+            return .Err("refusing symlink target path '${dir}'")
+        }
+        if !(dir_st_kind is .Dir) {
+            return .Err("target path '${dir}' exists and is not a directory")
+        }
+        let entries = std.sys.Fs.list(dir) catch {
+            _ => return .Err("cannot list target directory '${dir}'"),
+        }
+        if !entries.is_empty() {
+            return .Err("target directory '${dir}' is not empty")
+        }
+    }
+    let app = sanitize_app_name(dir)
+    let src_dir = join_path(dir, "src")
+    match reject_if_symlink(src_dir) { .Ok(_) => {}, .Err(e) => return .Err(e) }
+    std.sys.Fs.make_dir_all(src_dir) catch {
+        _ => return .Err("failed to create '${src_dir}'"),
+    }
+    let toml = "host = \"127.0.0.1\"\nport = \"8000\"\ndb_path = \"transfusion.db\"\nrequire_auth = \"true\"\njson_logs = \"false\"\n"
+    let env_ex = "# Copy to .env and fill secrets before starting without --dev.\nTRANSFUSION_API_KEY=\nTRANSFUSION_DB_PATH=transfusion.db\n# TRANSFUSION_JWT_SECRET=\n# TRANSFUSION_ENCRYPTION_KEY=\n# TRANSFUSION_PUBLIC_METRICS=false\n"
+    let readme = "# ${app}\n\nStarter app created by `transfusion new`.\n\n## Run\n\n```sh\ntransfusion config check\ntransfusion migrate --db transfusion.db\ntransfusion fixtures load --db transfusion.db\ntransfusion check --db transfusion.db\ntransfusion serve --dev --db transfusion.db\n```\n\n## Next steps\n\n- Scaffold a model: `transfusion scaffold model note --fields body:str,done:bool`\n- Export a TypeScript client: `transfusion sdk ts > client.ts`\n- Check starter code: `blood check`\n"
+    let pkg = "Package {\n    name: \"${app}\"\n    version: \"0.1.0\"\n    src: \"src\"\n    entry: \"${app}.main\"\n    caps: [.Stdio]\n    test_caps: []\n    ffi: Ffi {}\n    deps: []\n    test_deps: []\n}\n"
+    let main_src = "/// Starter entrypoint generated by transfusion new.\nnamespace ${app}\n\npub fn main() {\n    provide { std.sys.Host } {\n        let _ = try std.sys.Stdio.write_out(\"${app} ready. Run: transfusion serve --dev --db transfusion.db\\n\")\n    }\n}\n"
+    match write_text_file(join_path(dir, "transfusion.toml"), toml) { .Ok(_) => {}, .Err(e) => return .Err(e) }
+    match write_text_file(join_path(dir, ".env.example"), env_ex) { .Ok(_) => {}, .Err(e) => return .Err(e) }
+    match write_text_file(join_path(dir, "README.md"), readme) { .Ok(_) => {}, .Err(e) => return .Err(e) }
+    match write_text_file(join_path(dir, "package.blood"), pkg) { .Ok(_) => {}, .Err(e) => return .Err(e) }
+    match write_text_file(join_path(src_dir, "main.blood"), main_src) { .Ok(_) => {}, .Err(e) => return .Err(e) }
+    .Ok("created ${dir}: transfusion.toml, .env.example, README.md, package.blood, src/main.blood")
+}
+
+fn is_valid_ident(s: str, min_len: u64, max_len: u64) -> bool {
+    let b: [u8] = s
+    if b.len() < min_len || b.len() > max_len { return false }
+    if b[0] < 'a' || b[0] > 'z' { return false }
+    for i: u64 in 0..b.len() {
+        let c = b[i]
+        let ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_'
+        if !ok { return false }
+    }
+    true
+}
+
+fn is_allowed_field_type(t: str) -> bool {
+    match t {
+        "str" | "int" | "bool" | "float" | "slug" | "email" | "url" | "uuid" => true,
+        _ => false,
+    }
+}
+
+fn is_reserved_field(name: str) -> bool {
+    name == "id" || name == "created_at" || name == "updated_at"
+}
+
+fn is_reserved_keyword(name: str) -> bool {
+    match name {
+        "match" | "type" | "struct" | "enum" | "fn" | "let" | "pub"
+        | "select" | "order" | "group" | "table" | "where" | "from" => true,
+        _ => false,
+    }
+}
+
+fn parse_scaffold_fields(raw: str) -> Result<Vec<ScaffoldField>, str> {
+    let trimmed = raw.trim()
+    let spec = if trimmed.is_empty() { "name:str" } else { trimmed }
+    let parts = spec.split(",")
+    if parts.len() > MAX_SCAFFOLD_FIELDS {
+        return .Err("too many fields (max ${MAX_SCAFFOLD_FIELDS})")
+    }
+    let out = Vec.new<ScaffoldField>()
+    for i: u64 in 0..parts.len() {
+        let entry = parts[i].trim()
+        let pair = entry.split(":")
+        if pair.len() != 2u64 {
+            return .Err("invalid field '${entry}' (use name:type)")
+        }
+        let fname = pair[0].trim()
+        let ftype = pair[1].trim()
+        if !is_valid_ident(fname, 1u64, 41u64) {
+            return .Err("invalid field name '${fname}' (must match [a-z][a-z0-9_]{0,40})")
+        }
+        if is_reserved_field(fname) || is_reserved_keyword(fname) {
+            return .Err("field '${fname}' is reserved")
+        }
+        if !is_allowed_field_type(ftype) {
+            return .Err("unsupported field type '${ftype}' (use str, int, bool, float, slug, email, url, uuid)")
+        }
+        for j: u64 in 0..out.len() {
+            if out[j].name == fname {
+                return .Err("duplicate field '${fname}'")
+            }
+        }
+        out.push(ScaffoldField { name: move fname, kind: move ftype })
+    }
+    .Ok(move out)
+}
+
+fn to_pascal_case(snake: str) -> str {
+    let b: [u8] = snake
+    let out = std.bytes.Bytes.new()
+    let cap = true
+    for i: u64 in 0..b.len() {
+        let c = b[i]
+        if c == '_' {
+            cap = true
+        } else if cap && c >= 'a' && c <= 'z' {
+            out.push_byte(c - 32u8)
+            cap = false
+        } else {
+            out.push_byte(c)
+            cap = false
+        }
+    }
+    out.to_str() ?? snake.clone()
+}
+
+fn blood_field_type(kind: str) -> str {
+    match kind {
+        "int" => "i64",
+        "bool" => "bool",
+        "float" => "f64",
+        _ => "str",
+    }
+}
+
+fn sql_col_type(kind: str) -> str {
+    match kind {
+        "int" | "bool" => "INTEGER",
+        "float" => "REAL",
+        _ => "TEXT",
+    }
+}
+
+fn sample_blood_val(kind: str) -> str {
+    match kind {
+        "int" => "1i64",
+        "bool" => "true",
+        "float" => "1.5",
+        "email" => "\"dev@example.com\"",
+        "url" => "\"https://example.com\"",
+        "uuid" => "\"00000000-0000-4000-8000-000000000001\"",
+        "slug" => "\"sample-slug\"",
+        _ => "\"sample\"",
+    }
+}
+
+fn render_model_blood(name: str, fields: [ScaffoldField]) -> str {
+    let pascal = to_pascal_case(name)
+    let table = "${name}s"
+    let out = std.bytes.Bytes.new()
+    out.push_str("/// Generated model and CRUD SQL helpers for ${name}.\nnamespace models\n\n")
+    out.push_str("@derive(Eq, std.Json)\npub struct ${pascal} {\n    pub id: i64\n")
+    for i: u64 in 0..fields.len() {
+        out.push_str("    pub ${fields[i].name}: ${blood_field_type(fields[i].kind)}\n")
+    }
+    out.push_str("    pub created_at: i64\n    pub updated_at: i64\n}\n\n")
+
+    out.push_str("@derive(std.Json)\npub struct Create${pascal}Input {\n")
+    for i: u64 in 0..fields.len() {
+        out.push_str("    pub ${fields[i].name}: ${blood_field_type(fields[i].kind)}\n")
+    }
+    out.push_str("}\n\n")
+
+    out.push_str("pub fn ${name}_table_sql() -> str {\n    \"CREATE TABLE IF NOT EXISTS ${table} (id INTEGER PRIMARY KEY AUTOINCREMENT")
+    for i: u64 in 0..fields.len() {
+        out.push_str(", ${fields[i].name} ${sql_col_type(fields[i].kind)} NOT NULL")
+    }
+    out.push_str(", created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);\"\n}\n\n")
+
+    out.push_str("pub fn ${name}_insert_sql() -> str {\n    \"INSERT INTO ${table} (")
+    for i: u64 in 0..fields.len() {
+        if i > 0u64 { out.push_str(", ") }
+        out.push_str(fields[i].name)
+    }
+    out.push_str(", created_at, updated_at) VALUES (")
+    for i: u64 in 0..fields.len() {
+        if i > 0u64 { out.push_str(", ") }
+        out.push_str("?")
+    }
+    out.push_str(", ?, ?) RETURNING id")
+    for i: u64 in 0..fields.len() {
+        out.push_str(", ${fields[i].name}")
+    }
+    out.push_str(", created_at, updated_at\"\n}\n\n")
+
+    out.push_str("pub fn ${name}_select_sql() -> str {\n    \"SELECT id")
+    for i: u64 in 0..fields.len() {
+        out.push_str(", ${fields[i].name}")
+    }
+    out.push_str(", created_at, updated_at FROM ${table} WHERE id = ?\"\n}\n\n")
+
+    out.push_str("pub fn validate_${name}_input(input: Create${pascal}Input) -> Result<(), str> {\n")
+    for i: u64 in 0..fields.len() {
+        let f = fields[i].name
+        let k = fields[i].kind
+        if k == "str" || k == "slug" || k == "email" || k == "url" || k == "uuid" {
+            out.push_str("    if input.${f}.trim().is_empty() { return .Err(\"${f} is required\") }\n")
+            if k == "slug" {
+                out.push_str("    if input.${f}.len() > 64u64 || input.${f}.contains(\" \") { return .Err(\"${f} must be a compact slug\") }\n")
+            } else if k == "email" {
+                out.push_str("    if !input.${f}.contains(\"@\") || !input.${f}.contains(\".\") { return .Err(\"${f} must be an email address\") }\n")
+            } else if k == "url" {
+                out.push_str("    if !input.${f}.starts_with(\"https://\") && !input.${f}.starts_with(\"http://\") { return .Err(\"${f} must start with http:// or https://\") }\n")
+            } else if k == "uuid" {
+                out.push_str("    if input.${f}.len() != 36u64 { return .Err(\"${f} must be a 36-char UUID\") }\n")
+            }
+        }
+    }
+    out.push_str("    .Ok(())\n}\n")
+    out.to_str() ?? ""
+}
+
+fn render_model_tests_blood(name: str, fields: [ScaffoldField]) -> str {
+    let pascal = to_pascal_case(name)
+    let out = std.bytes.Bytes.new()
+    out.push_str("/// Generated smoke tests for ${name}.\nnamespace models\n\ntest \"${name} DDL and validation\" {\n")
+    out.push_str("    let ddl = ${name}_table_sql()\n")
+    out.push_str("    assert ddl.contains(\"CREATE TABLE IF NOT EXISTS ${name}s\")\n")
+    out.push_str("    assert ${name}_insert_sql().contains(\"INSERT INTO ${name}s\")\n")
+    out.push_str("    assert ${name}_select_sql().contains(\"FROM ${name}s WHERE id = ?\")\n")
+    out.push_str("    let sample = Create${pascal}Input { ")
+    for i: u64 in 0..fields.len() {
+        if i > 0u64 { out.push_str(", ") }
+        out.push_str("${fields[i].name}: ${sample_blood_val(fields[i].kind)}")
+    }
+    out.push_str(" }\n")
+    out.push_str("    assert validate_${name}_input(sample) is .Ok\n}\n")
+    out.to_str() ?? ""
+}
+
+/// Validates and generates a Blood model + CRUD SQL + test file under `<out_dir>/models/`.
+pub fn scaffold_model(raw_name: str, fields_spec: str, raw_out_dir: str, to_stdout: bool) -> Result<str, str> needs { std.sys.Fs } {
+    let name = raw_name.trim()
+    if !is_valid_ident(name, 2u64, 41u64) {
+        return .Err("invalid model name '${name}' (must match [a-z][a-z0-9_]{1,40})")
+    }
+    if is_reserved_keyword(name) {
+        return .Err("model name '${name}' is a reserved keyword")
+    }
+    let fields = match parse_scaffold_fields(fields_spec) {
+        .Ok(f) => move f,
+        .Err(e) => return .Err(e),
+    }
+    let model_src = render_model_blood(name, fields.view_of())
+    if to_stdout {
+        return .Ok(move model_src)
+    }
+    let out_dir = match validate_safe_dir_path(if raw_out_dir.trim().is_empty() { "." } else { raw_out_dir }) {
+        .Ok(d) => move d,
+        .Err(e) => return .Err(e),
+    }
+    let models_dir = join_path(out_dir, "models")
+    let model_path = join_path(models_dir, "${name}.blood")
+    let test_path = join_path(models_dir, "${name}_tests.blood")
+    match reject_if_symlink(out_dir) { .Ok(_) => {}, .Err(e) => return .Err(e) }
+    match reject_if_symlink(models_dir) { .Ok(_) => {}, .Err(e) => return .Err(e) }
+    match (try std.sys.Fs.lstat(model_path)) {
+        .Ok(_) => return .Err("refusing to overwrite existing path '${model_path}'"),
+        .Err(std.sys.IoError { kind, .. }) => {
+            if !(kind is .NotFound) { return .Err("cannot inspect '${model_path}'") }
+        },
+    }
+    match (try std.sys.Fs.lstat(test_path)) {
+        .Ok(_) => return .Err("refusing to overwrite existing path '${test_path}'"),
+        .Err(std.sys.IoError { kind, .. }) => {
+            if !(kind is .NotFound) { return .Err("cannot inspect '${test_path}'") }
+        },
+    }
+    let test_src = render_model_tests_blood(name, fields.view_of())
+    std.sys.Fs.make_dir_all(models_dir) catch {
+        _ => return .Err("failed to create '${models_dir}'"),
+    }
+    match write_text_file(model_path, model_src) { .Ok(_) => {}, .Err(e) => return .Err(e) }
+    match write_text_file(test_path, test_src) {
+        .Ok(_) => {},
+        .Err(e) => {
+            let _ = try std.sys.Fs.remove(model_path)
+            return .Err(e)
+        },
+    }
+    .Ok("created ${model_path}, ${test_path}")
+}
+
+pub fn default_fixtures_json() -> str {
+    "{\"projects\":[{\"name\":\"Core\",\"slug\":\"core\",\"description\":\"Primary backend tasks\"},{\"name\":\"Docs\",\"slug\":\"docs\",\"description\":\"Documentation and guides\"}],\"items\":[{\"title\":\"Ship initial schema\",\"status\":\"done\",\"priority\":2,\"notes\":\"Baseline migration applied.\",\"project_slug\":\"core\"},{\"title\":\"Review auth settings\",\"status\":\"in_progress\",\"priority\":1,\"notes\":\"Confirm bearer key and session cookie flags.\",\"project_slug\":\"core\"},{\"title\":\"Write quickstart guide\",\"status\":\"open\",\"priority\":3,\"notes\":\"Cover new, migrate, fixtures, and serve.\",\"project_slug\":\"docs\"}]}"
+}
+
+pub fn fixture_summary_json(s: FixtureSummary) -> str {
+    "{\"created_projects\":${s.created_projects},\"skipped_projects\":${s.skipped_projects},\"created_items\":${s.created_items},\"skipped_items\":${s.skipped_items}}"
+}
+
+fn encode_project_fixture(p: CreateProjectInput) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"name\":")
+    push_json_str(mut out, p.name)
+    out.push_str(",\"slug\":")
+    push_json_str(mut out, p.slug)
+    if p.description is .Some(d) {
+        out.push_str(",\"description\":")
+        push_json_str(mut out, d)
+    }
+    out.push_str("}")
+    out.to_str() ?? "{}"
+}
+
+fn encode_item_fixture(it: FixtureItem, project_id: Option<i64>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"title\":")
+    push_json_str(mut out, it.title)
+    if it.status is .Some(s) {
+        out.push_str(",\"status\":")
+        push_json_str(mut out, s)
+    }
+    if it.priority is .Some(pr) {
+        out.push_str(",\"priority\":")
+        out.push_i64(pr)
+    }
+    if it.notes is .Some(n) {
+        out.push_str(",\"notes\":")
+        push_json_str(mut out, n)
+    }
+    if project_id is .Some(pid) {
+        out.push_str(",\"project_id\":")
+        out.push_i64(pid)
+    }
+    out.push_str("}")
+    out.to_str() ?? "{}"
+}
+
+fn lookup_project_id_by_slug(mut db: bsqlite.Database, slug: str) -> Option<i64> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query_params("SELECT id FROM projects WHERE slug = ? LIMIT 1", [.Text(std.bytes.of_str(slug))])?
+    if rs.get(0u64) is .Some(row) {
+        .Some(cell_i64(row, 0u64))
+    } else {
+        .None
+    }
+}
+
+fn item_exists_in_tx(mut db: bsqlite.Database, title: str, project_id: Option<i64>) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let pid_val: bsqlite.OwnedVal = match project_id {
+        .Some(pid) => .Int(pid),
+        .None => .Null,
+    }
+    let rs = db.query_params(
+        "SELECT id FROM items WHERE title = ? AND project_id IS ? LIMIT 1",
+        [.Text(std.bytes.of_str(title)), pid_val],
+    )?
+    !rs.is_empty()
+}
+
+/// Idempotently loads projects and items JSON fixtures (<= 64 KiB) in one transaction.
+pub fn load_fixtures_json(mut db: bsqlite.Database, raw_json: str) -> Result<FixtureSummary, str> needs { std.sys.Fs, std.sys.Clock } {
+    if raw_json.len() > MAX_FIXTURE_BYTES {
+        return .Err("fixtures payload exceeds ${MAX_FIXTURE_BYTES} byte limit")
+    }
+    let set = std.json.decode<FixtureSet>(raw_json) catch {
+        _ => return .Err("invalid fixtures JSON (expected {\"projects\":[...],\"items\":[...]})"),
+    }
+    if set.projects.len() > MAX_FIXTURE_PROJECTS {
+        return .Err("too many projects in fixtures (max ${MAX_FIXTURE_PROJECTS})")
+    }
+    if set.items.len() > MAX_FIXTURE_ITEMS {
+        return .Err("too many items in fixtures (max ${MAX_FIXTURE_ITEMS})")
+    }
+    let err_msg = ""
+    let sum = FixtureSummary { created_projects: 0u64, skipped_projects: 0u64, created_items: 0u64, skipped_items: 0u64 }
+    let tx_ok = true
+    let out_sum = db.transaction_immediate() { tx =>
+        for i: u64 in 0..set.projects.len() {
+            let p = set.projects[i].clone()
+            let slug = std.text.ascii_lower_str(p.slug.trim())
+            if !slug.is_empty() && (lookup_project_id_by_slug(mut tx, slug)?) is .Some(_) {
+                sum.skipped_projects += 1u64
+                continue
+            }
+            let r = projects_create(mut tx, encode_project_fixture(p), false, "fixtures")
+            if r.status != 201u16 {
+                err_msg = "project '${slug}' failed: ${r.body}"
+                fail bsqlite.Error.Constraint
+            }
+            sum.created_projects += 1u64
+        }
+        for i: u64 in 0..set.items.len() {
+            let it = set.items[i].clone()
+            let pid: Option<i64> = match it.project_slug {
+                .Some(raw_slug) => {
+                    let s = std.text.ascii_lower_str(raw_slug.trim())
+                    if s.is_empty() {
+                        .None
+                    } else {
+                        match lookup_project_id_by_slug(mut tx, s)? {
+                            .Some(found) => .Some(found),
+                            .None => {
+                                err_msg = "item '${it.title}' references unknown project_slug '${s}'"
+                                fail bsqlite.Error.Constraint
+                            },
+                        }
+                    }
+                },
+                .None => .None,
+            }
+            let title = it.title.trim()
+            if !title.is_empty() && item_exists_in_tx(mut tx, title, pid)? {
+                sum.skipped_items += 1u64
+                continue
+            }
+            let r = items_create(mut tx, encode_item_fixture(it, pid), false, "fixtures")
+            if r.status != 201u16 {
+                err_msg = "item '${title}' failed: ${r.body}"
+                fail bsqlite.Error.Constraint
+            }
+            sum.created_items += 1u64
+        }
+        sum
+    } catch {
+        _ => {
+            tx_ok = false
+            FixtureSummary { created_projects: 0u64, skipped_projects: 0u64, created_items: 0u64, skipped_items: 0u64 }
+        },
+    }
+    if tx_ok {
+        .Ok(move out_sum)
+    } else {
+        .Err(if err_msg.is_empty() { "fixtures transaction failed and rolled back" } else { move err_msg })
+    }
+}
+
+fn read_bounded_file(path: str, max_bytes: u64) -> Result<str, str> needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch {
+        _ => return .Err("cannot open fixtures file '${path}' (missing, unreadable, or symlink)"),
+    }
+    defer { let _ = try std.sys.Fs.close(move fd) }
+    let st = std.sys.Fs.stat_fd(fd) catch {
+        _ => return .Err("cannot stat fixtures file '${path}'"),
+    }
+    if !(st.kind is .File) {
+        return .Err("fixtures path '${path}' is not a regular file")
+    }
+    if st.len > max_bytes {
+        return .Err("fixtures file '${path}' exceeds ${max_bytes} byte limit")
+    }
+    let buf = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.new()
+    while buf.len() <= max_bytes {
+        chunk.clear()
+        let n = std.sys.Fs.read_some(fd, mut chunk) catch {
+            _ => return .Err("failed to read fixtures file '${path}'"),
+        }
+        if n == 0u64 { break }
+        buf.push_bytes(chunk.view_of())
+    }
+    if buf.len() > max_bytes {
+        return .Err("fixtures file '${path}' exceeds ${max_bytes} byte limit")
+    }
+    let text = std.text.from_utf8_slice(buf.view_of()) catch {
+        _ => return .Err("fixtures file '${path}' is not valid UTF-8"),
+    }
+    .Ok(move text)
+}
+
+pub fn load_fixtures_from_path(mut db: bsqlite.Database, raw_path: str) -> Result<FixtureSummary, str> needs { std.sys.Fs, std.sys.Clock } {
+    if raw_path.trim().is_empty() {
+        return load_fixtures_json(mut db, default_fixtures_json())
+    }
+    let path = match validate_safe_dir_path(raw_path) {
+        .Ok(p) => move p,
+        .Err(e) => return .Err(e),
+    }
+    let lst = std.sys.Fs.lstat(path) catch {
+        _ => return .Err("cannot inspect fixtures file '${path}'"),
+    }
+    if lst.kind is .Symlink {
+        return .Err("refusing symlink fixtures path '${path}'")
+    }
+    if !(lst.kind is .File) {
+        return .Err("fixtures path '${path}' is not a regular file")
+    }
+    if lst.len > MAX_FIXTURE_BYTES {
+        return .Err("fixtures file '${path}' exceeds ${MAX_FIXTURE_BYTES} byte limit")
+    }
+    let text = match read_bounded_file(path, MAX_FIXTURE_BYTES) {
+        .Ok(t) => move t,
+        .Err(e) => return .Err(e),
+    }
+    load_fixtures_json(mut db, text)
+}
+
+fn should_skip_watch_entry(name: str) -> bool {
+    name == ".git"
+        || name == "target"
+        || name == ".pytest_cache"
+        || name == "transfusion"
+        || name.ends_with(".db")
+        || name.ends_with(".db-wal")
+        || name.ends_with(".db-shm")
+}
+
+/// Bounded iterative stat walk for `transfusion dev --watch`.
+pub fn collect_watch_snapshot(raw_root: str) -> Result<WatchSnapshot, str> needs { std.sys.Fs } {
+    let root = match validate_safe_dir_path(if raw_root.trim().is_empty() { "." } else { raw_root }) {
+        .Ok(r) => move r,
+        .Err(e) => return .Err(e),
+    }
+    let root_st = std.sys.Fs.lstat(root) catch {
+        _ => return .Err("watch path '${root}' does not exist"),
+    }
+    if root_st.kind is .Symlink {
+        return .Err("refusing symlink watch path '${root}'")
+    }
+    if root_st.kind is .File {
+        return .Ok(WatchSnapshot { file_count: 1u64, total_bytes: root_st.len, max_mtime_ns: root_st.modified.ns })
+    }
+    if !(root_st.kind is .Dir) {
+        return .Err("watch path '${root}' must be a file or directory")
+    }
+    let stack = Vec.new<(str, u64)>()
+    stack.push((root, 0u64))
+    let count: u64 = 0u64
+    let dirs_seen: u64 = 0u64
+    let entries_seen: u64 = 0u64
+    let bytes: u64 = 0u64
+    let max_mtime: i64 = 0i64
+    while !stack.is_empty() && count < MAX_WATCH_FILES && dirs_seen < MAX_WATCH_DIRS && entries_seen < MAX_WATCH_ENTRIES {
+        let (dir, depth) = stack.pop() catch { _ => break }
+        dirs_seen += 1u64
+        let entries = std.sys.Fs.list(dir) catch { _ => continue }
+        for i: u64 in 0..entries.len() {
+            if count >= MAX_WATCH_FILES || entries_seen >= MAX_WATCH_ENTRIES { break }
+            entries_seen += 1u64
+            let ent = entries[i].clone()
+            if should_skip_watch_entry(ent.name) { continue }
+            let full = join_path(dir, ent.name)
+            match ent.kind {
+                .Dir => if depth < MAX_WATCH_DEPTH && dirs_seen + stack.len() < MAX_WATCH_DIRS {
+                    stack.push((move full, depth + 1u64))
+                },
+                .File => {
+                    if (try std.sys.Fs.lstat(full)) is .Ok(st) {
+                        if st.kind is .File {
+                            count += 1u64
+                            bytes += st.len
+                            if st.modified.ns > max_mtime { max_mtime = st.modified.ns }
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+    .Ok(WatchSnapshot { file_count: count, total_bytes: bytes, max_mtime_ns: max_mtime })
+}
+
+pub fn watch_snapshot_changed(a: WatchSnapshot, b: WatchSnapshot) -> bool {
+    a.file_count != b.file_count || a.total_bytes != b.total_bytes || a.max_mtime_ns != b.max_mtime_ns
+}
+
+pub fn watch_snapshot_json(path: str, s: WatchSnapshot) -> str {
+    "{\"watch\":${json_quote(path)},\"file_count\":${s.file_count},\"total_bytes\":${s.total_bytes},\"max_mtime_ns\":${s.max_mtime_ns},\"auto_restart\":false}"
+}
+
+/// Pure offline TypeScript fetch client covering REST CRUD, Idempotency-Key, dry_run, and /graphql.
+pub fn sdk_ts() -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("// Generated by transfusion sdk ts (v${VERSION}). Zero dependencies; uses standard fetch.\n\n")
+    out.push_str("export type ItemStatus = \"open\" | \"in_progress\" | \"done\";\n\n")
+    out.push_str("export interface Project {\n  id: number;\n  name: string;\n  slug: string;\n  description: string;\n  created_at: number;\n  updated_at: number;\n}\n\n")
+    out.push_str("export interface CreateProjectInput {\n  name: string;\n  slug: string;\n  description?: string;\n}\n\n")
+    out.push_str("export interface PatchProjectInput {\n  name?: string;\n  description?: string;\n}\n\n")
+    out.push_str("export interface Item {\n  id: number;\n  title: string;\n  status: ItemStatus;\n  priority: number;\n  notes: string;\n  project_id: number | null;\n  created_at: number;\n  updated_at: number;\n}\n\n")
+    out.push_str("export interface CreateItemInput {\n  title: string;\n  status?: ItemStatus;\n  priority?: number;\n  notes?: string;\n  project_id?: number;\n}\n\n")
+    out.push_str("export interface PatchItemInput {\n  title?: string;\n  status?: ItemStatus;\n  priority?: number;\n  notes?: string;\n  project_id?: number;\n}\n\n")
+    out.push_str("export interface ItemFilter {\n  status?: ItemStatus;\n  priority?: number;\n  project_id?: number;\n  limit?: number;\n  offset?: number;\n  sort?: string;\n  dry_run?: boolean;\n}\n\n")
+    out.push_str("export interface ProjectListResponse {\n  projects: Project[];\n  count: number;\n  limit: number;\n  offset: number;\n}\n\n")
+    out.push_str("export interface ItemListResponse {\n  items: Item[];\n  count: number;\n  limit: number;\n  offset: number;\n  query_spec?: Record<string, unknown>;\n}\n\n")
+    out.push_str("export interface DeleteResult {\n  deleted: boolean;\n  id: number;\n}\n\n")
+    out.push_str("export interface DryRunResult {\n  dry_run: true;\n  action?: string;\n  [key: string]: unknown;\n}\n\n")
+    out.push_str("export interface ApiErrorBody {\n  error: {\n    code: string;\n    message: string;\n    hint: string;\n    retryable: boolean;\n    request_id: string;\n  };\n}\n\n")
+    out.push_str("export interface RequestOptions {\n  idempotencyKey?: string;\n  dryRun?: boolean;\n  signal?: AbortSignal;\n}\n\n")
+    out.push_str("export interface GraphqlResponse<T> {\n  data?: T;\n  errors?: Array<{ message: string; path?: Array<string | number> }>;\n}\n\n")
+    out.push_str("export interface TransfusionClientOptions {\n  baseUrl: string;\n  token?: string;\n  fetch?: typeof fetch;\n}\n\n")
+    out.push_str("export class TransfusionError extends Error {\n  readonly status: number;\n  readonly code: string;\n  readonly hint: string;\n  readonly retryable: boolean;\n  readonly requestId: string;\n\n  constructor(status: number, body: Partial<ApiErrorBody> | null, fallback: string) {\n    const err = body?.error;\n    super(err?.message ?? fallback);\n    this.name = \"TransfusionError\";\n    this.status = status;\n    this.code = err?.code ?? \"http_error\";\n    this.hint = err?.hint ?? \"\";\n    this.retryable = err?.retryable ?? status >= 500;\n    this.requestId = err?.request_id ?? \"\";\n  }\n}\n\n")
+    out.push_str("function buildQuery(params?: Record<string, string | number | boolean | undefined>): string {\n  if (!params) return \"\";\n  const qs = new URLSearchParams();\n  for (const [key, value] of Object.entries(params)) {\n    if (value !== undefined) qs.set(key, String(value));\n  }\n  const text = qs.toString();\n  return text ? \"?\" + text : \"\";\n}\n\n")
+    out.push_str("export class TransfusionClient {\n  private readonly baseUrl: string;\n  private readonly token?: string;\n  private readonly fetchFn: typeof fetch;\n\n  constructor(options: TransfusionClientOptions) {\n    this.baseUrl = options.baseUrl.replace(/\\/+$/, \"\");\n    this.token = options.token;\n    this.fetchFn = options.fetch ?? fetch;\n  }\n\n")
+    out.push_str("  private async request<T>(method: string, path: string, body?: unknown, opts?: RequestOptions): Promise<T> {\n    const headers: Record<string, string> = {};\n    if (this.token) headers[\"Authorization\"] = \"Bearer \" + this.token;\n    if (body !== undefined) headers[\"Content-Type\"] = \"application/json\";\n    if (opts?.idempotencyKey) headers[\"Idempotency-Key\"] = opts.idempotencyKey;\n    if (opts?.dryRun) headers[\"X-Transfusion-Dry-Run\"] = \"1\";\n    const res = await this.fetchFn(this.baseUrl + path, {\n      method,\n      headers,\n      body: body !== undefined ? JSON.stringify(body) : undefined,\n      signal: opts?.signal,\n    });\n    const text = await res.text();\n    let parsed: unknown = null;\n    if (text) {\n      try {\n        parsed = JSON.parse(text);\n      } catch {\n        parsed = null;\n      }\n    }\n    if (!res.ok) {\n      throw new TransfusionError(res.status, parsed as Partial<ApiErrorBody> | null, res.statusText || \"request failed\");\n    }\n    return parsed as T;\n  }\n\n")
+    out.push_str("  health(opts?: RequestOptions): Promise<Record<string, unknown>> {\n    return this.request(\"GET\", \"/health\", undefined, opts);\n  }\n\n  ready(opts?: RequestOptions): Promise<Record<string, unknown>> {\n    return this.request(\"GET\", \"/ready\", undefined, opts);\n  }\n\n")
+    out.push_str("  listProjects(params?: { limit?: number; offset?: number; sort?: string; dry_run?: boolean }, opts?: RequestOptions): Promise<ProjectListResponse> {\n    return this.request(\"GET\", \"/api/v1/projects\" + buildQuery(params), undefined, opts);\n  }\n\n  getProject(id: number, opts?: RequestOptions): Promise<Project> {\n    return this.request(\"GET\", \"/api/v1/projects/\" + id, undefined, opts);\n  }\n\n  createProject(input: CreateProjectInput, opts?: RequestOptions): Promise<Project | DryRunResult> {\n    return this.request(\"POST\", \"/api/v1/projects\", input, opts);\n  }\n\n  updateProject(id: number, input: PatchProjectInput, opts?: RequestOptions): Promise<Project | DryRunResult> {\n    return this.request(\"PATCH\", \"/api/v1/projects/\" + id, input, opts);\n  }\n\n  deleteProject(id: number, opts?: RequestOptions): Promise<DeleteResult | DryRunResult> {\n    return this.request(\"DELETE\", \"/api/v1/projects/\" + id, undefined, opts);\n  }\n\n")
+    out.push_str("  listItems(filter?: ItemFilter, opts?: RequestOptions): Promise<ItemListResponse> {\n    const params: Record<string, string | number | boolean | undefined> = {};\n    if (filter?.status !== undefined) params[\"status__eq\"] = filter.status;\n    if (filter?.priority !== undefined) params[\"priority__eq\"] = filter.priority;\n    if (filter?.project_id !== undefined) params[\"project_id__eq\"] = filter.project_id;\n    if (filter?.limit !== undefined) params[\"limit\"] = filter.limit;\n    if (filter?.offset !== undefined) params[\"offset\"] = filter.offset;\n    if (filter?.sort !== undefined) params[\"sort\"] = filter.sort;\n    if (filter?.dry_run !== undefined) params[\"dry_run\"] = filter.dry_run;\n    return this.request(\"GET\", \"/api/v1/items\" + buildQuery(params), undefined, opts);\n  }\n\n  getItem(id: number, opts?: RequestOptions): Promise<Item> {\n    return this.request(\"GET\", \"/api/v1/items/\" + id, undefined, opts);\n  }\n\n  createItem(input: CreateItemInput, opts?: RequestOptions): Promise<Item | DryRunResult> {\n    return this.request(\"POST\", \"/api/v1/items\", input, opts);\n  }\n\n  updateItem(id: number, input: PatchItemInput, opts?: RequestOptions): Promise<Item | DryRunResult> {\n    return this.request(\"PATCH\", \"/api/v1/items/\" + id, input, opts);\n  }\n\n  deleteItem(id: number, opts?: RequestOptions): Promise<DeleteResult | DryRunResult> {\n    return this.request(\"DELETE\", \"/api/v1/items/\" + id, undefined, opts);\n  }\n\n")
+    out.push_str("  graphql<T = Record<string, unknown>>(\n    query: string,\n    variables?: Record<string, unknown>,\n    operationName?: string,\n    opts?: RequestOptions,\n  ): Promise<GraphqlResponse<T>> {\n    const payload: Record<string, unknown> = { query };\n    if (variables !== undefined) payload.variables = variables;\n    if (operationName !== undefined) payload.operationName = operationName;\n    return this.request(\"POST\", \"/graphql\", payload, opts);\n  }\n}\n")
+    out.to_str() ?? ""
+}

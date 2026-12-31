@@ -1,4 +1,4 @@
-/// Transfusion CLI entrypoint: serve, migrate, check, routes, schema, createsuperuser, jobs, mcp --stdio, doctor.
+/// Transfusion CLI entrypoint: serve, dev, migrate, check, config, new, scaffold, fixtures, routes, schema, sdk, createsuperuser, jobs, mcp --stdio, doctor.
 namespace transfusion
 
 const MAX_STDIO_LINE_BYTES: u64 = 1048576u64
@@ -6,10 +6,17 @@ const MAX_STDIO_LINE_BYTES: u64 = 1048576u64
 struct CliFlags {
     pub stdio: bool
     pub port_set: bool
+    pub to_stdout: bool
+    pub check_once: bool
     pub username: str
     pub password: str
     pub role: str
     pub subcmd: str
+    pub arg2: str
+    pub fields: str
+    pub out_dir: str
+    pub file: str
+    pub watch_path: str
 }
 
 fn collect_args() -> Vec<str> needs { std.sys.Env } {
@@ -34,7 +41,21 @@ fn println_out(s: str) needs { std.sys.Stdio } {
 }
 
 fn apply_cli_overrides(mut cfg: TransfusionConfig, args: [str]) -> Result<CliFlags, str> {
-    let flags = CliFlags { stdio: false, port_set: false, username: "", password: "", role: "admin", subcmd: "" }
+    let flags = CliFlags {
+        stdio: false,
+        port_set: false,
+        to_stdout: false,
+        check_once: false,
+        username: "",
+        password: "",
+        role: "admin",
+        subcmd: "",
+        arg2: "",
+        fields: "",
+        out_dir: ".",
+        file: "",
+        watch_path: ".",
+    }
     let i: u64 = 1u64
     while i < args.len() {
         let a = args[i]
@@ -44,9 +65,18 @@ fn apply_cli_overrides(mut cfg: TransfusionConfig, args: [str]) -> Result<CliFla
         } else if a == "--stdio" {
             flags.stdio = true
             i += 1u64
+        } else if a == "--stdout" {
+            flags.to_stdout = true
+            i += 1u64
+        } else if a == "--check-once" {
+            flags.check_once = true
+            i += 1u64
         } else if a == "--host" {
             if i + 1u64 >= args.len() { return .Err("--host requires a value") }
-            cfg.host = args[i + 1u64].clone()
+            match (try validate_host_cfg(args[i + 1u64])) {
+                .Ok(h) => cfg.host = move h,
+                .Err(err) => return .Err(format_config_error(err)),
+            }
             i += 2u64
         } else if a == "--port" {
             if i + 1u64 >= args.len() { return .Err("--port requires a value") }
@@ -57,19 +87,31 @@ fn apply_cli_overrides(mut cfg: TransfusionConfig, args: [str]) -> Result<CliFla
             i += 2u64
         } else if a == "--aof" {
             if i + 1u64 >= args.len() { return .Err("--aof requires a value") }
+            if (try reject_ctl_cfg(args[i + 1u64], "redis_aof_path")) is .Err(err) {
+                return .Err(format_config_error(err))
+            }
             cfg.redis_aof_path = args[i + 1u64].clone()
             i += 2u64
         } else if a == "--db" {
             if i + 1u64 >= args.len() { return .Err("--db requires a value") }
+            if (try reject_ctl_cfg(args[i + 1u64], "db_path")) is .Err(err) {
+                return .Err(format_config_error(err))
+            }
             cfg.db_path = args[i + 1u64].clone()
             i += 2u64
         } else if a == "--tls-cert" {
             if i + 1u64 >= args.len() { return .Err("--tls-cert requires a value") }
+            if (try reject_ctl_cfg(args[i + 1u64], "tls_cert")) is .Err(err) {
+                return .Err(format_config_error(err))
+            }
             cfg.tls_cert = args[i + 1u64].clone()
             cfg.cookie_secure = true
             i += 2u64
         } else if a == "--tls-key" {
             if i + 1u64 >= args.len() { return .Err("--tls-key requires a value") }
+            if (try reject_ctl_cfg(args[i + 1u64], "tls_key")) is .Err(err) {
+                return .Err(format_config_error(err))
+            }
             cfg.tls_key = args[i + 1u64].clone()
             cfg.cookie_secure = true
             i += 2u64
@@ -85,9 +127,30 @@ fn apply_cli_overrides(mut cfg: TransfusionConfig, args: [str]) -> Result<CliFla
             if i + 1u64 >= args.len() { return .Err("--role requires a value") }
             flags.role = args[i + 1u64].clone()
             i += 2u64
+        } else if a == "--fields" {
+            if i + 1u64 >= args.len() { return .Err("--fields requires a value") }
+            flags.fields = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--out" {
+            if i + 1u64 >= args.len() { return .Err("--out requires a value") }
+            flags.out_dir = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--file" {
+            if i + 1u64 >= args.len() { return .Err("--file requires a value") }
+            flags.file = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--watch" {
+            if i + 1u64 >= args.len() { return .Err("--watch requires a value") }
+            flags.watch_path = args[i + 1u64].clone()
+            i += 2u64
         } else if !a.starts_with("-") && flags.subcmd.is_empty() {
             flags.subcmd = a.clone()
             i += 1u64
+        } else if !a.starts_with("-") && flags.arg2.is_empty() {
+            flags.arg2 = a.clone()
+            i += 1u64
+        } else if !a.starts_with("-") {
+            return .Err("unexpected argument: ${a}")
         } else {
             return .Err("unknown flag: ${a}")
         }
@@ -95,7 +158,7 @@ fn apply_cli_overrides(mut cfg: TransfusionConfig, args: [str]) -> Result<CliFla
     .Ok(move flags)
 }
 
-fn find_byte(bs: [u8], target: u8) -> Option<u64> {
+pub fn find_byte(bs: [u8], target: u8) -> Option<u64> {
     for i: u64 in 0..bs.len() {
         if bs[i] == target { return .Some(i) }
     }
@@ -158,12 +221,91 @@ fn run_mcp_stdio(mut db: bsqlite.Database) needs { std.sys.Fs, std.sys.Clock, st
 }
 
 fn usage() -> str {
-    "transfusion ${VERSION} (Transfusion) — agent-first batteries-included backend in Blood\n\nCommands:\n  serve [--host H] [--port P] [--db PATH] [--dev] [--tls-cert CERT --tls-key KEY]\n  redis-serve [--host H] [--port P] [--aof PATH]\n  migrate [--db PATH]\n  check [--db PATH]\n  createsuperuser --username U [--password P] [--role admin|user|agent] [--db PATH]\n  jobs list|run [--db PATH]\n  routes\n  schema graphql|openapi|json|agent\n  mcp --stdio [--db PATH]\n  doctor\n"
+    "transfusion ${VERSION} (Transfusion) - agent-first batteries-included backend in Blood\n\nCommands:\n  serve [--host H] [--port P] [--db PATH] [--dev] [--tls-cert CERT --tls-key KEY]\n  dev [--host H] [--port P] [--db PATH] [--watch PATH] [--check-once]\n  redis-serve [--host H] [--port P] [--aof PATH]\n  new <dir>\n  scaffold model <name> [--fields f1:type,f2:type] [--out DIR] [--stdout]\n  config check\n  migrate [--db PATH]\n  check [--db PATH]\n  fixtures load [--db PATH] [--file PATH]\n  createsuperuser --username U [--password P] [--role admin|user|agent] [--db PATH]\n  jobs list|run [--db PATH]\n  routes\n  schema graphql|openapi|json|agent\n  sdk ts\n  mcp --stdio [--db PATH]\n  doctor\n"
 }
 
 fn fail_exit(msg: str) needs { std.sys.Stdio, std.sys.Process } {
     std.sys.Stdio.eprintln("error: ${msg}")
     std.sys.Process.exit(1u8)
+}
+
+fn run_serve(move cfg: TransfusionConfig) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process, std.os.Libc } {
+    if cfg.require_auth && cfg.api_key.is_empty() {
+        fail_exit("TRANSFUSION_API_KEY is required when require_auth=true (pass --dev for local unauthenticated mode)")
+    }
+    if !cfg.require_auth {
+        std.sys.Stdio.eprintln("warning: auth disabled (--dev / require_auth=false)")
+        if cfg.host != "127.0.0.1" && cfg.host != "localhost" {
+            std.sys.Stdio.eprintln("warning: --dev bound to non-loopback host ${cfg.host}")
+        }
+    }
+    if !cfg.cookie_secure && cfg.host != "127.0.0.1" && cfg.host != "localhost" {
+        std.sys.Stdio.eprintln("warning: cookie_secure=false on non-loopback host ${cfg.host}; enable behind TLS")
+    }
+    if detect_db_kind(cfg.database_url) is .Postgres {
+        std.sys.Stdio.eprintln("warning: postgres driver is compile-verified only; serve uses SQLite at ${cfg.db_path}")
+    }
+    let addr = parse_ipv4(cfg.host) catch {
+        _ => {
+            fail_exit("invalid IPv4 host '${cfg.host}'")
+            return
+        },
+    }
+    let use_tls = !cfg.tls_cert.is_empty() || !cfg.tls_key.is_empty()
+    if use_tls && (cfg.tls_cert.is_empty() || cfg.tls_key.is_empty()) {
+        fail_exit("both --tls-cert and --tls-key are required for TLS")
+    }
+    match (try open_db(cfg.db_path)) {
+        .Ok(db) => {
+            if (try migrate(mut db)) is .Err(_) {
+                bsqlite.Database.close(move db)
+                fail_exit("migration failed")
+                return
+            }
+            ensure_default_jobs(mut db)
+            let listener = match (try http.listen_on(addr, cfg.port)) {
+                .Ok(fd) => fd,
+                .Err(_) => {
+                    bsqlite.Database.close(move db)
+                    fail_exit("failed to bind ${cfg.host}:${cfg.port}")
+                    return
+                },
+            }
+            defer std.sys.Net.close_quiet(move listener)
+            let actual_port = std.sys.Net.local_port(listener) catch { _ => cfg.port }
+            let app = TransfusionApp.new(move db, move cfg) catch {
+                _ => {
+                    fail_exit("failed to initialize rate limiter or cache")
+                    return
+                },
+            }
+            defer TransfusionApp.close(move app)
+            if use_tls {
+                std.sys.Stdio.eprintln("warning: pkg/tls is unaudited; use Caddy/nginx for production TLS")
+                std.sys.Stdio.eprintln("transfusion ${VERSION} listening on https://${app.cfg.host}:${actual_port} (db=${app.cfg.db_path})")
+                try {
+                    serve_transfusion_tls(listener, mut app, app.cfg.tls_cert.clone(), app.cfg.tls_key.clone(), 1048576u64)?
+                } catch {
+                    std.sys.IoError { .. } => fail_exit("TLS I/O error reading cert/key PEM files"),
+                    tls.ServerConfigError.BadChain { fault, depth } => fail_exit("TLS certificate chain rejected at depth ${depth}: ${std.text.show(fault)}"),
+                    tls.ServerConfigError.EmptyChain => fail_exit("TLS certificate chain is empty"),
+                    tls.ServerConfigError.ChainTooLarge => fail_exit("TLS certificate chain is too large"),
+                    tls.ServerConfigError.BadPem => fail_exit("TLS certificate or key is invalid PEM"),
+                    tls.ServerConfigError.EncryptedKey => fail_exit("TLS private key is encrypted (passphrase keys not supported)"),
+                    tls.ServerConfigError.UnsupportedKey => fail_exit("TLS private key algorithm is unsupported"),
+                    tls.ServerConfigError.KeyMismatch => fail_exit("TLS private key does not match leaf certificate"),
+                    tls.ServerConfigError.BadFallback => fail_exit("TLS fallback identity index is invalid"),
+                    tls.ServerConfigError.BadName => fail_exit("TLS identity name or ALPN entry is invalid"),
+                }
+            } else {
+                std.sys.Stdio.eprintln("transfusion ${VERSION} listening on http://${app.cfg.host}:${actual_port} (db=${app.cfg.db_path})")
+                if (try serve_transfusion(listener, mut app, 1048576u64)) is .Err(_) {
+                    fail_exit("HTTP server failed")
+                }
+            }
+        },
+        .Err(_) => fail_exit("could not open database ${cfg.db_path}"),
+    }
 }
 
 pub fn main() {
@@ -178,7 +320,7 @@ pub fn main() {
             let _ = try std.sys.Stdio.write_out(usage())
             return
         }
-        // Schema export is a pure offline command; no DB, secrets or settings required.
+        // Offline generators need no DB, secrets, or local transfusion.toml.
         if cmd == "schema" {
             if args.len() != 2u64 {
                 fail_exit("use: transfusion schema graphql|openapi|json|agent")
@@ -197,9 +339,73 @@ pub fn main() {
             let _ = try std.sys.Stdio.write_out(output)
             return
         }
+        if cmd == "sdk" {
+            if args.len() != 2u64 || args[1] != "ts" {
+                fail_exit("use: transfusion sdk ts")
+                return
+            }
+            let _ = try std.sys.Stdio.write_out(sdk_ts())
+            return
+        }
+        if cmd == "new" {
+            if args.len() != 2u64 || args[1].starts_with("-") {
+                fail_exit("use: transfusion new <dir>")
+                return
+            }
+            match new_app(args[1]) {
+                .Ok(msg) => println_out(msg),
+                .Err(msg) => fail_exit(msg),
+            }
+            return
+        }
+        if cmd == "scaffold" {
+            let s_sub = ""
+            let s_name = ""
+            let s_fields = ""
+            let s_out = "."
+            let s_stdout = false
+            let i: u64 = 1u64
+            while i < args.len() {
+                let a = args[i]
+                if a == "--stdout" {
+                    s_stdout = true
+                    i += 1u64
+                } else if a == "--fields" {
+                    if i + 1u64 >= args.len() { fail_exit("--fields requires a value"); return }
+                    s_fields = args[i + 1u64].clone()
+                    i += 2u64
+                } else if a == "--out" {
+                    if i + 1u64 >= args.len() { fail_exit("--out requires a value"); return }
+                    s_out = args[i + 1u64].clone()
+                    i += 2u64
+                } else if !a.starts_with("-") && s_sub.is_empty() {
+                    s_sub = a.clone()
+                    i += 1u64
+                } else if !a.starts_with("-") && s_name.is_empty() {
+                    s_name = a.clone()
+                    i += 1u64
+                } else {
+                    fail_exit("unexpected argument for scaffold: ${a}")
+                    return
+                }
+            }
+            if s_sub != "model" || s_name.is_empty() {
+                fail_exit("use: transfusion scaffold model <name> [--fields f1:type,f2:type] [--out DIR] [--stdout]")
+                return
+            }
+            match scaffold_model(s_name, s_fields, s_out, s_stdout) {
+                .Ok(out) => if s_stdout {
+                    let _ = try std.sys.Stdio.write_out(out)
+                } else {
+                    println_out(out)
+                },
+                .Err(msg) => fail_exit(msg),
+            }
+            return
+        }
         let cfg = load_config() catch {
-            _ => {
-                fail_exit("failed to load configuration (check transfusion.toml / .env / TRANSFUSION_*)")
+            err => {
+                fail_exit(format_config_error(err))
                 return
             },
         }
@@ -210,8 +416,62 @@ pub fn main() {
                 return
             },
         }
+        let takes_one_sub = cmd == "config" || cmd == "fixtures" || cmd == "jobs"
+        if takes_one_sub {
+            if !flags.arg2.is_empty() {
+                fail_exit("unexpected argument for ${cmd}: ${flags.arg2}")
+                return
+            }
+        } else if !flags.subcmd.is_empty() {
+            fail_exit("unexpected argument for ${cmd}: ${flags.subcmd}")
+            return
+        }
 
         match cmd {
+            "config" => {
+                if flags.subcmd != "check" {
+                    fail_exit("use: transfusion config check")
+                    return
+                }
+                if (try validate_host_cfg(cfg.host)) is .Err(err) {
+                    fail_exit(format_config_error(err))
+                    return
+                }
+                if (try parse_ipv4(cfg.host)) is .Err(_) {
+                    fail_exit("invalid IPv4 host '${cfg.host}'")
+                    return
+                }
+                if (try reject_ctl_cfg(cfg.db_path, "db_path")) is .Err(err) {
+                    fail_exit(format_config_error(err))
+                    return
+                }
+                if (try reject_ctl_cfg(cfg.cors_origins, "cors_origins")) is .Err(err) {
+                    fail_exit(format_config_error(err))
+                    return
+                }
+                if (try reject_ctl_cfg(cfg.tls_cert, "tls_cert")) is .Err(err) {
+                    fail_exit(format_config_error(err))
+                    return
+                }
+                if (try reject_ctl_cfg(cfg.tls_key, "tls_key")) is .Err(err) {
+                    fail_exit(format_config_error(err))
+                    return
+                }
+                if (try reject_ctl_cfg(cfg.redis_aof_path, "redis_aof_path")) is .Err(err) {
+                    fail_exit(format_config_error(err))
+                    return
+                }
+                let tls_any = !cfg.tls_cert.is_empty() || !cfg.tls_key.is_empty()
+                if tls_any && (cfg.tls_cert.is_empty() || cfg.tls_key.is_empty()) {
+                    fail_exit("both --tls-cert and --tls-key are required when TLS is configured")
+                    return
+                }
+                if cfg.require_auth && cfg.api_key.is_empty() {
+                    fail_exit("TRANSFUSION_API_KEY is required when require_auth=true (pass --dev for local unauthenticated mode)")
+                    return
+                }
+                println_out("config: ok (host=${cfg.host}:${cfg.port}, db=${cfg.db_path}, auth=${if cfg.require_auth { "on" } else { "off" }})")
+            },
             "routes" => {
                 let _ = try std.sys.Stdio.write_out(routes_table())
             },
@@ -393,31 +653,10 @@ pub fn main() {
                     .Err(_) => fail_exit("could not open database ${cfg.db_path}"),
                 }
             },
-            "serve" => {
-                if cfg.require_auth && cfg.api_key.is_empty() {
-                    fail_exit("TRANSFUSION_API_KEY is required when require_auth=true (pass --dev for local unauthenticated mode)")
-                }
-                if !cfg.require_auth {
-                    std.sys.Stdio.eprintln("warning: auth disabled (--dev / require_auth=false)")
-                    if cfg.host != "127.0.0.1" && cfg.host != "localhost" {
-                        std.sys.Stdio.eprintln("warning: --dev bound to non-loopback host ${cfg.host}")
-                    }
-                }
-                if !cfg.cookie_secure && cfg.host != "127.0.0.1" && cfg.host != "localhost" {
-                    std.sys.Stdio.eprintln("warning: cookie_secure=false on non-loopback host ${cfg.host}; enable behind TLS")
-                }
-                if detect_db_kind(cfg.database_url) is .Postgres {
-                    std.sys.Stdio.eprintln("warning: postgres driver is compile-verified only; serve uses SQLite at ${cfg.db_path}")
-                }
-                let addr = parse_ipv4(cfg.host) catch {
-                    _ => {
-                        fail_exit("invalid IPv4 host '${cfg.host}'")
-                        return
-                    },
-                }
-                let use_tls = !cfg.tls_cert.is_empty() || !cfg.tls_key.is_empty()
-                if use_tls && (cfg.tls_cert.is_empty() || cfg.tls_key.is_empty()) {
-                    fail_exit("both --tls-cert and --tls-key are required for TLS")
+            "fixtures" => {
+                if flags.subcmd != "load" {
+                    fail_exit("use: transfusion fixtures load [--db PATH] [--file PATH]")
+                    return
                 }
                 match (try open_db(cfg.db_path)) {
                     .Ok(db) => {
@@ -427,49 +666,34 @@ pub fn main() {
                             return
                         }
                         ensure_default_jobs(mut db)
-                        let listener = match (try http.listen_on(addr, cfg.port)) {
-                            .Ok(fd) => fd,
-                            .Err(_) => {
-                                bsqlite.Database.close(move db)
-                                fail_exit("failed to bind ${cfg.host}:${cfg.port}")
-                                return
-                            },
-                        }
-                        defer std.sys.Net.close_quiet(move listener)
-                        let actual_port = std.sys.Net.local_port(listener) catch { _ => cfg.port }
-                        let app = TransfusionApp.new(move db, move cfg) catch {
-                            _ => {
-                                fail_exit("failed to initialize rate limiter or cache")
-                                return
-                            },
-                        }
-                        defer TransfusionApp.close(move app)
-                        if use_tls {
-                            std.sys.Stdio.eprintln("warning: pkg/tls is unaudited; use Caddy/nginx for production TLS")
-                            std.sys.Stdio.eprintln("transfusion ${VERSION} listening on https://${app.cfg.host}:${actual_port} (db=${app.cfg.db_path})")
-                            try {
-                                serve_transfusion_tls(listener, mut app, app.cfg.tls_cert.clone(), app.cfg.tls_key.clone(), 1048576u64)?
-                            } catch {
-                                std.sys.IoError { .. } => fail_exit("TLS I/O error reading cert/key PEM files"),
-                                tls.ServerConfigError.BadChain { fault, depth } => fail_exit("TLS certificate chain rejected at depth ${depth}: ${std.text.show(fault)}"),
-                                tls.ServerConfigError.EmptyChain => fail_exit("TLS certificate chain is empty"),
-                                tls.ServerConfigError.ChainTooLarge => fail_exit("TLS certificate chain is too large"),
-                                tls.ServerConfigError.BadPem => fail_exit("TLS certificate or key is invalid PEM"),
-                                tls.ServerConfigError.EncryptedKey => fail_exit("TLS private key is encrypted (passphrase keys not supported)"),
-                                tls.ServerConfigError.UnsupportedKey => fail_exit("TLS private key algorithm is unsupported"),
-                                tls.ServerConfigError.KeyMismatch => fail_exit("TLS private key does not match leaf certificate"),
-                                tls.ServerConfigError.BadFallback => fail_exit("TLS fallback identity index is invalid"),
-                                tls.ServerConfigError.BadName => fail_exit("TLS identity name or ALPN entry is invalid"),
-                            }
-                        } else {
-                            std.sys.Stdio.eprintln("transfusion ${VERSION} listening on http://${app.cfg.host}:${actual_port} (db=${app.cfg.db_path})")
-                            if (try serve_transfusion(listener, mut app, 1048576u64)) is .Err(_) {
-                                fail_exit("HTTP server failed")
-                            }
+                        let res = load_fixtures_from_path(mut db, flags.file)
+                        bsqlite.Database.close(move db)
+                        match res {
+                            .Ok(sum) => println_out(fixture_summary_json(sum)),
+                            .Err(msg) => fail_exit(msg),
                         }
                     },
                     .Err(_) => fail_exit("could not open database ${cfg.db_path}"),
                 }
+            },
+            "dev" => {
+                let snap = match collect_watch_snapshot(flags.watch_path) {
+                    .Ok(s) => move s,
+                    .Err(msg) => {
+                        fail_exit(msg)
+                        return
+                    },
+                }
+                if flags.check_once {
+                    println_out(watch_snapshot_json(flags.watch_path, snap))
+                    return
+                }
+                cfg.require_auth = false
+                std.sys.Stdio.eprintln("dev: watching ${flags.watch_path} (${snap.file_count} files indexed; auto-restart unavailable because Blood 0.0.28 std.sys.Process has no non-blocking child spawn)")
+                run_serve(move cfg)
+            },
+            "serve" => {
+                run_serve(move cfg)
             },
             _ => {
                 std.sys.Stdio.eprintln(usage())
