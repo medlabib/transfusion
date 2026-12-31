@@ -113,6 +113,21 @@ def test_cli_exit_codes_config_precedence_users_and_jobs():
         routes = subprocess.run([str(BIN), "routes"], cwd=tmp, env=env, capture_output=True, text=True, check=True)
         assert "/api/v1/projects" in routes.stdout and "/admin" in routes.stdout and "/mcp" in routes.stdout
 
+        # Schema export does not load config, touch the database, or require a server.
+        schema_env = clean_env(TRANSFUSION_PORT="invalid")
+        exports = {}
+        for fmt in ("graphql", "openapi", "json", "agent"):
+            result = subprocess.run([str(BIN), "schema", fmt], cwd=tmp, env=schema_env,
+                                    capture_output=True, text=True, check=True)
+            exports[fmt] = result.stdout
+        assert "type Query" in exports["graphql"]
+        assert "/graphql" in json.loads(exports["openapi"])["paths"]
+        assert "Project" in json.loads(exports["json"])["schemas"]
+        assert json.loads(exports["agent"])["protocols"]["graphql"] == "/graphql"
+        assert not list(Path(tmp).iterdir())
+        assert subprocess.run([str(BIN), "schema", "unknown"], cwd=tmp, env=env, capture_output=True).returncode != 0
+        assert subprocess.run([str(BIN), "schema", "graphql", "--unexpected"], cwd=tmp, env=env, capture_output=True).returncode != 0
+
         assert subprocess.run([str(BIN), "nope"], cwd=tmp, env=env, capture_output=True, text=True).returncode != 0
         assert subprocess.run([str(BIN), "routes", "--bogus"], cwd=tmp, env=env, capture_output=True, text=True).returncode != 0
         assert subprocess.run([str(BIN), "mcp", "--db", db], cwd=tmp, env=env, capture_output=True, text=True).returncode != 0
@@ -684,6 +699,9 @@ def test_graphql_read_only_schema_projection_and_security():
             assert req(base, "GET", "/graphql/schema")[0] == 401
             st, _, sdl = req(base, "GET", "/graphql/schema", headers=auth)
             assert st == 200 and "type Query" in sdl and "type Item" in sdl
+            offline = subprocess.run([str(BIN), "schema", "graphql"], cwd=tmp, env=env,
+                                     check=True, capture_output=True, text=True)
+            assert offline.stdout == sdl
             st, _, manifest = jreq(base, "GET", "/.well-known/agent.json")
             assert st == 200 and manifest["protocols"]["graphql"] == "/graphql"
             assert "transfusion_graphql" in manifest["libraries"]
@@ -710,6 +728,20 @@ def test_graphql_read_only_schema_projection_and_security():
             st, _, data = jreq(base, "POST", "/graphql",
                                {"query": "{ first: project(id: 1) { id } second: project(id: 999) { id } }"}, auth)
             assert st == 200 and data == {"data": {"first": {"id": 1}, "second": None}}
+
+            query = "query Find($id: Int!, $n: Int = 5) { project(id: $id) { name } items(limit: $n) { title } }"
+            st, _, data = jreq(base, "POST", "/graphql",
+                               {"query": query, "operationName": "Find", "variables": {"id": proj["id"]}}, auth)
+            assert st == 200 and data == {"data": {"project": {"name": "Castle"}, "items": [{"title": 'Task "A"'}]}}
+            st, _, data = jreq(base, "POST", "/graphql",
+                               {"query": "query List($n: Int){ items(limit: $n) { id } }"}, auth)
+            assert st == 200 and data == {"data": {"items": [{"id": item["id"]}]}}
+            for variables in ({}, {"id": 1, "n": 21}, {"id": "1"}, {"id": None}, {"id": 1, "unused": 2}):
+                st, _, data = jreq(base, "POST", "/graphql", {"query": query, "variables": variables}, auth)
+                assert st == 400 and "errors" in data
+            st, _, data = jreq(base, "POST", "/graphql",
+                               {"query": "query Find($id: Int) { project(id: $id){ id }}", "variables": {"id": 1}}, auth)
+            assert st == 400 and "errors" in data
 
             for query in (
                 "{ projects { password_hash } }", "{ items }", "{ item { title } }",

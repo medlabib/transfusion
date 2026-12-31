@@ -1,4 +1,4 @@
-/// Transfusion CLI entrypoint: serve, migrate, check, routes, createsuperuser, jobs, mcp --stdio, doctor.
+/// Transfusion CLI entrypoint: serve, migrate, check, routes, schema, createsuperuser, jobs, mcp --stdio, doctor.
 namespace transfusion
 
 const MAX_STDIO_LINE_BYTES: u64 = 1048576u64
@@ -158,7 +158,7 @@ fn run_mcp_stdio(mut db: bsqlite.Database) needs { std.sys.Fs, std.sys.Clock, st
 }
 
 fn usage() -> str {
-    "transfusion ${VERSION} (Transfusion) — agent-first batteries-included backend in Blood\n\nCommands:\n  serve [--host H] [--port P] [--db PATH] [--dev] [--tls-cert CERT --tls-key KEY]\n  redis-serve [--host H] [--port P] [--aof PATH]\n  migrate [--db PATH]\n  check [--db PATH]\n  createsuperuser --username U [--password P] [--role admin|user|agent] [--db PATH]\n  jobs list|run [--db PATH]\n  routes\n  mcp --stdio [--db PATH]\n  doctor\n"
+    "transfusion ${VERSION} (Transfusion) — agent-first batteries-included backend in Blood\n\nCommands:\n  serve [--host H] [--port P] [--db PATH] [--dev] [--tls-cert CERT --tls-key KEY]\n  redis-serve [--host H] [--port P] [--aof PATH]\n  migrate [--db PATH]\n  check [--db PATH]\n  createsuperuser --username U [--password P] [--role admin|user|agent] [--db PATH]\n  jobs list|run [--db PATH]\n  routes\n  schema graphql|openapi|json|agent\n  mcp --stdio [--db PATH]\n  doctor\n"
 }
 
 fn fail_exit(msg: str) needs { std.sys.Stdio, std.sys.Process } {
@@ -176,6 +176,25 @@ pub fn main() {
         let cmd = args[0].clone()
         if cmd == "help" || cmd == "--help" || cmd == "-h" {
             let _ = try std.sys.Stdio.write_out(usage())
+            return
+        }
+        // Schema export is a pure offline command; no DB, secrets or settings required.
+        if cmd == "schema" {
+            if args.len() != 2u64 {
+                fail_exit("use: transfusion schema graphql|openapi|json|agent")
+                return
+            }
+            let output = match args[1] {
+                "graphql" => graphql_schema(),
+                "openapi" => openapi_json(),
+                "json" => schemas_catalog_json(),
+                "agent" => agent_manifest_json(),
+                _ => {
+                    fail_exit("unknown schema format (use graphql, openapi, json or agent)")
+                    return
+                },
+            }
+            let _ = try std.sys.Stdio.write_out(output)
             return
         }
         let cfg = load_config() catch {
@@ -269,7 +288,8 @@ pub fn main() {
                 println_out("encryption:  ${if cfg.encryption_key.len() == 64u64 { "enabled (AES-256-GCM)" } else { "disabled" }}")
                 println_out("metrics:     ${if cfg.public_metrics { "public /metrics" } else { "auth-gated /metrics" }}")
                 println_out("tls:         ${tls_mode}")
-                println_out("libraries:   transfusion_schema, transfusion_crypto, transfusion_security, transfusion_redis, transfusion_obs")
+                println_out("libraries:   transfusion_schema, transfusion_crypto, transfusion_security, transfusion_redis, transfusion_obs, transfusion_graphql")
+                println_out("graphql:     experimental read-only (/graphql; schema graphql)")
                 println_out("query_spec:  ports/query_spec (ported via medlabib/bloodanything)")
             },
             "migrate" => {

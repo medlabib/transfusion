@@ -5,12 +5,28 @@ pub const MAX_QUERY_BYTES: u64 = 8192u64
 pub const MAX_FIELDS: u64 = 64u64
 pub const MAX_DEPTH: u64 = 6u64
 pub const MAX_ARGUMENTS: u64 = 8u64
+pub const MAX_VARIABLES: u64 = 16u64
 pub const MAX_PROJECTION_NODES: u64 = 4096u64
 pub const MAX_PROJECTION_BYTES: u64 = 1048576u64
 
 pub struct Argument {
     pub name: str
     pub value: i64
+    /// An omitted nullable variable does not provide an argument value.
+    pub present: bool = true
+    pub variable: str = ""
+    pub nullable_without_default: bool = false
+}
+
+pub struct VariableInput {
+    pub name: str
+    pub value: i64
+}
+
+struct Variable {
+    name: str
+    value: Option<i64>
+    nullable_without_default: bool
 }
 
 pub struct Field {
@@ -88,24 +104,75 @@ fn read_int(mut p: Parser) -> Option<i64> {
     .Some(n)
 }
 
-fn read_arguments(mut p: Parser) -> Result<Vec<Argument>, str> {
+fn read_variables(mut p: Parser, supplied: Vec<VariableInput>) -> Result<Vec<Variable>, str> {
+    let vars = Vec.new<Variable>()
+    if take(mut p, '(') {
+        while !take(mut p, ')') {
+            if vars.len() >= MAX_VARIABLES { return .Err("variable budget exceeded") }
+            if !take(mut p, '$') { return .Err("expected variable declaration") }
+            let .Some(name) = read_name(mut p) else { return .Err("expected variable name") }
+            for i: u64 in 0..vars.len() {
+                if vars[i].name == name { return .Err("duplicate variable declaration") }
+            }
+            if !take(mut p, ':') || (read_name(mut p) ?? "") != "Int" {
+                return .Err("only Int and Int! variable declarations are supported")
+            }
+            let required = take(mut p, '!')
+            let default_value: Option<i64> = if take(mut p, '=') {
+                let .Some(n) = read_int(mut p) else { return .Err("variable default must be an integer") }
+                .Some(n)
+            } else { .None }
+            let value = default_value
+            for i: u64 in 0..supplied.len() {
+                if supplied[i].name == name { value = .Some(supplied[i].value) }
+            }
+            if required && value is .None { return .Err("missing required variable: ${name}") }
+            vars.push(Variable { name: move name, value: value, nullable_without_default: !required && default_value is .None })
+        }
+        if vars.is_empty() { return .Err("empty variable list") }
+    }
+    for i: u64 in 0..supplied.len() {
+        let known = false
+        for j: u64 in 0..vars.len() {
+            if supplied[i].name == vars[j].name { known = true; break }
+        }
+        if !known { return .Err("undeclared supplied variable") }
+    }
+    .Ok(move vars)
+}
+
+fn read_arguments(mut p: Parser, vars: Vec<Variable>) -> Result<Vec<Argument>, str> {
     let args = Vec.new<Argument>()
     if !take(mut p, '(') { return .Ok(move args) }
     while !take(mut p, ')') {
         if args.len() >= MAX_ARGUMENTS { return .Err("too many arguments") }
         let .Some(name) = read_name(mut p) else { return .Err("expected argument name") }
         if !take(mut p, ':') { return .Err("expected argument colon") }
-        let .Some(value) = read_int(mut p) else { return .Err("only integer literal arguments are supported") }
         for i: u64 in 0..args.len() {
             if args[i].name == name { return .Err("duplicate argument") }
         }
-        args.push(Argument { name: move name, value: value })
+        if take(mut p, '$') {
+            let .Some(var_name) = read_name(mut p) else { return .Err("expected variable name") }
+            let found = false
+            for i: u64 in 0..vars.len() {
+                let v = vars[i]
+                if v.name == var_name {
+                    args.push(Argument { name: name.clone(), value: v.value ?? 0i64, present: v.value is .Some(_), variable: var_name.clone(), nullable_without_default: v.nullable_without_default })
+                    found = true
+                    break
+                }
+            }
+            if !found { return .Err("undefined variable: ${var_name}") }
+        } else {
+            let .Some(value) = read_int(mut p) else { return .Err("expected integer literal or variable") }
+            args.push(Argument { name: move name, value: value })
+        }
     }
     if args.is_empty() { return .Err("empty argument list") }
     .Ok(move args)
 }
 
-fn read_set(mut p: Parser, mut fields: Vec<Field>, parent: u64, depth: u64) -> Option<str> {
+fn read_set(mut p: Parser, mut fields: Vec<Field>, vars: Vec<Variable>, parent: u64, depth: u64) -> Option<str> {
     if depth > MAX_DEPTH { return .Some("selection depth exceeded") }
     if !take(mut p, '{') { return .Some("expected selection set") }
     let start = fields.len()
@@ -121,27 +188,40 @@ fn read_set(mut p: Parser, mut fields: Vec<Field>, parent: u64, depth: u64) -> O
         for i: u64 in 0..fields.len() {
             if fields[i].parent == parent && fields[i].response_key == first { return .Some("duplicate response key") }
         }
-        let args = match read_arguments(mut p) {
+        let args = match read_arguments(mut p, vars) {
             .Ok(a) => move a,
             .Err(e) => return .Some(move e),
         }
         fields.push(Field { name: move name, response_key: move first, parent: parent, arguments: move args })
         let id = fields.len()
         if peek(mut p) == '{' {
-            if read_set(mut p, mut fields, id, depth + 1u64) is .Some(e) { return .Some(move e) }
+            if read_set(mut p, mut fields, vars, id, depth + 1u64) is .Some(e) { return .Some(move e) }
         }
     }
     if fields.len() == start { return .Some("empty selection set") }
     .None
 }
 
-/// Accepts a single query with aliases, nested selections, and integer literals.
-/// Unsupported syntax is rejected rather than ignored.
+/// Accepts a query with integer literals and optionally defaulted Int variables.
 pub fn parse(input: str) -> Result<Query, str> {
+    parse_with_variables(input, [])
+}
+
+/// Bind integer inputs before schema validation. Unsupported syntax and
+/// ambiguous, undeclared or unused variables are rejected.
+pub fn parse_with_variables(input: str, supplied: Vec<VariableInput>) -> Result<Query, str> {
     if input.len() > MAX_QUERY_BYTES { return .Err("query byte limit exceeded") }
+    if supplied.len() > MAX_VARIABLES { return .Err("variable budget exceeded") }
+    for i: u64 in 0..supplied.len() {
+        if supplied[i].value < -2147483648i64 || supplied[i].value > 2147483647i64 { return .Err("variable integer out of range") }
+        for j: u64 in 0..i {
+            if supplied[j].name == supplied[i].name { return .Err("duplicate supplied variable") }
+        }
+    }
     let p = Parser { input: input.clone(), pos: 0u64 }
     let operation_name = ""
-    if peek(mut p) != '{' {
+    let explicit_query = peek(mut p) != '{'
+    if explicit_query {
         let .Some(kind) = read_name(mut p) else { return .Err("expected query operation") }
         if kind != "query" { return .Err("only query operations are supported") }
         if name_start(peek(mut p)) {
@@ -149,16 +229,30 @@ pub fn parse(input: str) -> Result<Query, str> {
             if operation_name.is_empty() { return .Err("invalid operation name") }
         }
     }
+    let vars = match read_variables(mut p, supplied) {
+        .Ok(v) => move v,
+        .Err(e) => return .Err(move e),
+    }
+    if !explicit_query && !vars.is_empty() { return .Err("shorthand query cannot declare variables") }
     let fields = Vec.new<Field>()
-    if read_set(mut p, mut fields, 0u64, 1u64) is .Some(e) { return .Err(move e) }
+    if read_set(mut p, mut fields, vars, 0u64, 1u64) is .Some(e) { return .Err(move e) }
     skip(mut p)
     if p.pos != p.input.len() { return .Err("unexpected trailing input") }
+    for i: u64 in 0..vars.len() {
+        let used = false
+        for j: u64 in 0..fields.len() {
+            for a: u64 in 0..fields[j].arguments.len() {
+                if fields[j].arguments[a].variable == vars[i].name { used = true }
+            }
+        }
+        if !used { return .Err("unused variable: ${vars[i].name}") }
+    }
     .Ok(Query { operation_name: move operation_name, fields: move fields })
 }
 
 pub fn argument(field: Field, name: str) -> Option<i64> {
     for i: u64 in 0..field.arguments.len() {
-        if field.arguments[i].name == name { return .Some(field.arguments[i].value) }
+        if field.arguments[i].name == name && field.arguments[i].present { return .Some(field.arguments[i].value) }
     }
     .None
 }
@@ -290,7 +384,8 @@ pub fn validate(query: Query, rules: Vec<FieldRule>, root_type: str) -> Option<s
                     let ar = rule.arguments[a]
                     if ar.name == arg.name {
                         known = true
-                        if arg.value < ar.min || arg.value > ar.max { return .Some("argument out of range: ${arg.name}") }
+                        if ar.required && arg.nullable_without_default { return .Some("nullable variable cannot supply required argument: ${arg.name}") }
+                        if arg.present && (arg.value < ar.min || arg.value > ar.max) { return .Some("argument out of range: ${arg.name}") }
                     }
                 }
                 if !known { return .Some("unknown argument: ${arg.name}") }
@@ -308,7 +403,7 @@ pub fn validate(query: Query, rules: Vec<FieldRule>, root_type: str) -> Option<s
 }
 
 /// Accept a single JSON request object. Reject ambiguous duplicate keys, batch
-/// requests, trailing documents, and nonempty variable objects (not supported yet).
+/// requests, trailing documents, and invalid variable values.
 pub fn parse_request(raw: str) -> Result<Query, str> {
     if raw.len() > 32768u64 { return .Err("request byte limit exceeded") }
     let bytes: [u8] = raw
@@ -320,6 +415,7 @@ pub fn parse_request(raw: str) -> Result<Query, str> {
     let keys = Vec.new<str>()
     let query_text = ""
     let operation = ""
+    let supplied = Vec.new<VariableInput>()
     while true {
         let .Some(field) = (fields.next_field() catch { _ => return .Err("invalid request field") }) else { break }
         let key = field.key_str() catch { _ => return .Err("invalid request key") }
@@ -337,19 +433,32 @@ pub fn parse_request(raw: str) -> Result<Query, str> {
                     if operation.is_empty() { return .Err("operationName must not be empty") }
                 }
             },
-            "variables" | "extensions" => {
+            "variables" => {
                 if !(kind is .Null) {
-                    if !(kind is .Object) { return .Err("variables and extensions must be objects") }
+                    if !(kind is .Object) { return .Err("variables must be an object") }
                     let obj = field.value
-                    if (obj.next_field() catch { _ => return .Err("invalid request object") }) is .Some(_) {
-                        return .Err("variables and extensions are not supported yet")
+                    while true {
+                        let .Some(v) = (obj.next_field() catch { _ => return .Err("invalid variable object") }) else { break }
+                        if supplied.len() >= MAX_VARIABLES { return .Err("variable budget exceeded") }
+                        let name = v.key_str() catch { _ => return .Err("invalid variable name") }
+                        let value = v.value.as_i64() catch { _ => return .Err("variable value must be an integer") }
+                        supplied.push(VariableInput { name: move name, value: value })
+                    }
+                }
+            },
+            "extensions" => {
+                if !(kind is .Null) {
+                    if !(kind is .Object) { return .Err("extensions must be an object") }
+                    let obj = field.value
+                    if (obj.next_field() catch { _ => return .Err("invalid extensions object") }) is .Some(_) {
+                        return .Err("extensions are not supported yet")
                     }
                 }
             },
             _ => return .Err("unknown request field"),
         }
     }
-    let q = match parse(query_text) {
+    let q = match parse_with_variables(query_text, supplied) {
         .Ok(v) => move v,
         .Err(e) => return .Err(move e),
     }

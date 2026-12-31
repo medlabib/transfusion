@@ -52,3 +52,51 @@ test "validate before projection and reject ambiguous HTTP requests" {
     assert parse_request("[{\"query\":\"{ x }\"}]") is .Err(_)
     assert parse_request("{\"query\":\"{ x }\",\"variables\":{\"id\":1}}") is .Err(_)
 }
+
+test "integer variable binding defaults omission and required argument compatibility" {
+    let rules: Vec<FieldRule> = [
+        FieldRule { parent_type: "Query", name: "item", child_type: "Item", arguments: [
+            ArgumentRule { name: "id", min: 1i64, max: 100i64, required: true },
+        ] },
+        FieldRule { parent_type: "Query", name: "items", child_type: "Item", arguments: [
+            ArgumentRule { name: "limit", min: 1i64, max: 20i64 },
+        ] },
+        FieldRule { parent_type: "Item", name: "id" },
+    ]
+    let .Ok(q) = parse_request("{\"query\":\"query Read($$id: Int!, $$n: Int = 5) { item(id: $$id) { id } items(limit: $$n) { id } }\",\"variables\":{\"id\":3}}") else { assert false; return }
+    assert validate(q, rules, "Query") is .None
+    assert argument(q.fields[0], "id") == .Some(3i64)
+    assert argument(q.fields[2], "limit") == .Some(5i64)
+    let .Ok(omitted) = parse("query Q($$n: Int) { items(limit: $$n) { id } }") else { assert false; return }
+    assert validate(omitted, rules, "Query") is .None
+    assert argument(omitted.fields[0], "limit") is .None
+    let .Ok(nullable) = parse_with_variables("query Q($$id: Int) { item(id: $$id) { id } }", [VariableInput { name: "id", value: 1i64 }]) else { assert false; return }
+    assert validate(nullable, rules, "Query") is .Some(_)
+    let .Ok(defaulted) = parse("query Q($$id: Int = 1) { item(id: $$id) { id } }") else { assert false; return }
+    assert validate(defaulted, rules, "Query") is .None
+    let .Ok(bound) = parse_with_variables("query Q($$n: Int!) { items(limit: $$n) { id } }", [VariableInput { name: "n", value: 21i64 }]) else { assert false; return }
+    assert validate(bound, rules, "Query") is .Some(_)
+}
+
+test "reject invalid variable definitions and inputs" {
+    let docs = [
+        "query Q($$n: Int!) { x(n: $$n) }",
+        "query Q($$n: Int = 1, $$n: Int = 2) { x(n: $$n) }",
+        "query Q($$n: String) { x(n: $$n) }",
+        "query Q($$n: Int = 1) { x(n: $$other) }",
+        "query Q($$n: Int = 1) { x }",
+        "query Q() { x }",
+        "{ x(n: $$n) }",
+    ]
+    for i: u64 in 0..docs.len() { assert parse(docs[i]) is .Err(_) }
+    let invalid = [
+        "{\"query\":\"query Q($$n: Int!) { x(n: $$n) }\",\"variables\":{\"n\":null}}",
+        "{\"query\":\"query Q($$n: Int!) { x(n: $$n) }\",\"variables\":{\"n\":\"2\"}}",
+        "{\"query\":\"query Q($$n: Int!) { x(n: $$n) }\",\"variables\":{\"n\":1.5}}",
+        "{\"query\":\"query Q($$n: Int!) { x(n: $$n) }\",\"variables\":{\"n\":2147483648}}",
+        "{\"query\":\"query Q($$n: Int!) { x(n: $$n) }\",\"variables\":{\"n\":1,\"n\":2}}",
+        "{\"query\":\"{ x }\",\"variables\":{\"n\":1}}",
+        "{\"query\":\"query Q($$n: Int!) { x(n: $$n) }\",\"variables\":[]}",
+    ]
+    for i: u64 in 0..invalid.len() { assert parse_request(invalid[i]) is .Err(_) }
+}

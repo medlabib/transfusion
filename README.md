@@ -53,7 +53,7 @@ Each package in [`workspace.blood`](workspace.blood) builds and tests on its own
 | [`libs/transfusion_security`](libs/transfusion_security) | `Random`, `Clock` | JWT (`HS256` and `EdDSA`, rejects `alg:none`, strict claim parsing, overflow-safe `exp`/`nbf`/`iat`), [RFC 4226](https://datatracker.ietf.org/doc/html/rfc4226)/[RFC 6238](https://datatracker.ietf.org/doc/html/rfc6238) HOTP and TOTP, percent-encoded `otpauth://` URIs, hashed API keys, 80-bit recovery codes, Stripe-style multi-`v1` webhook verification, CORS policy checks, safe relative redirects, HSTS header helper, and secret redaction. |
 | [`libs/transfusion_redis`](libs/transfusion_redis) | `Net`, `Clock`, `Fs` | Streaming RESP2 codec (CRLF sanitization, 4096-node cap), embedded store (strings, hashes, lists, sets, sorted sets, lazy TTL, `EX`/`PX`/`NX`/`XX`, `WRONGTYPE`, safe `i64` arithmetic, glob `KEYS`, opt-in AOF export/replay), and non-blocking `std.sys.Poll` TCP server with constant-time `AUTH`, 3-strike/20-per-10s throttling, listener disarm/re-arm, `EINTR` retries, and per-command flushing. |
 | [`libs/transfusion_obs`](libs/transfusion_obs) | `Clock`, `Stdio` | JSON logger with secret redaction (ignores colliding reserved keys), mutex-free Prometheus registry (`http_requests_total`, `http_responses_total` for `2xx`/`3xx`/`4xx`/`5xx`, `rate_limited_total`, `cache_lookups_total`, `active_connections`, latency histogram) with label escaping, and overflow-safe pagination envelopes. |
-| [`libs/transfusion_graphql`](libs/transfusion_graphql) | none | Experimental GraphQL query parser, allowed-field and integer argument validation, named queries, aliases, complexity limits and JSON projection. See [GraphQL](docs/graphql.md). |
+| [`libs/transfusion_graphql`](libs/transfusion_graphql) | none | Experimental GraphQL query parser, allowed-field and integer argument and variable validation, named queries, aliases, complexity limits and JSON projection. See [GraphQL](docs/graphql.md). |
 
 ## What the framework includes
 
@@ -108,6 +108,7 @@ transfusion check [--db PATH]
 transfusion createsuperuser --username U [--password P] [--role admin|user|agent] [--db PATH]
 transfusion jobs list|run [--db PATH]
 transfusion routes
+transfusion schema graphql|openapi|json|agent
 transfusion mcp --stdio [--db PATH]
 transfusion doctor
 ```
@@ -125,7 +126,9 @@ curl -s http://127.0.0.1:8000/graphql \
   -d '{"query":"{ projects(limit: 5) { id name } items { title status } }"}'
 ```
 
-See [GraphQL usage and limits](docs/graphql.md). Variables, fragments, mutations, subscriptions and standard introspection are not implemented yet. The [roadmap](docs/roadmap.md) tracks these and the rest of the framework's next steps.
+Export schemas offline for tooling with `./transfusion schema graphql > schema.graphql`, or use the `openapi`, `json`, or `agent` formats. No server or database is needed.
+
+See [GraphQL usage and limits](docs/graphql.md). Typed integer variables and defaults are supported; fragments, mutations, subscriptions and standard introspection are not implemented yet. The [roadmap](docs/roadmap.md) tracks these and the rest of the framework's next steps.
 
 ```sh
 # Public discovery and JSON Schemas
@@ -200,13 +203,22 @@ Run on Linux `x86_64` with Blood `0.0.28` and Python `3.12.16`:
 
 ## Tests and measurements
 
+Run the complete native build and regression suite with the same script used in CI:
+
+```sh
+python3 -m pip install pytest==9.2.0
+bash scripts/check.sh
+```
+
+The script checks the pinned Blood toolchain, resolves dependencies, type-checks the workspace, runs Blood tests, builds the release binary and runs the Python differential and live HTTP tests.
+
 ```sh
 blood check --all-errors
 blood test
 python3 -m pytest -q ports/query_spec/test_query_spec.py tests/test_e2e.py
 ```
 
-Latest workspace run on Linux `x86_64` with Blood `0.0.28`: `blood pkg lock` verified 14 dependencies, `blood check --all-errors` returned `ok: check`, `blood test` passed `9/9` (0 failed, 0 skipped, 0 refused), and `pytest` passed `13` tests in `8.90s`. End-to-end tests cover live `transfusion redis-serve` with `.env` `AUTH`, 3-strike disconnects, `--aof` replay across restart, CRLF injection, `WRONGTYPE`, overflow guards, JWT `alg:none` rejection and revocation, HKDF `/api/v1/crypto/*`, CORS on `OPTIONS` and `GET`, `/metrics`, `/api/v1/schemas`, TLS 1.3, Admin UI, CSRF, RBAC, rate limits, and MCP stdio/HTTP.
+Latest workspace run on Linux `x86_64` with Blood `0.0.28`: `blood pkg lock` verified 14 dependencies, `blood check --all-errors` returned `ok: check`, `blood test` passed `15/15` (0 failed, 0 skipped, 0 refused), the native release build succeeded, and `pytest` passed `14` tests in `2.02s`. End-to-end tests cover live `transfusion redis-serve` with `.env` `AUTH`, 3-strike disconnects, `--aof` replay across restart, CRLF injection, `WRONGTYPE`, overflow guards, JWT `alg:none` rejection and revocation, HKDF `/api/v1/crypto/*`, CORS on `OPTIONS` and `GET`, `/metrics`, `/api/v1/schemas`, TLS 1.3, Admin UI, CSRF, RBAC, rate limits, MCP stdio/HTTP, GraphQL queries and variables, and offline schema export.
 
 Loopback benchmarks ran on the unstripped `0.3.0-alpha` release binary with the rate limit raised (200 keep-alive requests for `/health` and cached `HIT`, 100 for uncached `dry_run=1` `MISS`, 15 cold runs for `transfusion routes`). Latency and RSS were recorded prior to the `19456 KiB` Argon2id, `--aof`, and rename patches.
 
