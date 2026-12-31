@@ -733,6 +733,10 @@ def test_graphql_read_only_schema_projection_and_security():
                 ("query Page($offset: Int) { projects(offset: $offset){ slug } }", None),
                 ("{ missing: item(id: 999) { id } items(offset: 1) { id } }", None),
             ]
+            reference_cases.extend([
+                ("fragment ProjectFields on Project { id name } query Catalog { projects { ...ProjectFields ... on Project { slug name } } projects { id } }", None),
+                ("query List($n: Int = 2) { items(limit: $n) { ...ItemFields } } fragment ItemFields on Item { title project_id }", None),
+            ])
             for doc, variables in reference_cases:
                 expected = graphql_sync(reference_schema, doc, root_value=reference_root, variable_values=variables)
                 assert not expected.errors, expected.errors
@@ -741,6 +745,24 @@ def test_graphql_read_only_schema_projection_and_security():
                     body["variables"] = variables
                 status, _, actual = jreq(base, "POST", "/graphql", body, auth)
                 assert status == 200 and actual == {"data": expected.data}, (doc, actual, expected.data)
+
+            multi = "query First { projects { name } } query Second($id: Int!) { item(id: $id) { ...Details } } fragment Details on Item { title }"
+            expected = graphql_sync(reference_schema, multi, root_value=reference_root,
+                                    operation_name="Second", variable_values={"id": item["id"]})
+            assert not expected.errors
+            status, _, actual = jreq(base, "POST", "/graphql",
+                                     {"query": multi, "operationName": "Second", "variables": {"id": item["id"]}}, auth)
+            assert status == 200 and actual == {"data": expected.data}
+            for invalid_doc in (
+                "query A { projects { id } } query B { secret }",
+                "query A { projects { ...Wrong } } fragment Wrong on Item { id }",
+                "query A { projects { ...Loop } } fragment Loop on Project { ...Loop }",
+                "query A { projects { ...Missing } }",
+                "query A { projects { id } } fragment Unused on Project { name }",
+            ):
+                status, _, actual = jreq(base, "POST", "/graphql",
+                                         {"query": invalid_doc, "operationName": "A"}, auth)
+                assert status == 400 and "errors" in actual
 
             st, hdr, data = jreq(
                 base, "POST", "/graphql",

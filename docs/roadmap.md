@@ -8,13 +8,21 @@ This roadmap is a direction, not a production-readiness claim or release schedul
 
 ## Current milestone: GraphQL foundations and developer tooling
 
-The six-library workspace now includes `transfusion_graphql`, a bounded query parser, integer variable binding with defaults, declarative validation, generated SDL, schema-derived `__typename` and JSON result projection. The framework exposes experimental authenticated read-only GraphQL for its existing project and item models. Full GraphQL remains work in progress. The CLI also exports GraphQL SDL, OpenAPI, JSON Schema and the agent manifest offline, and a single verification script runs all build and regression gates.
+The six-library workspace now includes `transfusion_graphql`, a bounded query parser, integer variable binding with defaults, declarative validation, generated SDL, schema-derived `__typename`, named operation selection, bounded fragments, selection merging and JSON result projection. The framework exposes experimental authenticated read-only GraphQL for its existing project and item models. Full GraphQL remains work in progress. The CLI also exports GraphQL SDL, OpenAPI, JSON Schema and the agent manifest offline, and a single verification script runs all build and regression gates.
+
+## P1 progress
+
+- [x] Bounded native parser, validation, generated SDL and type names.
+- [x] Multiple named operations, concrete named/inline fragments, selection merging, and document-wide schema validation.
+- [ ] Richer scalar/input coercion and conditional directives.
+- [ ] Introspection and abstract type support.
+- [ ] Expanded conformance and malformed-input gates.
 
 ## Next phases
 
 | Phase | Deliverable | Acceptance gate |
 | --- | --- | --- |
-| P1 | Complete GraphQL core: richer variables and input coercion, fragments, directives, operation selection, introspection and SDL validation | Spec fixtures and malformed-input tests; no unbounded recursion or schema bypass |
+| P1 | Complete GraphQL core: richer variables and input coercion, directives, abstract type support, introspection and SDL validation (named operations and concrete fragments implemented) | Spec fixtures and malformed-input tests; no unbounded recursion or schema bypass |
 | P2 | GraphQL execution: typed resolvers, relationships and DataLoader-style batching, pagination, field-level permissions and mutations | Query count limits, REST/GraphQL policy parity, transactional mutation audit and idempotency |
 | P3 | Developer experience: `transfusion new`, scaffold app/model/API, config validation, dev reload, fixtures and schema/SDK generation | Create, migrate, test and run a working new app from a clean checkout with documented commands |
 | P4 | Database maturity: real PostgreSQL driver, transactions, migrations with rollback, pool and streaming queries; Redis adapter integration | CI against live PostgreSQL, Redis and SQLite; parameterized SQL and failure recovery |

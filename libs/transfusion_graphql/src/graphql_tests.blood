@@ -26,7 +26,7 @@ test "parse named query aliases nested fields and integer arguments" {
 test "reject unsupported syntax and enforce budgets" {
     let invalid = [
         "", "{}", "{ x() }", "{ x(a: 1 a: 2) }", "{ x(a: 01) }",
-        "{ x(a: 2147483648) }", "{ x(a: 1.5) }", "{ x x }",
+        "{ x(a: 2147483648) }", "{ x(a: 1.5) }",
         "{ x: a x: b }", "mutation { x }", "{ x @skip(if: true) }",
         "{ ...Fragment }", "query X($$n: Int) { x }", "{x} {y}",
         "{a{b{c{d{e{f{g}}}}}}}", "{x(a: 1foo)}",
@@ -129,4 +129,65 @@ test "SDL validation rejects inconsistent declarations" {
     assert schema_sdl([FieldRule { parent_type: "Query", name: "__typename", output_type: "String" }], "Query", []) is .Err(_)
     assert schema_sdl([FieldRule { parent_type: "Query", name: "x", output_type: "String" }, FieldRule { parent_type: "Query", name: "x", output_type: "Int" }], "Query", []) is .Err(_)
     assert schema_sdl([FieldRule { parent_type: "Query", name: "x", output_type: "String", arguments: [ArgumentRule { name: "n", min: 1i64, max: 9i64, default_value: .Some(10i64) }] }], "Query", []) is .Err(_)
+}
+
+test "document operations fragment expansion and selection merging" {
+    let doc = "fragment Names on User { name } query First($$n: Int!) { users(limit: $$n) { id ...Names } users(limit: $$n) { ... on User { name id } } } query Second { users { id } }"
+    let .Ok(q) = parse_operation(doc, "First", [VariableInput { name: "n", value: 2i64 }]) else { assert false; return }
+    assert q.operation_name == "First"
+    assert q.fields.len() == 3u64
+    assert q.fields[0].name == "users" && argument(q.fields[0], "limit") == .Some(2i64)
+    assert q.fields[1].name == "id" && q.fields[2].name == "name"
+    let rules: Vec<FieldRule> = [
+        FieldRule { parent_type: "Query", name: "users", child_type: "User", arguments: [ArgumentRule { name: "limit", min: 1i64, max: 20i64 }] },
+        FieldRule { parent_type: "User", name: "id" },
+        FieldRule { parent_type: "User", name: "name" },
+    ]
+    assert validate(q, rules, "Query") is .None
+    let .Ok(result) = project(q, 1u64, "[{\"id\":1,\"name\":\"A\"}]") else { assert false; return }
+    assert result == "[{\"id\":1,\"name\":\"A\"}]"
+    let .Ok(second) = parse_operation(doc, "Second", []) else { assert false; return }
+    assert second.fields.len() == 2u64 && validate(second, rules, "Query") is .None
+    assert parse(doc) is .Err(_)
+    assert parse_operation(doc, "Nope", []) is .Err(_)
+    let .Ok(duplicate) = parse("{ x x }") else { assert false; return }
+    assert duplicate.fields.len() == 1u64
+}
+
+test "reject cyclic undefined unused fragments and conflicting field merges" {
+    let invalid = [
+        "query A { x ...Missing }",
+        "query A { ...A } fragment A on Query { ...A }",
+        "query A { ...A } fragment A on Query { ...B } fragment B on Query { ...A }",
+        "{ x } fragment Unused on Query { x }",
+        "{ x } query A { x }",
+        "query A { x } query A { y }",
+        "query A { x } fragment F on Query { x } fragment F on Query { x }",
+        "{ x(a: 1) x(a: 2) }",
+        "{ a:x a:y }",
+        "{ x x { y } }",
+        "query A($$n: Int = 1) { x(a: $$n) x(a: 1) }",
+        "{ ... on Query {} }",
+    ]
+    for i: u64 in 0..invalid.len() { assert parse(invalid[i]) is .Err(_) }
+    assert parse_operation("query A { x } query B { ...M }", "A", []) is .Err(_)
+    let .Ok(bad) = parse("{ x ... on Wrong { x } }") else { assert false; return }
+    let rules: Vec<FieldRule> = [FieldRule { parent_type: "Query", name: "x" }]
+    assert validate(bad, rules, "Query") is .Some(_)
+    let .Ok(other_bad) = parse_operation("query A { x } query B { secret }", "A", []) else { assert false; return }
+    assert validate(other_bad, rules, "Query") is .Some(_)
+}
+
+test "fragment expansion budgets and HTTP operation selection" {
+    let query = "query A { x } query B($$n: Int!) { x(a: $$n) }"
+    let .Ok(q) = parse_operation(query, "B", [VariableInput { name: "n", value: 1i64 }]) else { assert false; return }
+    assert q.operation_name == "B" && argument(q.fields[0], "a") == .Some(1i64)
+    assert parse_request("{\"query\":\"query A { x } query B { y }\",\"operationName\":\"B\"}") is .Ok(_)
+    assert parse_request("{\"query\":\"query A { x } query B { y }\"}") is .Err(_)
+    let oversized = "query A { ...F0 }"
+    for i: u64 in 0..12u64 {
+        oversized = "${oversized} fragment F${i} on Query { ...F${i+1u64} ...F${i+1u64} }"
+    }
+    oversized = "${oversized} fragment F12 on Query { x }"
+    assert parse(oversized) is .Err(_)
 }

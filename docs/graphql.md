@@ -33,7 +33,7 @@ query Catalog {
 }
 ```
 
-Send that document as the string property `query` of a JSON request. If `operationName` is sent, it must match the query's name. Missing records return `null`; empty collections return `[]`.
+Send that document as the string property `query` of a JSON request. If the document has multiple operations, send `operationName` to choose one; it is optional for a single operation. Missing records return `null`; empty collections return `[]`.
 
 For reusable queries, send typed integer variables separately:
 
@@ -43,6 +43,25 @@ curl -s http://127.0.0.1:8000/graphql \
   -H 'Content-Type: application/json' \
   -d '{"query":"query Find($id: Int!, $n: Int = 5) { project(id: $id) { name } items(limit: $n) { title } }","operationName":"Find","variables":{"id":1}}'
 ```
+
+Named fragments may occur before or after the query; inline fragments can use a concrete object type:
+
+```graphql
+fragment ProjectFields on Project {
+  id
+  name
+}
+
+query Catalog {
+  projects { ...ProjectFields ... on Project { slug } }
+}
+
+query Tasks {
+  items { title }
+}
+```
+
+Send `operationName: "Catalog"` to execute only that operation. All operations are checked against the schema without executing unselected operations. Compatible repeated selections merge in first-occurrence order; conflicting aliases, arguments or concrete type conditions are rejected.
 
 Variable declarations support `Int`, `Int!` and integer defaults. An omitted nullable variable leaves the argument unset, so its schema default applies. Non-null variables must be supplied or have a default. Nullable variables without a default cannot be passed to required arguments. The subset rejects explicit null variable values, undeclared or unused variables, duplicate definitions and duplicate JSON keys.
 
@@ -69,7 +88,7 @@ Dep { name: "transfusion_graphql", source: .Path { path: "libs/transfusion_graph
 
 The public API is in [graphql.blood](../libs/transfusion_graphql/src/graphql.blood).
 
-- `parse(document)` parses one query to a flat `Query` of fields and parent IDs. `parse_with_variables(document, inputs)` binds a vector of `VariableInput` values. `parse_request(json)` parses the HTTP JSON envelope and binds its integer variables.
+- `parse(document)` parses one query to a flat `Query` of fields and parent IDs. `parse_with_variables(document, inputs)` binds a vector of `VariableInput` values. `parse_operation(document, operation_name, inputs)` selects from a multi-operation document and expands fragments. `parse_request(json)` parses the HTTP JSON envelope and binds its integer variables.
 - `schema_sdl(rules, root_type, custom_scalars)` generates SDL from declared `output_type` and argument default values, rejecting inconsistent declarations.
 - `validate(query, rules, root_type)` checks explicitly declared fields, scalar/object selection shape, allowed arguments and bounds. An empty `child_type` marks a scalar field.
 - `argument(field, name)` obtains an integer argument.
@@ -87,16 +106,18 @@ The framework exposes the project and item read methods with the same access pol
 | --- | --- |
 | JSON request | 32 KiB |
 | Query | 8 KiB |
-| Selection depth / fields | 6 / 64 |
+| Selection depth / expanded fields | 6 / 64 |
+| Operations / fragments | 8 / 16 |
+| Raw document nodes / expansion steps per operation | 256 / 256 |
 | Arguments per field / variables per operation | 8 / 16 |
 | Root fields per HTTP request | 4 |
 | List size / offset | 1–20 (default 20) / 0–10,000 (default 0) |
 | Resolver projection | 4,096 nodes and 1 MiB per root |
 
-The accepted format supports a single anonymous or named query, aliases, comments, nested selections in the library, and signed 32-bit integer literal arguments and Int variables. The built-in schema currently exposes only one level of project/item fields. Duplicate response keys and duplicate arguments are rejected, even where full GraphQL would merge identical fields. The custom `Long` scalar represents database 64-bit integers; clients should handle integer precision appropriately.
+The accepted format supports anonymous or named queries, multiple named operations, concrete named and inline fragments, compatible selection merging, aliases, comments, nested selections in the library, and signed 32-bit integer literal arguments and Int variables. The built-in schema currently exposes only one level of project/item fields. Unused/undefined fragments, fragment cycles, duplicate arguments, and conflicting response keys are rejected. Interfaces and unions are not yet supported, so fragment conditions must match the concrete object type. The custom `Long` scalar represents database 64-bit integers; clients should handle integer precision appropriately.
 
 Invalid request documents return HTTP 400 with `errors`; unsupported HTTP methods and media types return 405 and 415. Successful queries return 200. GraphQL responses use `application/graphql-response+json`; existing HTTP auth and CSRF errors use the framework's normal error envelope.
 
-Other variable types, explicit null input coercion, fragments, directives, multi-operation documents, full standard introspection (`__schema` and `__type`), mutations, subscriptions, persisted queries, selection merging and full GraphQL content negotiation are not implemented. See the [roadmap](roadmap.md) for what comes next.
+Other variable types, explicit null input coercion, directives, abstract types, full standard introspection (`__schema` and `__type`), mutations, subscriptions, persisted queries and full GraphQL content negotiation are not implemented. See the [roadmap](roadmap.md) for what comes next.
 
 The native HTTP result is regression-tested against an independent graphql-core reference executor for the supported subset, using the generated SDL. This is a test dependency only, not part of the Blood runtime.

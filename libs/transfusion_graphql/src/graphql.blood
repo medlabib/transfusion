@@ -6,6 +6,10 @@ pub const MAX_FIELDS: u64 = 64u64
 pub const MAX_DEPTH: u64 = 6u64
 pub const MAX_ARGUMENTS: u64 = 8u64
 pub const MAX_VARIABLES: u64 = 16u64
+pub const MAX_OPERATIONS: u64 = 8u64
+pub const MAX_FRAGMENTS: u64 = 16u64
+pub const MAX_DOCUMENT_NODES: u64 = 256u64
+pub const MAX_EXPANSION_STEPS: u64 = 256u64
 pub const MAX_PROJECTION_NODES: u64 = 4096u64
 pub const MAX_PROJECTION_BYTES: u64 = 1048576u64
 
@@ -23,10 +27,38 @@ pub struct VariableInput {
     pub value: i64
 }
 
+struct VariableDefinition {
+    name: str
+    required: bool
+    default_value: Option<i64>
+}
+
 struct Variable {
     name: str
     value: Option<i64>
     nullable_without_default: bool
+}
+
+struct Selection {
+    kind: str
+    name: str
+    response_key: str = ""
+    parent: u64
+    arguments: Vec<Argument> = []
+    condition: str = ""
+    selection: bool = false
+}
+
+struct Operation {
+    name: str
+    definitions: Vec<VariableDefinition>
+    selections: Vec<Selection>
+}
+
+struct Fragment {
+    name: str
+    on_type: str
+    selections: Vec<Selection>
 }
 
 pub struct Field {
@@ -35,11 +67,17 @@ pub struct Field {
     /// Zero is the root; other parent IDs are field indices plus one.
     pub parent: u64
     pub arguments: Vec<Argument>
+    /// Concrete object type conditions attached by fragment expansion.
+    pub type_conditions: Vec<str> = []
+    pub has_selection: bool = false
 }
 
 pub struct Query {
     pub operation_name: str
     pub fields: Vec<Field>
+    /// Unselected operations are validated against the schema without binding
+    /// request values. They are never executed.
+    pub other_operations: Vec<Vec<Field>> = []
 }
 
 struct Parser {
@@ -104,32 +142,41 @@ fn read_int(mut p: Parser) -> Option<i64> {
     .Some(n)
 }
 
-fn read_variables(mut p: Parser, supplied: Vec<VariableInput>) -> Result<Vec<Variable>, str> {
-    let vars = Vec.new<Variable>()
-    if take(mut p, '(') {
-        while !take(mut p, ')') {
-            if vars.len() >= MAX_VARIABLES { return .Err("variable budget exceeded") }
-            if !take(mut p, '$') { return .Err("expected variable declaration") }
-            let .Some(name) = read_name(mut p) else { return .Err("expected variable name") }
-            for i: u64 in 0..vars.len() {
-                if vars[i].name == name { return .Err("duplicate variable declaration") }
-            }
-            if !take(mut p, ':') || (read_name(mut p) ?? "") != "Int" {
-                return .Err("only Int and Int! variable declarations are supported")
-            }
-            let required = take(mut p, '!')
-            let default_value: Option<i64> = if take(mut p, '=') {
-                let .Some(n) = read_int(mut p) else { return .Err("variable default must be an integer") }
-                .Some(n)
-            } else { .None }
-            let value = default_value
-            for i: u64 in 0..supplied.len() {
-                if supplied[i].name == name { value = .Some(supplied[i].value) }
-            }
-            if required && value is .None { return .Err("missing required variable: ${name}") }
-            vars.push(Variable { name: move name, value: value, nullable_without_default: !required && default_value is .None })
+
+fn read_variable_definitions(mut p: Parser) -> Result<Vec<VariableDefinition>, str> {
+    let vars = Vec.new<VariableDefinition>()
+    if !take(mut p, '(') { return .Ok(move vars) }
+    while !take(mut p, ')') {
+        if vars.len() >= MAX_VARIABLES { return .Err("variable budget exceeded") }
+        if !take(mut p, '$') { return .Err("expected variable declaration") }
+        let .Some(name) = read_name(mut p) else { return .Err("expected variable name") }
+        for i: u64 in 0..vars.len() {
+            if vars[i].name == name { return .Err("duplicate variable declaration") }
         }
-        if vars.is_empty() { return .Err("empty variable list") }
+        if !take(mut p, ':') || (read_name(mut p) ?? "") != "Int" {
+            return .Err("only Int and Int! variable declarations are supported")
+        }
+        let required = take(mut p, '!')
+        let default_value: Option<i64> = if take(mut p, '=') {
+            let .Some(n) = read_int(mut p) else { return .Err("variable default must be an integer") }
+            .Some(n)
+        } else { .None }
+        vars.push(VariableDefinition { name: move name, required: required, default_value: default_value })
+    }
+    if vars.is_empty() { return .Err("empty variable list") }
+    .Ok(move vars)
+}
+
+fn bind_variables(definitions: Vec<VariableDefinition>, supplied: Vec<VariableInput>) -> Result<Vec<Variable>, str> {
+    let vars = Vec.new<Variable>()
+    for i: u64 in 0..definitions.len() {
+        let d = definitions[i]
+        let value = d.default_value
+        for j: u64 in 0..supplied.len() {
+            if supplied[j].name == d.name { value = .Some(supplied[j].value) }
+        }
+        if d.required && value is .None { return .Err("missing required variable: ${d.name}") }
+        vars.push(Variable { name: d.name.clone(), value: value, nullable_without_default: !d.required && d.default_value is .None })
     }
     for i: u64 in 0..supplied.len() {
         let known = false
@@ -141,7 +188,7 @@ fn read_variables(mut p: Parser, supplied: Vec<VariableInput>) -> Result<Vec<Var
     .Ok(move vars)
 }
 
-fn read_arguments(mut p: Parser, vars: Vec<Variable>) -> Result<Vec<Argument>, str> {
+fn read_arguments(mut p: Parser) -> Result<Vec<Argument>, str> {
     let args = Vec.new<Argument>()
     if !take(mut p, '(') { return .Ok(move args) }
     while !take(mut p, ')') {
@@ -153,16 +200,7 @@ fn read_arguments(mut p: Parser, vars: Vec<Variable>) -> Result<Vec<Argument>, s
         }
         if take(mut p, '$') {
             let .Some(var_name) = read_name(mut p) else { return .Err("expected variable name") }
-            let found = false
-            for i: u64 in 0..vars.len() {
-                let v = vars[i]
-                if v.name == var_name {
-                    args.push(Argument { name: name.clone(), value: v.value ?? 0i64, present: v.value is .Some(_), variable: var_name.clone(), nullable_without_default: v.nullable_without_default })
-                    found = true
-                    break
-                }
-            }
-            if !found { return .Err("undefined variable: ${var_name}") }
+            args.push(Argument { name: move name, value: 0i64, present: false, variable: move var_name })
         } else {
             let .Some(value) = read_int(mut p) else { return .Err("expected integer literal or variable") }
             args.push(Argument { name: move name, value: value })
@@ -172,44 +210,205 @@ fn read_arguments(mut p: Parser, vars: Vec<Variable>) -> Result<Vec<Argument>, s
     .Ok(move args)
 }
 
-fn read_set(mut p: Parser, mut fields: Vec<Field>, vars: Vec<Variable>, parent: u64, depth: u64) -> Option<str> {
+fn read_spread(mut p: Parser) -> bool {
+    skip(mut p)
+    let b: [u8] = p.input
+    if p.pos + 3u64 > b.len() { return false }
+    if b[p.pos] != '.' || b[p.pos + 1u64] != '.' || b[p.pos + 2u64] != '.' { return false }
+    p.pos += 3u64
+    true
+}
+
+fn read_set(mut p: Parser, mut nodes: Vec<Selection>, parent: u64, depth: u64, mut budget: u64) -> Option<str> {
     if depth > MAX_DEPTH { return .Some("selection depth exceeded") }
     if !take(mut p, '{') { return .Some("expected selection set") }
-    let start = fields.len()
+    let start = nodes.len()
     while !take(mut p, '}') {
-        if fields.len() >= MAX_FIELDS { return .Some("field budget exceeded") }
+        if budget == 0u64 { return .Some("document node budget exceeded") }
+        budget -= 1u64
+        if read_spread(mut p) {
+            let n = if name_start(peek(mut p)) {
+                let .Some(v) = read_name(mut p) else { return .Some("invalid fragment name") }
+                move v
+            } else { "" }
+            if n == "on" || n.is_empty() {
+                let condition = if n == "on" {
+                    let .Some(t) = read_name(mut p) else { return .Some("expected fragment type") }
+                    move t
+                } else { "" }
+                nodes.push(Selection { kind: "inline", name: "", parent: parent, condition: move condition, selection: true })
+                if read_set(mut p, mut nodes, nodes.len(), depth + 1u64, mut budget) is .Some(e) { return .Some(move e) }
+            } else {
+                nodes.push(Selection { kind: "spread", name: move n, parent: parent })
+            }
+            continue
+        }
         let .Some(first) = read_name(mut p) else { return .Some("expected field name") }
         let name = first.clone()
         if take(mut p, ':') {
             let .Some(actual) = read_name(mut p) else { return .Some("expected aliased field name") }
             name = move actual
         }
-        // Reject repeated response keys instead of silently overriding them.
-        for i: u64 in 0..fields.len() {
-            if fields[i].parent == parent && fields[i].response_key == first { return .Some("duplicate response key") }
-        }
-        let args = match read_arguments(mut p, vars) {
+        let args = match read_arguments(mut p) {
             .Ok(a) => move a,
             .Err(e) => return .Some(move e),
         }
-        fields.push(Field { name: move name, response_key: move first, parent: parent, arguments: move args })
-        let id = fields.len()
-        if peek(mut p) == '{' {
-            if read_set(mut p, mut fields, vars, id, depth + 1u64) is .Some(e) { return .Some(move e) }
+        let children = peek(mut p) == '{'
+        nodes.push(Selection { kind: "field", name: move name, response_key: move first, parent: parent, arguments: move args, selection: children })
+        let id = nodes.len()
+        if children {
+            if read_set(mut p, mut nodes, id, depth + 1u64, mut budget) is .Some(e) { return .Some(move e) }
         }
     }
-    if fields.len() == start { return .Some("empty selection set") }
+    if nodes.len() == start { return .Some("empty selection set") }
     .None
 }
 
-/// Accepts a query with integer literals and optionally defaulted Int variables.
-pub fn parse(input: str) -> Result<Query, str> {
-    parse_with_variables(input, [])
+fn same_arguments(a: Vec<Argument>, b: Vec<Argument>) -> bool {
+    if a.len() != b.len() { return false }
+    for i: u64 in 0..a.len() {
+        let found = false
+        for j: u64 in 0..b.len() {
+            if a[i].name == b[j].name && a[i].variable == b[j].variable && a[i].value == b[j].value && a[i].present == b[j].present {
+                found = true
+                break
+            }
+        }
+        if !found { return false }
+    }
+    true
 }
 
-/// Bind integer inputs before schema validation. Unsupported syntax and
-/// ambiguous, undeclared or unused variables are rejected.
+fn add_condition(mut conditions: Vec<str>, condition: str) {
+    if condition.is_empty() { return }
+    for i: u64 in 0..conditions.len() {
+        if conditions[i] == condition { return }
+    }
+    conditions.push(condition.clone())
+}
+
+/// Expand fragments into concrete field selections with a bounded work counter,
+/// a cycle stack, and type conditions carried to schema validation.
+fn expand_set(nodes: Vec<Selection>, node_parent: u64, parent: u64, fragments: Vec<Fragment>, mut fields: Vec<Field>, conditions: Vec<str>, stack: Vec<str>, mut used: Vec<str>, depth: u64, mut budget: u64) -> Option<str> {
+    if depth > MAX_DEPTH { return .Some("expanded selection depth exceeded") }
+    for i: u64 in 0..nodes.len() {
+        let node = nodes[i]
+        if node.parent != node_parent { continue }
+        if budget == 0u64 { return .Some("fragment expansion budget exceeded") }
+        budget -= 1u64
+        if node.kind == "spread" {
+            for j: u64 in 0..stack.len() {
+                if stack[j] == node.name { return .Some("fragment cycle: ${node.name}") }
+            }
+            let found = false
+            for j: u64 in 0..fragments.len() {
+                let frag = fragments[j]
+                if frag.name != node.name { continue }
+                found = true
+                let next_stack = stack.clone()
+                next_stack.push(frag.name.clone())
+                add_condition(mut used, frag.name)
+                let next_conditions = conditions.clone()
+                add_condition(mut next_conditions, frag.on_type)
+                if expand_set(frag.selections, 0u64, parent, fragments, mut fields, next_conditions, next_stack, mut used, depth, mut budget) is .Some(e) { return .Some(move e) }
+                break
+            }
+            if !found { return .Some("unknown fragment: ${node.name}") }
+            continue
+        }
+        if node.kind == "inline" {
+            let next_conditions = conditions.clone()
+            add_condition(mut next_conditions, node.condition)
+            if expand_set(nodes, i + 1u64, parent, fragments, mut fields, next_conditions, stack, mut used, depth, mut budget) is .Some(e) { return .Some(move e) }
+            continue
+        }
+        let id = 0u64
+        for j: u64 in 0..fields.len() {
+            if fields[j].parent != parent || fields[j].response_key != node.response_key { continue }
+            if fields[j].name != node.name || !same_arguments(fields[j].arguments, node.arguments) || fields[j].has_selection != node.selection {
+                return .Some("conflicting response key: ${node.response_key}")
+            }
+            id = j + 1u64
+            // All contributing fragments must be valid on this concrete object.
+            for k: u64 in 0..conditions.len() {
+                add_condition(mut fields[j].type_conditions, conditions[k])
+            }
+            break
+        }
+        if id == 0u64 {
+            if fields.len() >= MAX_FIELDS { return .Some("expanded field budget exceeded") }
+            fields.push(Field { name: node.name.clone(), response_key: node.response_key.clone(), parent: parent, arguments: node.arguments.clone(), type_conditions: conditions.clone(), has_selection: node.selection })
+            id = fields.len()
+        }
+        if node.selection {
+            if expand_set(nodes, i + 1u64, id, fragments, mut fields, [], stack, mut used, depth + 1u64, mut budget) is .Some(e) { return .Some(move e) }
+        }
+    }
+    .None
+}
+
+fn check_variable_references(fields: Vec<Field>, defs: Vec<VariableDefinition>) -> Option<str> {
+    let used = Vec.new<str>()
+    for i: u64 in 0..fields.len() {
+        for j: u64 in 0..fields[i].arguments.len() {
+            let name = fields[i].arguments[j].variable
+            if name.is_empty() { continue }
+            let found = false
+            for k: u64 in 0..defs.len() {
+                if defs[k].name == name { found = true; break }
+            }
+            if !found { return .Some("undefined variable: ${name}") }
+            add_condition(mut used, name)
+        }
+    }
+    for i: u64 in 0..defs.len() {
+        let found = false
+        for j: u64 in 0..used.len() {
+            if used[j] == defs[i].name { found = true; break }
+        }
+        if !found { return .Some("unused variable: ${defs[i].name}") }
+    }
+    .None
+}
+
+fn bind_fields(fields: Vec<Field>, vars: Vec<Variable>) -> Result<Vec<Field>, str> {
+    let out = Vec.new<Field>()
+    for i: u64 in 0..fields.len() {
+        let f = fields[i]
+        let args = Vec.new<Argument>()
+        for j: u64 in 0..f.arguments.len() {
+            let arg = f.arguments[j]
+            if arg.variable.is_empty() {
+                args.push(arg.clone())
+                continue
+            }
+            let found = false
+            for k: u64 in 0..vars.len() {
+                let v = vars[k]
+                if v.name == arg.variable {
+                    args.push(Argument { name: arg.name.clone(), value: v.value ?? 0i64, present: v.value is .Some(_), variable: arg.variable.clone(), nullable_without_default: v.nullable_without_default })
+                    found = true
+                    break
+                }
+            }
+            if !found { return .Err("undefined variable") }
+        }
+        out.push(Field { name: f.name.clone(), response_key: f.response_key.clone(), parent: f.parent, arguments: move args, type_conditions: f.type_conditions.clone(), has_selection: f.has_selection })
+    }
+    .Ok(move out)
+}
+
+pub fn parse(input: str) -> Result<Query, str> {
+    parse_operation(input, "", [])
+}
+
 pub fn parse_with_variables(input: str, supplied: Vec<VariableInput>) -> Result<Query, str> {
+    parse_operation(input, "", supplied)
+}
+
+/// Parse a bounded document, select one operation by name and bind only its
+/// variables. All operations are syntax-checked and all spreads are bounded.
+pub fn parse_operation(input: str, operation_name: str, supplied: Vec<VariableInput>) -> Result<Query, str> {
     if input.len() > MAX_QUERY_BYTES { return .Err("query byte limit exceeded") }
     if supplied.len() > MAX_VARIABLES { return .Err("variable budget exceeded") }
     for i: u64 in 0..supplied.len() {
@@ -219,35 +418,95 @@ pub fn parse_with_variables(input: str, supplied: Vec<VariableInput>) -> Result<
         }
     }
     let p = Parser { input: input.clone(), pos: 0u64 }
-    let operation_name = ""
-    let explicit_query = peek(mut p) != '{'
-    if explicit_query {
-        let .Some(kind) = read_name(mut p) else { return .Err("expected query operation") }
-        if kind != "query" { return .Err("only query operations are supported") }
-        if name_start(peek(mut p)) {
-            operation_name = read_name(mut p) ?? ""
-            if operation_name.is_empty() { return .Err("invalid operation name") }
+    let operations = Vec.new<Operation>()
+    let fragments = Vec.new<Fragment>()
+    let document_budget = MAX_DOCUMENT_NODES
+    skip(mut p)
+    while p.pos < p.input.len() {
+        let shorthand = peek(mut p) == '{'
+        if !shorthand {
+            let .Some(kind) = read_name(mut p) else { return .Err("expected operation or fragment definition") }
+            if kind == "fragment" {
+                if fragments.len() >= MAX_FRAGMENTS { return .Err("fragment budget exceeded") }
+                let .Some(name) = read_name(mut p) else { return .Err("expected fragment name") }
+                if name == "on" { return .Err("invalid fragment name") }
+                for i: u64 in 0..fragments.len() {
+                    if fragments[i].name == name { return .Err("duplicate fragment definition") }
+                }
+                if (read_name(mut p) ?? "") != "on" { return .Err("expected fragment type condition") }
+                let .Some(on_type) = read_name(mut p) else { return .Err("expected fragment type") }
+                let nodes = Vec.new<Selection>()
+                if read_set(mut p, mut nodes, 0u64, 1u64, mut document_budget) is .Some(e) { return .Err(move e) }
+                fragments.push(Fragment { name: move name, on_type: move on_type, selections: move nodes })
+                skip(mut p)
+                continue
+            }
+            if kind != "query" { return .Err("only query operations are supported") }
+        }
+        if operations.len() >= MAX_OPERATIONS { return .Err("operation budget exceeded") }
+        let name = if !shorthand && name_start(peek(mut p)) {
+            let .Some(n) = read_name(mut p) else { return .Err("invalid operation name") }
+            move n
+        } else { "" }
+        let defs = match read_variable_definitions(mut p) {
+            .Ok(v) => move v,
+            .Err(e) => return .Err(move e),
+        }
+        for i: u64 in 0..operations.len() {
+            if operations[i].name == name || name.is_empty() || operations[i].name.is_empty() { return .Err("duplicate operation or anonymous operation in multi-operation document") }
+        }
+        let nodes = Vec.new<Selection>()
+        if read_set(mut p, mut nodes, 0u64, 1u64, mut document_budget) is .Some(e) { return .Err(move e) }
+        operations.push(Operation { name: move name, definitions: move defs, selections: move nodes })
+        skip(mut p)
+    }
+    if operations.is_empty() { return .Err("no query operation") }
+    if operations.len() > 1u64 && operation_name.is_empty() { return .Err("operationName is required for multiple operations") }
+    let selected: Option<u64> = .None
+    for i: u64 in 0..operations.len() {
+        if operation_name.is_empty() || operations[i].name == operation_name { selected = .Some(i); break }
+    }
+    let .Some(index) = selected else { return .Err("operationName does not match document") }
+    let used_fragments = Vec.new<str>()
+    let selected_fields = Vec.new<Field>()
+    let other_operations = Vec.new<Vec<Field>>()
+    for i: u64 in 0..operations.len() {
+        let fields = Vec.new<Field>()
+        let budget = MAX_EXPANSION_STEPS
+        if expand_set(operations[i].selections, 0u64, 0u64, fragments, mut fields, [], [], mut used_fragments, 1u64, mut budget) is .Some(e) { return .Err(move e) }
+        if check_variable_references(fields, operations[i].definitions) is .Some(e) { return .Err(move e) }
+        if i == index {
+            selected_fields = move fields
+        } else {
+            let definitions = operations[i].definitions
+            let symbolic = Vec.new<Variable>()
+            for j: u64 in 0..definitions.len() {
+                let def = definitions[j]
+                symbolic.push(Variable { name: def.name.clone(), value: .None, nullable_without_default: !def.required && def.default_value is .None })
+            }
+            let checked = match bind_fields(fields, symbolic) {
+                .Ok(v) => move v,
+                .Err(e) => return .Err(move e),
+            }
+            other_operations.push(move checked)
         }
     }
-    let vars = match read_variables(mut p, supplied) {
+    for i: u64 in 0..fragments.len() {
+        let found = false
+        for j: u64 in 0..used_fragments.len() {
+            if used_fragments[j] == fragments[i].name { found = true; break }
+        }
+        if !found { return .Err("unused fragment: ${fragments[i].name}") }
+    }
+    let vars = match bind_variables(operations[index].definitions, supplied) {
         .Ok(v) => move v,
         .Err(e) => return .Err(move e),
     }
-    if !explicit_query && !vars.is_empty() { return .Err("shorthand query cannot declare variables") }
-    let fields = Vec.new<Field>()
-    if read_set(mut p, mut fields, vars, 0u64, 1u64) is .Some(e) { return .Err(move e) }
-    skip(mut p)
-    if p.pos != p.input.len() { return .Err("unexpected trailing input") }
-    for i: u64 in 0..vars.len() {
-        let used = false
-        for j: u64 in 0..fields.len() {
-            for a: u64 in 0..fields[j].arguments.len() {
-                if fields[j].arguments[a].variable == vars[i].name { used = true }
-            }
-        }
-        if !used { return .Err("unused variable: ${vars[i].name}") }
+    let bound = match bind_fields(selected_fields, vars) {
+        .Ok(v) => move v,
+        .Err(e) => return .Err(move e),
     }
-    .Ok(Query { operation_name: move operation_name, fields: move fields })
+    .Ok(Query { operation_name: operations[index].name.clone(), fields: move bound, other_operations: move other_operations })
 }
 
 pub fn argument(field: Field, name: str) -> Option<i64> {
@@ -387,6 +646,14 @@ pub fn validate(query: Query, rules: Vec<FieldRule>, root_type: str) -> Option<s
 /// Return schema object types indexed by field ID (zero is the root).
 /// Scalars have an empty type-map entry.
 pub fn validated_types(query: Query, rules: Vec<FieldRule>, root_type: str) -> Result<Vec<str>, str> {
+    for i: u64 in 0..query.other_operations.len() {
+        let other = Query { operation_name: "", fields: query.other_operations[i].clone() }
+        if validate_fields(other, rules, root_type, true) is .Err(e) { return .Err(move e) }
+    }
+    validate_fields(query, rules, root_type, false)
+}
+
+fn validate_fields(query: Query, rules: Vec<FieldRule>, root_type: str, symbolic: bool) -> Result<Vec<str>, str> {
     let types = Vec.new<str>()
     types.push(root_type.clone())
     for i: u64 in 0..query.fields.len() {
@@ -394,6 +661,9 @@ pub fn validated_types(query: Query, rules: Vec<FieldRule>, root_type: str) -> R
         if field.parent >= types.len() { return .Err("invalid selection parent") }
         let parent_type = types[field.parent]
         if parent_type.is_empty() { return .Err("scalar field cannot have children") }
+        for c: u64 in 0..field.type_conditions.len() {
+            if field.type_conditions[c] != parent_type { return .Err("fragment type condition does not match ${parent_type}") }
+        }
         if field.name == "__typename" {
             if !field.arguments.is_empty() || has_children(query, i + 1u64) { return .Err("invalid __typename selection") }
             types.push("")
@@ -422,7 +692,15 @@ pub fn validated_types(query: Query, rules: Vec<FieldRule>, root_type: str) -> R
             }
             for a: u64 in 0..rule.arguments.len() {
                 let ar = rule.arguments[a]
-                if ar.required && ar.default_value is .None && argument(field, ar.name) is .None { return .Err("required argument: ${ar.name}") }
+                if ar.required && ar.default_value is .None && argument(field, ar.name) is .None {
+                    let declared = false
+                    if symbolic {
+                        for k: u64 in 0..field.arguments.len() {
+                            if field.arguments[k].name == ar.name && !field.arguments[k].variable.is_empty() { declared = true; break }
+                        }
+                    }
+                    if !declared { return .Err("required argument: ${ar.name}") }
+                }
             }
             types.push(rule.child_type.clone())
             break
@@ -600,10 +878,9 @@ pub fn parse_request(raw: str) -> Result<Query, str> {
             _ => return .Err("unknown request field"),
         }
     }
-    let q = match parse_with_variables(query_text, supplied) {
+    let q = match parse_operation(query_text, operation, supplied) {
         .Ok(v) => move v,
         .Err(e) => return .Err(move e),
     }
-    if !operation.is_empty() && operation != q.operation_name { return .Err("operationName does not match query") }
     .Ok(move q)
 }
