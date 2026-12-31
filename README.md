@@ -1,8 +1,40 @@
-# Transfusion
+<p align="center">
+  <img src="assets/logo.png" alt="Transfusion logo" width="160" />
+</p>
 
-[Docs](https://transfusion-docs-nsbfaundda-nw.a.run.app/docs) | [Overview site](https://transfusion-docs-nsbfaundda-nw.a.run.app) | [Architecture](docs/architecture.md) | [bloodanything](https://github.com/medlabib/bloodanything) | [Blood](https://github.com/anomalyco/blood) | [Issues](https://github.com/medlabib/transfusion/issues)
+<h1 align="center">Transfusion</h1>
 
-Transfusion (`0.3.0-alpha`) is five backend libraries and a single-binary backend framework written in [Blood](https://github.com/anomalyco/blood) `0.0.28`. It follows Django's layout: settings, migrations, an ORM, users, CSRF, an HTML admin UI, background jobs, HTTP/1.1, a pure-Blood RESP2 server, and MCP JSON-RPC 2.0 handlers.
+<p align="center">
+  Five backend libraries and a Django-style single-binary framework written in <a href="https://github.com/anomalyco/blood">Blood</a>.
+</p>
+
+<p align="center">
+  <a href="https://github.com/medlabib/transfusion/releases/tag/v0.3.0-alpha"><img src="https://img.shields.io/badge/release-v0.3.0--alpha-991b1b.svg" alt="Release: v0.3.0-alpha" /></a>
+  <img src="https://img.shields.io/badge/status-pre--alpha%20%7C%20not%20for%20production-dc2626.svg" alt="Status: pre-alpha, not for production" />
+  <a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/blood-v0.0.28-7f1d1d.svg" alt="Blood v0.0.28" /></a>
+  <a href="https://github.com/medlabib/bloodanything"><img src="https://img.shields.io/badge/ported%20with-bloodanything%20(8.00x)-b91c1c.svg" alt="Ported with bloodanything (8.00x)" /></a>
+  <img src="https://img.shields.io/badge/libs-5%20standalone-6b1414.svg" alt="5 standalone libraries" />
+  <img src="https://img.shields.io/badge/MCP-JSON--RPC%202.0-450a0a.svg" alt="MCP JSON-RPC 2.0" />
+  <a href="https://transfusion-docs-nsbfaundda-nw.a.run.app/docs"><img src="https://img.shields.io/badge/docs-live-181715.svg" alt="Live documentation" /></a>
+</p>
+
+<p align="center">
+  <a href="https://transfusion-docs-nsbfaundda-nw.a.run.app/">Live site</a> ·
+  <a href="https://transfusion-docs-nsbfaundda-nw.a.run.app/docs">Docs</a> ·
+  <a href="https://github.com/medlabib/transfusion/releases">Releases</a> ·
+  <a href="https://github.com/medlabib/transfusion/tags">Tags</a> ·
+  <a href="#libraries">Libraries</a> ·
+  <a href="#build-and-run">Quickstart</a> ·
+  <a href="#quick-requests">Examples</a> ·
+  <a href="#tests-and-measurements">Benchmarks</a> ·
+  <a href="docs/architecture.md">Architecture</a> ·
+  <a href="https://github.com/medlabib/bloodanything">bloodanything</a> ·
+  <a href="https://github.com/medlabib/transfusion/issues">Issues</a>
+</p>
+
+---
+
+Built on [Blood](https://github.com/anomalyco/blood) `0.0.28`, Transfusion (`0.3.0-alpha`) bundles settings, migrations, an ORM, users, CSRF, an HTML admin UI, background jobs, HTTP/1.1, a pure-Blood RESP2 server, and MCP JSON-RPC 2.0 handlers into one executable.
 
 The query filter parser started in Python ([`ports/query_spec/query_spec.py`](ports/query_spec/query_spec.py)) and was ported to Blood with [medlabib/bloodanything](https://github.com/medlabib/bloodanything).
 
