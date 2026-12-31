@@ -1,0 +1,552 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Documentation: Transfusion</title>
+  <meta name="description" content="Pre-alpha (not for production use). Reference for Transfusion Blood libraries, CLI, HTTP/JWT/Crypto/MCP APIs, environment variables, architecture, audit history, and bloodanything query parser port.">
+  <meta name="robots" content="index, follow">
+  <meta name="author" content="medlabib">
+  <link rel="canonical" href="https://medlabib.github.io/transfusion/docs/">
+  <meta name="theme-color" content="#f7f5f0" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#111113" media="(prefers-color-scheme: dark)">
+  <link rel="icon" type="image/svg+xml" href="../favicon.svg">
+  <link rel="icon" type="image/png" sizes="64x64" href="../favicon.png">
+  <link rel="apple-touch-icon" sizes="180x180" href="../apple-touch-icon.png">
+  <meta property="og:type" content="article">
+  <meta property="og:site_name" content="Transfusion">
+  <meta property="og:title" content="Documentation: Transfusion (pre-alpha)">
+  <meta property="og:description" content="Pre-alpha, not for production use. CLI reference, library APIs, HTTP/JWT/Crypto/MCP routes, environment variables, architecture, and audit history for Transfusion 0.3.0-alpha.">
+  <meta property="og:url" content="https://medlabib.github.io/transfusion/docs/">
+  <meta property="og:image" content="https://medlabib.github.io/transfusion/og.png">
+  <meta property="og:image:type" content="image/png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="Transfusion documentation card">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Documentation: Transfusion (pre-alpha)">
+  <meta name="twitter:description" content="Pre-alpha, not for production use. Reference for five standalone Blood backend libraries and the Transfusion framework binary.">
+  <meta name="twitter:image" content="https://medlabib.github.io/transfusion/og.png">
+  <meta name="twitter:image:alt" content="Transfusion documentation card">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "TechArticle",
+    "headline": "Transfusion documentation",
+    "description": "Pre-alpha (not for production use). CLI, architecture, library APIs, HTTP/JWT/Crypto/MCP routes, environment variables, and bloodanything port details.",
+    "url": "https://medlabib.github.io/transfusion/docs/",
+    "author": {
+      "@type": "Person",
+      "name": "medlabib",
+      "url": "https://github.com/medlabib"
+    },
+    "about": {
+      "@type": "SoftwareSourceCode",
+      "name": "Transfusion",
+      "codeRepository": "https://github.com/medlabib/transfusion",
+      "programmingLanguage": "Blood"
+    }
+  }
+  </script>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@400;500;600&family=Source+Serif+4:wght@500;600&display=swap">
+  <link rel="stylesheet" href="../styles.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to documentation</a>
+  <div id="live-announcer" class="sr-only" aria-live="polite" aria-atomic="true"></div>
+
+  <header class="site-header">
+    <div class="wrap header-inner">
+      <a class="brand" href="../">
+        <img class="brand-mark" src="../logo.png" alt="" width="28" height="28">
+        <span>Transfusion</span>
+        <span class="brand-ver">0.3.0-alpha</span>
+      </a>
+
+      <nav class="nav-primary" aria-label="Primary">
+        <ul class="nav-links">
+          <li><a href="../">Overview</a></li>
+          <li><a href="./" aria-current="page">Docs</a></li>
+          <li><a href="../#benchmarks">Benchmarks</a></li>
+          <li><a href="../#bloodanything">bloodanything</a></li>
+          <li><a href="https://github.com/medlabib/transfusion">GitHub</a></li>
+        </ul>
+
+        <div class="header-actions">
+          <button id="theme-toggle" class="icon-btn" type="button" aria-label="Switch theme">
+            <span id="theme-toggle-label">Dark</span>
+          </button>
+          <button class="icon-btn menu-toggle" type="button" popovertarget="mobile-nav-menu" aria-controls="mobile-nav-menu" aria-expanded="false">
+            Menu
+          </button>
+        </div>
+      </nav>
+    </div>
+
+    <div id="mobile-nav-menu" class="mobile-menu" popover="auto">
+      <ul aria-label="Mobile navigation">
+        <li><a href="../">Overview</a></li>
+        <li><a href="./" aria-current="page">Docs</a></li>
+        <li><a href="#getting-started">Getting started</a></li>
+        <li><a href="#cli">CLI commands</a></li>
+        <li><a href="#libraries">Library APIs</a></li>
+        <li><a href="#http-api">HTTP and Auth</a></li>
+        <li><a href="#mcp">MCP tools</a></li>
+        <li><a href="#env-vars">Environment vars</a></li>
+        <li><a href="https://github.com/medlabib/transfusion">GitHub</a></li>
+      </ul>
+    </div>
+  </header>
+
+  <div class="wrap docs-shell">
+    <aside class="docs-sidebar" aria-label="On this page">
+      <p class="docs-toc-title">Sections</p>
+      <ul class="docs-toc">
+        <li><a href="#getting-started">Getting started</a></li>
+        <li><a href="#cli">CLI reference</a></li>
+        <li><a href="#architecture">Architecture</a></li>
+        <li><a href="#libraries">Library APIs</a></li>
+        <li><a href="#http-api">HTTP, auth, and security</a></li>
+        <li><a href="#mcp">MCP JSON-RPC 2.0</a></li>
+        <li><a href="#env-vars">Environment variables</a></li>
+        <li><a href="#bloodanything-port">bloodanything port</a></li>
+        <li><a href="#testing">Tests and audits</a></li>
+        <li><a href="#known-limits">Known limits</a></li>
+      </ul>
+    </aside>
+
+    <main id="main" class="docs-content">
+      <section class="docs-section" id="getting-started">
+        <h1>Documentation</h1>
+        <div class="notice">
+          <strong>Pre-alpha:</strong> Transfusion is not for production use. Blood's <code>pkg/tls</code> is unaudited, and external <code>pg</code>/<code>redis</code> adapters only compile-check.
+        </div>
+        <p>
+          Building requires <a href="https://github.com/anomalyco/blood">Blood</a> <code>0.0.28</code>
+          and Clang 16+. <a href="https://github.com/medlabib/transfusion/blob/main/package.blood"><code>package.blood</code></a>
+          declares <code>ffi: Ffi {}</code> with zero custom C symbols solely to call
+          <code>std.os.peer_addr</code> for per-IP rate limiting. Source lives at
+          <a href="https://github.com/medlabib/transfusion">github.com/medlabib/transfusion</a>.
+        </p>
+
+        <div class="code-block">
+          <div class="code-bar">
+            <span class="code-label">sh: build, migrate, create user, start servers</span>
+            <button class="copy-btn" type="button">Copy</button>
+          </div>
+          <pre role="region" tabindex="0" aria-label="Build and start commands"><code>git clone https://github.com/medlabib/transfusion.git
+cd transfusion
+blood pkg lock
+blood build --release -o transfusion
+
+export TRANSFUSION_API_KEY=<span class="tok-str">"dev-secret"</span>
+export TRANSFUSION_JWT_SECRET=<span class="tok-str">"$(openssl rand -hex 24)"</span>
+export TRANSFUSION_ENCRYPTION_KEY=<span class="tok-str">"$(openssl rand -hex 32)"</span>
+
+./transfusion migrate
+./transfusion createsuperuser --username admin --password <span class="tok-str">"change-me-123"</span> --role admin
+./transfusion serve --host 127.0.0.1 --port 8000
+
+<span class="tok-com"># Optional: embedded RESP2 server with disk AOF persistence</span>
+export TRANSFUSION_REDIS_PASSWORD=<span class="tok-str">"change-me-redis"</span>
+./transfusion redis-serve --host 127.0.0.1 --port 6379 --aof redis.aof</code></pre>
+        </div>
+
+        <p>
+          On multi-user hosts, omit <code>--password</code> and set <code>TRANSFUSION_ADMIN_PASSWORD</code>
+          instead so credentials stay out of process listings. Bad flags, unknown commands, and config
+          errors exit with status <code>1</code>.
+        </p>
+      </section>
+
+      <section class="docs-section" id="cli">
+        <h2>CLI reference <a class="heading-link" href="#cli" aria-label="Link to CLI reference">#</a></h2>
+        <p>All subcommands run from the <code>transfusion</code> binary defined in <a href="https://github.com/medlabib/transfusion/blob/main/src/main.blood"><code>src/main.blood</code></a>.</p>
+
+        <div class="code-block">
+          <div class="code-bar">
+            <span class="code-label">text: subcommands</span>
+            <button class="copy-btn" type="button">Copy</button>
+          </div>
+          <pre role="region" tabindex="0" aria-label="Transfusion CLI usage"><code>transfusion serve [--host H] [--port P] [--db PATH] [--dev] [--tls-cert CERT --tls-key KEY]
+transfusion redis-serve [--host H] [--port P] [--aof PATH]
+transfusion migrate [--db PATH]
+transfusion check [--db PATH]
+transfusion createsuperuser --username U [--password P] [--role admin|user|agent] [--db PATH]
+transfusion jobs list|run [--db PATH]
+transfusion routes
+transfusion mcp --stdio [--db PATH]
+transfusion doctor</code></pre>
+        </div>
+
+        <p>
+          <code>redis-serve</code> defaults to <code>TRANSFUSION_REDIS_PORT</code> (<code>6379</code>), binds
+          an explicit <code>--port</code> directly, and refuses to bind outside <code>127.0.0.1</code>
+          or <code>localhost</code> without <code>TRANSFUSION_REDIS_PASSWORD</code>. Passing <code>--aof</code>
+          overrides <code>TRANSFUSION_REDIS_AOF_PATH</code>, replays the file at startup, and rewrites a bounded
+          snapshot via <code>std.sys.Fs.write</code> on mutations.
+        </p>
+      </section>
+
+      <section class="docs-section" id="architecture">
+        <h2>Architecture <a class="heading-link" href="#architecture" aria-label="Link to Architecture">#</a></h2>
+        <p>
+          <a href="https://github.com/medlabib/transfusion/blob/main/workspace.blood"><code>workspace.blood</code></a>
+          sets <code>members = [".", "libs/*"]</code>. State stays linearly owned inside
+          <code>TransfusionApp</code> (<code>db</code>, <code>cfg</code>, <code>seq</code>, <code>limiter</code>,
+          <code>query_cache</code>, <code>metrics</code>, <code>last_tick_ns</code>) without global mutable
+          singletons or mutexes. See the full file map in
+          <a href="https://github.com/medlabib/transfusion/blob/main/docs/architecture.md"><code>docs/architecture.md</code></a>.
+        </p>
+
+        <div class="arch-diagram" role="img" aria-label="Data flow from HTTP, TLS, RESP2, and MCP stdio into Transfusion reactors, router dispatch, Transfusion libraries, admin UI, MCP, ORM, and SQLite v4">
+          <svg viewBox="0 0 760 220" xmlns="http://www.w3.org/2000/svg">
+            <rect x="10" y="72" width="130" height="76" rx="5" fill="var(--surface-muted)" stroke="var(--border-ui)" stroke-width="1.2"/>
+            <text x="75" y="102" text-anchor="middle" font-family="IBM Plex Sans, sans-serif" font-size="12" font-weight="600" fill="var(--ink)">Clients</text>
+            <text x="75" y="121" text-anchor="middle" font-family="IBM Plex Mono, monospace" font-size="10" fill="var(--ink-secondary)">HTTP/1.1 · TLS 1.3</text>
+            <text x="75" y="136" text-anchor="middle" font-family="IBM Plex Mono, monospace" font-size="10" fill="var(--ink-secondary)">RESP2 · MCP stdio</text>
+
+            <line x1="140" y1="110" x2="178" y2="110" stroke="var(--border-ui)" stroke-width="1.4"/>
+            <polygon points="178,106 186,110 178,114" fill="var(--border-ui)"/>
+
+            <rect x="188" y="34" width="160" height="68" rx="5" fill="var(--surface)" stroke="var(--border-ui)" stroke-width="1.2"/>
+            <text x="268" y="61" text-anchor="middle" font-family="IBM Plex Mono, monospace" font-size="11" font-weight="600" fill="var(--ink)">http_app.blood</text>
+            <text x="268" y="80" text-anchor="middle" font-family="IBM Plex Sans, sans-serif" font-size="10.5" fill="var(--ink-secondary)">Poll reactor · 64 conns</text>
+            <text x="268" y="94" text-anchor="middle" font-family="IBM Plex Sans, sans-serif" font-size="10" fill="var(--ink-secondary)">peer_addr · 15s deadline</text>
+
+            <rect x="188" y="124" width="160" height="68" rx="5" fill="var(--surface)" stroke="var(--border-ui)" stroke-width="1.2"/>
+            <text x="268" y="151" text-anchor="middle" font-family="IBM Plex Mono, monospace" font-size="11" font-weight="600" fill="var(--ink)">transfusion_redis</text>
+            <text x="268" y="170" text-anchor="middle" font-family="IBM Plex Sans, sans-serif" font-size="10.5" fill="var(--ink-secondary)">RESP2 Poll · AUTH</text>
+            <text x="268" y="184" text-anchor="middle" font-family="IBM Plex Sans, sans-serif" font-size="10" fill="var(--ink-secondary)">3-strike · AOF snapshot</text>
+
+            <line x1="348" y1="68" x2="388" y2="68" stroke="var(--border-ui)" stroke-width="1.4"/>
+            <polygon points="388,64 396,68 388,72" fill="var(--border-ui)"/>
+
+            <rect x="398" y="20" width="164" height="96" rx="5" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="1.2"/>
+            <text x="480" y="46" text-anchor="middle" font-family="IBM Plex Mono, monospace" font-size="11" font-weight="600" fill="var(--ink)">router_dispatch.blood</text>
+            <text x="480" y="65" text-anchor="middle" font-family="IBM Plex Sans, sans-serif" font-size="10.5" fill="var(--ink-secondary)">rate limit · RBAC · CSRF</text>
+            <text x="480" y="81" text-anchor="middle" font-family="IBM Plex Sans, sans-serif" font-size="10.5" fill="var(--ink-secondary)">CORS · LRU cache · metrics</text>
+            <text x="480" y="99" text-anchor="middle" font-family="IBM Plex Mono, monospace" font-size="9.5" fill="var(--accent)">transfusion_wire.blood</text>
+
+            <rect x="398" y="132" width="164" height="60" rx="5" fill="var(--surface)" stroke="var(--border-ui)" stroke-width="1.2"/>
+            <text x="480" y="158" text-anchor="middle" font-family="IBM Plex Sans, sans-serif" font-size="11" font-weight="600" fill="var(--ink)">Standalone libs</text>
+            <text x="480" y="176" text-anchor="middle" font-family="IBM Plex Mono, monospace" font-size="9.5" fill="var(--ink-secondary)">schema · crypto · security · obs</text>
+
+            <line x1="480" y1="116" x2="480" y2="128" stroke="var(--border-ui)" stroke-width="1.2"/>
+            <line x1="562" y1="68" x2="594" y2="68" stroke="var(--border-ui)" stroke-width="1.4"/>
+            <polygon points="594,64 602,68 594,72" fill="var(--border-ui)"/>
+
+            <rect x="604" y="20" width="146" height="58" rx="5" fill="var(--surface)" stroke="var(--border-ui)" stroke-width="1.2"/>
+            <text x="677" y="45" text-anchor="middle" font-family="IBM Plex Mono, monospace" font-size="10.5" font-weight="600" fill="var(--ink)">admin_ui · mcp_rpc</text>
+            <text x="677" y="63" text-anchor="middle" font-family="IBM Plex Sans, sans-serif" font-size="10" fill="var(--ink-secondary)">Escaped HTML · 11 tools</text>
+
+            <rect x="604" y="96" width="146" height="96" rx="5" fill="var(--surface)" stroke="var(--border-ui)" stroke-width="1.2"/>
+            <text x="677" y="122" text-anchor="middle" font-family="IBM Plex Mono, monospace" font-size="10.5" font-weight="600" fill="var(--ink)">orm · query_parser</text>
+            <text x="677" y="140" text-anchor="middle" font-family="IBM Plex Sans, sans-serif" font-size="10" fill="var(--ink-secondary)">bloodanything port</text>
+            <text x="677" y="159" text-anchor="middle" font-family="IBM Plex Mono, monospace" font-size="10" fill="var(--accent)">bsqlite v4 (WAL)</text>
+            <text x="677" y="176" text-anchor="middle" font-family="IBM Plex Sans, sans-serif" font-size="9.5" fill="var(--ink-secondary)">revoked_jtis · audit · jobs</text>
+
+            <line x1="562" y1="90" x2="602" y2="128" stroke="var(--border-ui)" stroke-width="1.2"/>
+          </svg>
+        </div>
+
+        <p>
+          Blood's <code>http.Handler.handle</code> omits <code>needs { std.sys.Fs, std.sys.Clock }</code>,
+          so <a href="https://github.com/medlabib/transfusion/blob/main/src/http_app.blood"><code>src/http_app.blood</code></a>
+          calls <code>http.parse_head</code> and <code>http.begin_response</code> inside <code>std.sys.Poll</code>.
+          <code>std.sys.Net.accept_nonblocking</code> returns only <code>std.os.Fd</code>; calling
+          <code>std.os.peer_addr(fd)</code> gives real peer-IP keying with no custom C code.
+        </p>
+      </section>
+
+      <section class="docs-section" id="libraries">
+        <h2>Library APIs <a class="heading-link" href="#libraries" aria-label="Link to Library APIs">#</a></h2>
+
+        <div class="lib-card" id="lib-schema">
+          <div class="lib-head">
+            <h3><a href="https://github.com/medlabib/transfusion/blob/main/libs/transfusion_schema/src/schema.blood">libs/transfusion_schema</a></h3>
+            <span class="lib-caps">needs: none</span>
+          </div>
+          <p>Validation and coercion with a top-level JSON key scanner for <code>forbid_extra</code>, strict email/slug/URL/UUID checks, and <a href="https://json-schema.org/draft/2020-12">JSON Schema Draft 2020-12</a> export.</p>
+          <div class="api-list">FieldKind · FieldRule.{str_field, int_field, bool_field, email_field, slug_field, url_field, uuid_field, enum_field}
+Schema · ValidationIssue · ValidatedData.{ok, get_str, get_i64, get_bool}
+is_valid_slug · is_valid_email · is_valid_http_url · is_valid_uuid
+validate_json(schema, raw_json) · validate_form(schema, form) · errors_json(issues) · to_json_schema(schema)</div>
+        </div>
+
+        <div class="lib-card" id="lib-crypto">
+          <div class="lib-head">
+            <h3><a href="https://github.com/medlabib/transfusion/blob/main/libs/transfusion_crypto/src/crypto.blood">libs/transfusion_crypto</a></h3>
+            <span class="lib-caps">needs: Random, Clock</span>
+          </div>
+          <p>Pins <code>alg</code> per <code>KeyEntry</code>, rejects duplicate or <code>:</code>-containing <code>kid</code> values, binds length-prefixed <code>v1:&lt;kid&gt;:&lt;alg&gt;|</code> into AEAD AAD, wipes buffers on error and return paths, and fails closed in <code>open_field</code> on plaintext or unknown prefixes.</p>
+          <div class="api-list">AeadAlg · CryptoError · KeyEntry · Keyring.{from_hex, add_key_hex, add_key_hex_alg, wipe}
+alg_name · parse_alg · copy_key32 · derive_subkey · derive_key32 · blind_index
+sign_hmac_b64 · verify_hmac_b64 · ed25519_sign_b64 · ed25519_verify_b64
+seal_envelope · open_envelope · seal_field · open_field · seal_token · open_token</div>
+        </div>
+
+        <div class="lib-card" id="lib-security">
+          <div class="lib-head">
+            <h3><a href="https://github.com/medlabib/transfusion/blob/main/libs/transfusion_security/src/security.blood">libs/transfusion_security</a></h3>
+            <span class="lib-caps">needs: Random, Clock</span>
+          </div>
+          <p>Rejects <code>alg:none</code> and mismatched claim types, checks <code>exp</code>/<code>nbf</code>/<code>iat</code> without overflow, clamps <a href="https://datatracker.ietf.org/doc/html/rfc6238">TOTP</a> skew to <code>0..=10</code>, percent-encodes <code>otpauth://</code> URIs, blocks <code>*</code> CORS origins with credentials or CR/LF, and supports multi-<code>v1</code> webhook verification.</p>
+          <div class="api-list">JwtAlg · SecurityError · JwtClaims · JwtPolicy
+jwt_sign_hs256 · jwt_sign_eddsa · jwt_verify_hs256 · jwt_verify_eddsa
+hotp_code · totp_code · verify_totp_step · verify_totp · otpauth_uri
+hash_secret_sha256 · generate_api_key · verify_api_key · generate_recovery_codes
+sign_webhook · verify_webhook · CorsPolicy · cors_headers
+is_safe_redirect · is_sensitive_key · redact_value · hsts_header</div>
+        </div>
+
+        <div class="lib-card" id="lib-redis">
+          <div class="lib-head">
+            <h3><a href="https://github.com/medlabib/transfusion/tree/main/libs/transfusion_redis/src">libs/transfusion_redis</a></h3>
+            <span class="lib-caps">needs: Net, Poll, Clock, Fs</span>
+          </div>
+          <p>Streaming RESP2 codec (<a href="https://github.com/medlabib/transfusion/blob/main/libs/transfusion_redis/src/resp.blood"><code>resp.blood</code></a>) capped at depth <code>8</code>, array <code>1024</code>, bulk <code>1 MiB</code>, and <code>4096</code> nodes with CRLF sanitization. Store (<a href="https://github.com/medlabib/transfusion/blob/main/libs/transfusion_redis/src/store.blood"><code>store.blood</code></a>) enforces <code>WRONGTYPE</code>, safe <code>i64</code> math, single-alloc <code>LPUSH</code>, and <code>MSET</code> pre-checks. Server (<a href="https://github.com/medlabib/transfusion/blob/main/libs/transfusion_redis/src/server.blood"><code>server.blood</code></a>) adds 3-strike/20-per-10s <code>AUTH</code> throttling, listener disarm/re-arm at 64 sockets, <code>EINTR</code> retries, 15s command deadlines, and per-command flushing.</p>
+          <div class="api-list">RespVal · ParseOutcome · parse_resp · encode_resp · encode_command · resp_to_args
+ZEntry · RedisStore.{new, exec_at, exec, export_aof, replay_aof} · key_type
+serve_redis(listener, mut store, require_pass)
+serve_redis_with_aof(listener, mut store, require_pass, aof_path)</div>
+        </div>
+
+        <div class="lib-card" id="lib-obs">
+          <div class="lib-head">
+            <h3><a href="https://github.com/medlabib/transfusion/blob/main/libs/transfusion_obs/src/obs.blood">libs/transfusion_obs</a></h3>
+            <span class="lib-caps">needs: Clock, Stdio</span>
+          </div>
+          <p>Mutex-free Prometheus registry with <code># HELP</code>/<code># TYPE</code>, <code>2xx</code>/<code>3xx</code>/<code>4xx</code>/<code>5xx</code> counters, and label escaping; redacted JSON logging blocking reserved key shadowing; overflow-safe pagination envelope.</p>
+          <div class="api-list">LogLevel · level_str · format_log_json · log_event
+Metrics.{new, observe_request, render_prometheus} · page_envelope</div>
+        </div>
+      </section>
+
+      <section class="docs-section" id="http-api">
+        <h2>HTTP, auth, and security <a class="heading-link" href="#http-api" aria-label="Link to HTTP, auth, and security">#</a></h2>
+        <p>
+          Passwords in <a href="https://github.com/medlabib/transfusion/blob/main/src/users.blood"><code>src/users.blood</code></a>
+          use <code>std.crypto.argon2id</code> at the
+          <a href="https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html">OWASP minimum</a>
+          (<code>19456 KiB</code>, 2 iterations, 1 lane, 32-byte tag, 1024-byte cap), running a dummy hash
+          check on missing or inactive accounts. Sessions store SHA-256 hashes joined against live
+          <code>transfusion_users.is_active</code> and <code>role</code>.
+        </p>
+
+        <div tabindex="0" role="region" aria-labelledby="routes-caption" class="table-wrapper">
+          <table>
+            <caption id="routes-caption">Routes wired in src/router_dispatch.blood</caption>
+            <thead>
+              <tr>
+                <th scope="col">Method and path</th>
+                <th scope="col">Access</th>
+                <th scope="col">Purpose</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr><th scope="row">GET /health · /ready</th><td data-label="Access">Public</td><td data-label="Purpose">Liveness and SQLite readiness checks.</td></tr>
+              <tr><th scope="row">GET /.well-known/agent.json · /openapi.json</th><td data-label="Access">Public</td><td data-label="Purpose">Agent manifest and OpenAPI 3.1 document from <a href="https://github.com/medlabib/transfusion/blob/main/src/manifest.blood"><code>src/manifest.blood</code></a>.</td></tr>
+              <tr><th scope="row">GET /api/v1/schemas</th><td data-label="Access">Public</td><td data-label="Purpose">Draft 2020-12 JSON Schemas for Project, Item, and Login.</td></tr>
+              <tr><th scope="row">GET /metrics</th><td data-label="Access"><code>admin</code>, <code>agent</code></td><td data-label="Purpose">Prometheus exposition (public only when <code>TRANSFUSION_PUBLIC_METRICS=true</code>).</td></tr>
+              <tr><th scope="row">POST /api/v1/auth/login · /token</th><td data-label="Access">Public</td><td data-label="Purpose">Password auth (whitespace preserved) issuing session or HS256 JWT with 16-byte <code>jti</code>.</td></tr>
+              <tr><th scope="row">GET /api/v1/auth/me · POST /logout</th><td data-label="Access">Authenticated</td><td data-label="Purpose">Current actor check; logout revokes session or inserts JWT <code>jti</code> into <code>transfusion_revoked_jtis</code>.</td></tr>
+              <tr><th scope="row">GET/POST /api/v1/projects · /items</th><td data-label="Access"><code>admin</code>, <code>agent</code>, <code>user</code></td><td data-label="Purpose">CRUD with query filters, <code>dry_run=1</code>, and <code>Idempotency-Key</code> (deletes deny <code>user</code>).</td></tr>
+              <tr><th scope="row">POST /api/v1/crypto/seal · /open</th><td data-label="Access"><code>admin</code>, <code>agent</code></td><td data-label="Purpose">HKDF subkey (<code>transfusion.api.crypto.v1</code>), strict JSON/UTF-8, bounded <code>aad</code>/payload, wiped buffers, audit rows.</td></tr>
+              <tr><th scope="row">GET/POST /api/v1/jobs · /jobs/run · /audit</th><td data-label="Access"><code>admin</code>, <code>agent</code></td><td data-label="Purpose">Background job inspection, enqueueing, execution, and append-only audit log.</td></tr>
+              <tr><th scope="row">POST /mcp</th><td data-label="Access">Authenticated</td><td data-label="Purpose">Stateless MCP JSON-RPC 2.0 dispatcher with per-tool RBAC.</td></tr>
+              <tr><th scope="row">GET/POST /admin/*</th><td data-label="Access">Session + CSRF</td><td data-label="Purpose">Escaped HTML pages in <a href="https://github.com/medlabib/transfusion/blob/main/src/admin_ui.blood"><code>src/admin_ui.blood</code></a>.</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <p>
+          Roles split cleanly: <code>admin</code> accesses everything including <code>/admin/users</code>;
+          <code>agent</code> gets API CRUD, audit, jobs, <code>/metrics</code>, crypto routes, and MCP;
+          <code>user</code> can read, create, and update projects and items only. CSRF protection in
+          <a href="https://github.com/medlabib/transfusion/blob/main/src/csrf.blood"><code>src/csrf.blood</code></a>
+          uses a double-submit cookie on <code>/admin/login</code>, per-session tokens on unsafe calls,
+          <code>Origin</code>/<code>Referer</code> checks against lowercase <code>Host</code>,
+          <code>HttpOnly; SameSite=Lax</code>, and <code>__Host-</code> + <code>Secure</code> under TLS or
+          <code>TRANSFUSION_COOKIE_SECURE=true</code>. Admin responses send
+          <code>default-src 'self'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'</code>.
+        </p>
+      </section>
+
+      <section class="docs-section" id="mcp">
+        <h2>MCP JSON-RPC 2.0 <a class="heading-link" href="#mcp" aria-label="Link to MCP JSON-RPC 2.0">#</a></h2>
+        <p>
+          Served over <code>POST /mcp</code> and <code>transfusion mcp --stdio [--db PATH]</code> (1 MiB UTF-8 line cap)
+          by <a href="https://github.com/medlabib/transfusion/blob/main/src/mcp_rpc.blood"><code>src/mcp_rpc.blood</code></a>.
+          Mutations clear the query cache only when they succeed. Protocol reference:
+          <a href="https://modelcontextprotocol.io/">modelcontextprotocol.io</a>.
+        </p>
+
+        <div tabindex="0" role="region" aria-labelledby="mcp-caption" class="table-wrapper">
+          <table>
+            <caption id="mcp-caption">11 tools registered in src/mcp_rpc.blood</caption>
+            <thead>
+              <tr>
+                <th scope="col">Tool</th>
+                <th scope="col">Required params</th>
+                <th scope="col">Description</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr><th scope="row">list_projects</th><td data-label="Required params">none</td><td data-label="Description">List projects with <code>query_spec</code> filters and <code>dry_run</code>.</td></tr>
+              <tr><th scope="row">create_project</th><td data-label="Required params"><code>name</code>, <code>slug</code></td><td data-label="Description">Create a project (optional <code>description</code>, <code>dry_run</code>).</td></tr>
+              <tr><th scope="row">list_items</th><td data-label="Required params">none</td><td data-label="Description">List items with filters, sort, limit, offset, and <code>dry_run</code>.</td></tr>
+              <tr><th scope="row">get_item</th><td data-label="Required params"><code>id</code></td><td data-label="Description">Fetch one item by numeric id.</td></tr>
+              <tr><th scope="row">create_item</th><td data-label="Required params"><code>title</code></td><td data-label="Description">Create an item with optional <code>status</code>, <code>priority</code>, <code>notes</code>, <code>project_id</code>.</td></tr>
+              <tr><th scope="row">update_item</th><td data-label="Required params"><code>id</code></td><td data-label="Description">Patch fields on an existing item.</td></tr>
+              <tr><th scope="row">delete_item</th><td data-label="Required params"><code>id</code></td><td data-label="Description">Delete an item by id.</td></tr>
+              <tr><th scope="row">list_jobs</th><td data-label="Required params">none</td><td data-label="Description">List background jobs (optional <code>limit</code> 1 to 200).</td></tr>
+              <tr><th scope="row">enqueue_job</th><td data-label="Required params"><code>name</code></td><td data-label="Description">Enqueue <code>prune_idempotency</code>, <code>prune_sessions</code>, or <code>noop</code>.</td></tr>
+              <tr><th scope="row">run_jobs</th><td data-label="Required params">none</td><td data-label="Description">Run due or pending jobs (optional <code>force</code>).</td></tr>
+              <tr><th scope="row">list_audit</th><td data-label="Required params">none</td><td data-label="Description">List recent append-only audit events (optional <code>limit</code> 1 to 200).</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p>Resources: <code>transfusion://manifest</code>, <code>transfusion://openapi</code>, and <code>transfusion://audit</code>.</p>
+      </section>
+
+      <section class="docs-section" id="env-vars">
+        <h2>Environment variables <a class="heading-link" href="#env-vars" aria-label="Link to Environment variables">#</a></h2>
+        <p>
+          Precedence in <a href="https://github.com/medlabib/transfusion/blob/main/src/config.blood"><code>src/config.blood</code></a>:
+          process env, <code>.env</code> (<code>TRANSFUSION_*</code>), <code>.env</code> lowercase or
+          <a href="https://github.com/medlabib/transfusion/blob/main/transfusion.toml"><code>transfusion.toml</code></a>,
+          then defaults. <code>TransfusionConfig</code> omits <code>Show</code> so secrets are not printed.
+          Invalid ports, booleans, bad hex keys, and short JWT secrets fail startup.
+        </p>
+
+        <div tabindex="0" role="region" aria-labelledby="env-caption" class="table-wrapper">
+          <table>
+            <caption id="env-caption">Supported TRANSFUSION_* variables</caption>
+            <thead>
+              <tr>
+                <th scope="col">Variable</th>
+                <th scope="col">Default</th>
+                <th scope="col">Purpose</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr><th scope="row">TRANSFUSION_HOST / TRANSFUSION_PORT</th><td data-label="Default"><code>127.0.0.1</code> / <code>8000</code></td><td data-label="Purpose">HTTP bind address.</td></tr>
+              <tr><th scope="row">TRANSFUSION_REDIS_PORT</th><td data-label="Default"><code>6379</code></td><td data-label="Purpose">Default <code>redis-serve</code> port (overridden by <code>--port</code>).</td></tr>
+              <tr><th scope="row">TRANSFUSION_REDIS_AOF_PATH</th><td data-label="Default"><code>""</code></td><td data-label="Purpose">Optional AOF snapshot file for <code>redis-serve</code> (overridden by <code>--aof</code>).</td></tr>
+              <tr><th scope="row">TRANSFUSION_DB_PATH / TRANSFUSION_DATABASE_URL</th><td data-label="Default"><code>transfusion.db</code> / <code>""</code></td><td data-label="Purpose">SQLite path (PostgreSQL URLs warn and fall back to SQLite).</td></tr>
+              <tr><th scope="row">TRANSFUSION_REDIS_URL / TRANSFUSION_REDIS_PASSWORD</th><td data-label="Default"><code>""</code> / <code>""</code></td><td data-label="Purpose">External Redis URL (compile-verified) and <code>redis-serve</code> <code>AUTH</code> password.</td></tr>
+              <tr><th scope="row">TRANSFUSION_API_KEY</th><td data-label="Default"><code>""</code></td><td data-label="Purpose">Required when <code>require_auth=true</code>; grants <code>agent</code> role via Bearer token.</td></tr>
+              <tr><th scope="row">TRANSFUSION_JWT_SECRET</th><td data-label="Default"><code>""</code></td><td data-label="Purpose">Optional <code>&gt;= 32</code> byte secret for HS256 JWTs.</td></tr>
+              <tr><th scope="row">TRANSFUSION_ENCRYPTION_KEY</th><td data-label="Default"><code>""</code></td><td data-label="Purpose">Optional 64-hex-char (32-byte) key for <code>/api/v1/crypto/seal|open</code>.</td></tr>
+              <tr><th scope="row">TRANSFUSION_CORS_ORIGINS</th><td data-label="Default"><code>""</code></td><td data-label="Purpose">Comma-separated allowed origins (credentials enabled for exact matches).</td></tr>
+              <tr><th scope="row">TRANSFUSION_PUBLIC_METRICS</th><td data-label="Default"><code>false</code></td><td data-label="Purpose">Expose <code>GET /metrics</code> without <code>admin</code> or <code>agent</code> auth.</td></tr>
+              <tr><th scope="row">TRANSFUSION_JSON_LOGS</th><td data-label="Default"><code>false</code></td><td data-label="Purpose">Emit redacted JSON auth events on stderr.</td></tr>
+              <tr><th scope="row">TRANSFUSION_COOKIE_SECURE</th><td data-label="Default"><code>false</code></td><td data-label="Purpose">Set <code>__Host-</code> and <code>Secure</code> cookies (auto-enabled with TLS).</td></tr>
+              <tr><th scope="row">TRANSFUSION_RATE_LIMIT_RPM / _BURST</th><td data-label="Default"><code>600</code> / <code>120</code></td><td data-label="Purpose">Per-peer-IP token bucket limits (fails closed on key limit).</td></tr>
+              <tr><th scope="row">TRANSFUSION_SESSION_TTL_S / _IDEMPOTENCY_TTL_S</th><td data-label="Default"><code>86400</code> / <code>86400</code></td><td data-label="Purpose">Session/JWT and idempotency key TTLs in seconds (<code>60..2592000</code>).</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="docs-section" id="bloodanything-port">
+        <h2>Query parser port <a class="heading-link" href="#bloodanything-port" aria-label="Link to Query parser port">#</a></h2>
+        <p>
+          <a href="https://github.com/medlabib/transfusion/blob/main/ports/query_spec/query_spec.py"><code>ports/query_spec/query_spec.py</code></a>
+          is the Python reference. The port generated with
+          <a href="https://github.com/medlabib/bloodanything">medlabib/bloodanything</a> lives at
+          <a href="https://github.com/medlabib/transfusion/blob/main/ports/query_spec/blood/query_spec_py_parse_query_spec/port.blood"><code>port.blood</code></a>
+          and is copied into
+          <a href="https://github.com/medlabib/transfusion/blob/main/src/query_parser.blood"><code>src/query_parser.blood</code></a>
+          without <code>_spec</code> so Blood skips it in the test batch.
+          <a href="https://github.com/medlabib/transfusion/blob/main/tests/test_e2e.py"><code>tests/test_e2e.py</code></a>
+          verifies SHA-256 equality between both copies.
+        </p>
+        <ul>
+          <li><code>blood-anything gate --release --verify</code>: passed (<code>28/28</code> recorded cases, <code>verify.spec status = proved</code>)</li>
+          <li><code>blood-anything fuzz --iterations 200 --shrink</code>: <code>0</code> divergences</li>
+          <li><code>blood-anything bench --iters 100 --samples 12</code>: Python p50 <code>8.0 µs</code>, Blood p50 <code>1.0 µs</code> (<code>8.00×</code> faster, <code>linearity_ok=true</code>)</li>
+        </ul>
+      </section>
+
+      <section class="docs-section" id="testing">
+        <h2>Tests and audit history <a class="heading-link" href="#testing" aria-label="Link to Tests and audit history">#</a></h2>
+        <div class="code-block">
+          <div class="code-bar">
+            <span class="code-label">sh: verify workspace</span>
+            <button class="copy-btn" type="button">Copy</button>
+          </div>
+          <pre role="region" tabindex="0" aria-label="Test suite commands"><code>blood check --all-errors
+blood test
+python3 -m pytest -q ports/query_spec/test_query_spec.py tests/test_e2e.py</code></pre>
+        </div>
+        <p>
+          Latest workspace run on Linux x86_64 with Blood <code>0.0.28</code>:
+          <code>blood pkg lock</code> verified 14 dependencies, <code>blood check --all-errors</code>
+          printed <code>ok: check</code>, <code>blood test</code> passed <code>9/9</code> (0 failed,
+          0 skipped, 0 refused), and <code>pytest</code> passed <code>13</code> tests in <code>8.90s</code>
+          (covering live <code>redis-serve</code> <code>AUTH</code>, 3-strike disconnects, <code>--aof</code>
+          replay, CRLF injection, <code>WRONGTYPE</code>, overflow guards, JWT <code>alg:none</code> rejection
+          and revocation, HKDF crypto routes, CORS, <code>/metrics</code>, <code>/api/v1/schemas</code>, TLS 1.3,
+          Admin UI, CSRF, RBAC, rate limits, and MCP stdio/HTTP).
+        </p>
+
+        <h3>Audit rounds</h3>
+        <p>
+          The <code>v0.2.0-alpha</code> audit returned <code>CHANGES_REQUIRED</code> (7 high, 12 medium, 12 low).
+          Fixes covered peer-IP rate limiting, slowloris deadlines, non-blocking TLS 1.3, <code>.env</code> precedence,
+          strict booleans, CSRF/<code>Origin</code>/<code>__Host-</code> cookies, joined session lookup, transactional
+          deactivation, dummy Argon2id check, atomic job claiming, CSP, and <code>.gitignore</code>.
+        </p>
+        <p>
+          The <code>v0.3.0-alpha</code> audit returned <code>CHANGES_REQUIRED</code> (8 high, 14 medium, plus low items).
+          Fixes landed before publishing covered <code>transfusion_revoked_jtis</code> (migration <code>v4</code>), logout
+          revocation, live user status/role checks, HKDF subkey derivation for <code>/api/v1/crypto/*</code>, per-key AEAD
+          algorithm pinning and header-bound AAD, fail-closed <code>open_field</code>, buffer wiping, strict
+          JWT/TOTP/webhook/CORS checks, <code>forbid_extra</code> validation, RESP2 CRLF sanitization and 4096-node cap,
+          <code>WRONGTYPE</code> and overflow guards, listener disarm/re-arm, <code>EINTR</code> retries, Prometheus label
+          escaping, and startup validation. Commit
+          <a href="https://github.com/medlabib/transfusion/commit/c628f9e"><code>c628f9e</code></a>
+          then raised Argon2id to <code>19456 KiB</code> and added <code>--aof</code> snapshot persistence, explicit
+          <code>--port</code>, and 3-strike/20-per-10s <code>AUTH</code> throttling to <code>redis-serve</code>. Commit
+          <a href="https://github.com/medlabib/transfusion/commit/daf0bbb"><code>daf0bbb</code></a>
+          unified the package, binary, config, env vars, schema tables, and docs under the <code>transfusion</code> name.
+        </p>
+      </section>
+
+      <section class="docs-section" id="known-limits">
+        <h2>Known limits <a class="heading-link" href="#known-limits" aria-label="Link to Known limits">#</a></h2>
+        <ul>
+          <li>Runtime persistence uses SQLite (<code>bsqlite</code>) and in-process LRU caching. The <code>pg</code> and external <code>redis</code> adapters in <a href="https://github.com/medlabib/transfusion/blob/main/src/db_drivers.blood"><code>src/db_drivers.blood</code></a> only compile-check.</li>
+          <li><code>transfusion redis-serve</code> stores UTF-8 bulk strings only, and <code>--aof</code> rewrites a bounded snapshot on mutation (suited for small embedded datasets).</li>
+          <li>Blood's <code>pkg/tls</code> is unaudited. TLS handles one HTTP request per connection (<code>Connection: close</code>), and OpenSSL leaf certs must set <code>basicConstraints=CA:FALSE</code>.</li>
+          <li>Single-process, single-threaded reactor capped at <code>MAX_CONNS = 64</code>; <code>Transfer-Encoding: chunked</code> request bodies return <code>501</code>.</li>
+          <li><a href="https://github.com/medlabib/transfusion/blob/main/package.blood"><code>package.blood</code></a> declares <code>0.3.0</code> while <code>VERSION</code> in <a href="https://github.com/medlabib/transfusion/blob/main/src/errors.blood"><code>src/errors.blood</code></a> prints <code>0.3.0-alpha</code>.</li>
+          <li><a href="https://github.com/medlabib/transfusion/blob/main/src/mcp_rpc.blood"><code>src/mcp_rpc.blood</code></a> has 11 stateless tools (no project get/update/delete or MCP idempotency keys yet), and <code>openapi_json()</code> omits full per-response schemas on the newest routes.</li>
+        </ul>
+      </section>
+    </main>
+  </div>
+
+  <footer class="site-footer">
+    <div class="wrap footer-inner">
+      <div>Transfusion <code>0.3.0-alpha</code> (Blood <code>0.0.28</code>)</div>
+      <ul class="footer-links">
+        <li><a href="../">Overview</a></li>
+        <li><a href="https://github.com/medlabib/transfusion">GitHub</a></li>
+        <li><a href="https://github.com/medlabib/transfusion/releases">Releases</a></li>
+        <li><a href="https://github.com/medlabib/transfusion/issues">Issues</a></li>
+        <li><a href="https://github.com/medlabib/transfusion/blob/main/docs/architecture.md">Architecture</a></li>
+        <li><a href="https://github.com/medlabib/bloodanything">bloodanything</a></li>
+        <li><a href="https://github.com/anomalyco/blood">Blood</a></li>
+        <li><a href="../sitemap.xml">Sitemap</a></li>
+      </ul>
+    </div>
+  </footer>
+
+  <script src="../app.js" defer></script>
+</body>
+</html>
