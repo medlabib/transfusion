@@ -1,14 +1,13 @@
 /// Django-style users (Argon2id password hashing), RBAC roles, and opaque DB-backed sessions.
 namespace dracula
 
-// Balanced pre-alpha Argon2id parameters: 8 MiB, 2 iterations, 1 lane.
-// Raise mem_kib >= 19456 for internet-facing production deployments.
-const ARGON2_MEM_KIB: u32 = 8192u32
+// OWASP minimum Argon2id parameters: 19 MiB (19456 KiB), 2 iterations, 1 lane.
+const ARGON2_MEM_KIB: u32 = 19456u32
 const ARGON2_ITERS: u32 = 2u32
 const ARGON2_PAR: u32 = 1u32
 const ARGON2_TAG_LEN: u64 = 32u64
 const MAX_PASSWORD_BYTES: u64 = 1024u64
-const DUMMY_ARGON2_HASH: str = "argon2id:8192:2:1:000102030405060708090a0b0c0d0e0f:0000000000000000000000000000000000000000000000000000000000000000"
+const DUMMY_ARGON2_HASH: str = "argon2id:19456:2:1:000102030405060708090a0b0c0d0e0f:0000000000000000000000000000000000000000000000000000000000000000"
 
 pub struct SessionInfo {
     pub user_id: i64

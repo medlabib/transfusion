@@ -5,6 +5,7 @@ const MAX_STDIO_LINE_BYTES: u64 = 1048576u64
 
 struct CliFlags {
     pub stdio: bool
+    pub port_set: bool
     pub username: str
     pub password: str
     pub role: str
@@ -33,7 +34,7 @@ fn println_out(s: str) needs { std.sys.Stdio } {
 }
 
 fn apply_cli_overrides(mut cfg: DraculaConfig, args: [str]) -> Result<CliFlags, str> {
-    let flags = CliFlags { stdio: false, username: "", password: "", role: "admin", subcmd: "" }
+    let flags = CliFlags { stdio: false, port_set: false, username: "", password: "", role: "admin", subcmd: "" }
     let i: u64 = 1u64
     while i < args.len() {
         let a = args[i]
@@ -52,6 +53,11 @@ fn apply_cli_overrides(mut cfg: DraculaConfig, args: [str]) -> Result<CliFlags, 
             let p = std.num.parse_u64(args[i + 1u64]) catch { _ => return .Err("invalid --port value") }
             if p > 65535u64 { return .Err("--port must be in 0..65535") }
             cfg.port = p.to_u16()
+            flags.port_set = true
+            i += 2u64
+        } else if a == "--aof" {
+            if i + 1u64 >= args.len() { return .Err("--aof requires a value") }
+            cfg.redis_aof_path = args[i + 1u64].clone()
             i += 2u64
         } else if a == "--db" {
             if i + 1u64 >= args.len() { return .Err("--db requires a value") }
@@ -152,7 +158,7 @@ fn run_mcp_stdio(mut db: bsqlite.Database) needs { std.sys.Fs, std.sys.Clock, st
 }
 
 fn usage() -> str {
-    "dracula ${VERSION} (Transfusion) — agent-first batteries-included backend in Blood\n\nCommands:\n  serve [--host H] [--port P] [--db PATH] [--dev] [--tls-cert CERT --tls-key KEY]\n  redis-serve [--host H] [--port P]\n  migrate [--db PATH]\n  check [--db PATH]\n  createsuperuser --username U [--password P] [--role admin|user|agent] [--db PATH]\n  jobs list|run [--db PATH]\n  routes\n  mcp --stdio [--db PATH]\n  doctor\n"
+    "dracula ${VERSION} (Transfusion) — agent-first batteries-included backend in Blood\n\nCommands:\n  serve [--host H] [--port P] [--db PATH] [--dev] [--tls-cert CERT --tls-key KEY]\n  redis-serve [--host H] [--port P] [--aof PATH]\n  migrate [--db PATH]\n  check [--db PATH]\n  createsuperuser --username U [--password P] [--role admin|user|agent] [--db PATH]\n  jobs list|run [--db PATH]\n  routes\n  mcp --stdio [--db PATH]\n  doctor\n"
 }
 
 fn fail_exit(msg: str) needs { std.sys.Stdio, std.sys.Process } {
@@ -197,7 +203,7 @@ pub fn main() {
                         return
                     },
                 }
-                let rport = if cfg.port == 8000u16 { 6379u16 } else { cfg.port }
+                let rport = if flags.port_set { cfg.port } else { cfg.redis_port }
                 let rpass = cfg.redis_password.clone()
                 if rpass.is_empty() && cfg.host != "127.0.0.1" && cfg.host != "localhost" {
                     fail_exit("DRACULA_REDIS_PASSWORD is required when binding redis-serve to non-loopback host ${cfg.host}")
@@ -216,8 +222,9 @@ pub fn main() {
                 defer std.sys.Net.close_quiet(move listener)
                 let actual_port = std.sys.Net.local_port(listener) catch { _ => rport }
                 let store = transfusion_redis.RedisStore.new(10000u64)
-                std.sys.Stdio.eprintln("transfusion_redis ${VERSION} listening on redis://${cfg.host}:${actual_port} (auth=${if rpass.is_empty() { "off" } else { "on" }})")
-                if (try transfusion_redis.serve_redis(listener, mut store, rpass)) is .Err(_) {
+                let aof_mode = if cfg.redis_aof_path.is_empty() { "off" } else { cfg.redis_aof_path.clone() }
+                std.sys.Stdio.eprintln("transfusion_redis ${VERSION} listening on redis://${cfg.host}:${actual_port} (auth=${if rpass.is_empty() { "off" } else { "on" }}, aof=${aof_mode})")
+                if (try transfusion_redis.serve_redis_with_aof(listener, mut store, rpass, cfg.redis_aof_path)) is .Err(_) {
                     fail_exit("RESP2 server failed")
                 }
             },

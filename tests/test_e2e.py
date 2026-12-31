@@ -573,11 +573,12 @@ def test_v030_transfusion_libraries_and_live_redis():
             except subprocess.TimeoutExpired:
                 proc.kill()
 
-        # 8. Live pure-Blood RESP2 server reading DRACULA_REDIS_PASSWORD from .env, plus edge cases.
+        # 8. Live pure-Blood RESP2 server reading DRACULA_REDIS_PASSWORD from .env, with --aof persistence & AUTH throttle.
+        aof_file = str(Path(tmp) / "redis.aof")
         (Path(tmp) / ".env").write_text("DRACULA_REDIS_PASSWORD=redis-pass-123\n")
         r_env = clean_env()
         rproc = subprocess.Popen(
-            [str(BIN), "redis-serve", "--host", "127.0.0.1", "--port", "0"],
+            [str(BIN), "redis-serve", "--host", "127.0.0.1", "--port", "0", "--aof", aof_file],
             cwd=tmp, env=r_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         )
         try:
@@ -594,6 +595,7 @@ def test_v030_transfusion_libraries_and_live_redis():
                 t, v = _resp_cmd(sock, buf, "FOO\r\n+INJECTED")
                 assert t == "err" and "\r" not in v and "\n" not in v
                 assert _resp_cmd(sock, buf, "SET", "k", "hello") == ("simple", "OK")
+                assert _resp_cmd(sock, buf, "SET", "persisted", "survived") == ("simple", "OK")
                 assert _resp_cmd(sock, buf, "GET", "k") == ("bulk", "hello")
                 t, v = _resp_cmd(sock, buf, "HSET", "k", "f", "v")
                 assert t == "err" and "WRONGTYPE" in v
@@ -619,10 +621,39 @@ def test_v030_transfusion_libraries_and_live_redis():
                 assert _resp_cmd(sock, buf, "DEL", "k") == ("int", 1)
                 assert _resp_cmd(sock, buf, "GET", "k") == ("bulk", None)
                 assert _resp_cmd(sock, buf, "QUIT") == ("simple", "OK")
+
+            # Verify 3 consecutive failed AUTH attempts close the connection.
+            with socket.create_connection(("127.0.0.1", rport), timeout=5) as sock2:
+                buf2 = bytearray()
+                for _ in range(3):
+                    t, v = _resp_cmd(sock2, buf2, "AUTH", "bad")
+                    assert t == "err" and "WRONGPASS" in v
+                sock2.sendall(_resp_encode("PING"))
+                assert sock2.recv(64) == b""
         finally:
             rproc.terminate()
             try:
                 rproc.wait(timeout=3)
             except subprocess.TimeoutExpired:
                 rproc.kill()
+
+        # Restart redis-serve against the same AOF file and confirm persisted state replays.
+        rproc2 = subprocess.Popen(
+            [str(BIN), "redis-serve", "--host", "127.0.0.1", "--port", "0", "--aof", aof_file],
+            cwd=tmp, env=r_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            rport2 = wait_port(rproc2, "redis")
+            with socket.create_connection(("127.0.0.1", rport2), timeout=5) as sock3:
+                buf3 = bytearray()
+                assert _resp_cmd(sock3, buf3, "AUTH", "redis-pass-123") == ("simple", "OK")
+                assert _resp_cmd(sock3, buf3, "GET", "persisted") == ("bulk", "survived")
+                assert _resp_cmd(sock3, buf3, "GET", "ctr") == ("bulk", "2")
+                assert _resp_cmd(sock3, buf3, "GET", "k") == ("bulk", None)
+        finally:
+            rproc2.terminate()
+            try:
+                rproc2.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                rproc2.kill()
 

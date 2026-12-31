@@ -8,7 +8,9 @@ pub struct DraculaConfig {
     pub db_path: str
     pub database_url: str
     pub redis_url: str
+    pub redis_port: u16
     pub redis_password: str
+    pub redis_aof_path: str
     pub api_key: str
     pub require_auth: bool
     pub session_ttl_s: i64
@@ -74,7 +76,9 @@ pub fn load_config() -> DraculaConfig needs { std.sys.Env, std.sys.Fs } fails { 
             ("db_path", "dracula.db"),
             ("database_url", ""),
             ("redis_url", ""),
+            ("redis_port", "6379"),
             ("redis_password", ""),
+            ("redis_aof_path", ""),
             ("require_auth", "true"),
             ("api_key", ""),
             ("session_ttl_s", "86400"),
@@ -95,7 +99,8 @@ pub fn load_config() -> DraculaConfig needs { std.sys.Env, std.sys.Fs } fails { 
         .with_env_prefixed(
             "DRACULA_",
             [
-                "HOST", "PORT", "DB_PATH", "DATABASE_URL", "REDIS_URL", "REDIS_PASSWORD",
+                "HOST", "PORT", "DB_PATH", "DATABASE_URL", "REDIS_URL", "REDIS_PORT",
+                "REDIS_PASSWORD", "REDIS_AOF_PATH",
                 "REQUIRE_AUTH", "API_KEY", "SESSION_TTL_S", "IDEMPOTENCY_TTL_S",
                 "RATE_LIMIT_RPM", "RATE_LIMIT_BURST", "COOKIE_SECURE",
                 "TLS_CERT", "TLS_KEY", "ENCRYPTION_KEY", "JWT_SECRET",
@@ -113,7 +118,9 @@ pub fn load_config() -> DraculaConfig needs { std.sys.Env, std.sys.Fs } fails { 
         raw_db_path
     }
     let redis_url = snap_env_or_key(snap, "REDIS_URL", "redis_url", "").trim()
+    let redis_port_u64 = parse_u64_cfg(snap_env_or_key(snap, "REDIS_PORT", "redis_port", "6379"), "redis_port", 0u64, 65535u64)?
     let redis_password = snap_env_or_key(snap, "REDIS_PASSWORD", "redis_password", "").trim()
+    let redis_aof_path = snap_env_or_key(snap, "REDIS_AOF_PATH", "redis_aof_path", "").trim()
     let api_key = snap_env_or_key(snap, "API_KEY", "api_key", "").trim()
     let req_auth_raw = snap_env_or_key(snap, "REQUIRE_AUTH", "require_auth", "true")
     let require_auth = parse_bool_cfg(req_auth_raw, "require_auth")?
@@ -156,7 +163,9 @@ pub fn load_config() -> DraculaConfig needs { std.sys.Env, std.sys.Fs } fails { 
         db_path: move db_path,
         database_url: move database_url,
         redis_url: move redis_url,
+        redis_port: redis_port_u64.to_u16(),
         redis_password: move redis_password,
+        redis_aof_path: move redis_aof_path,
         api_key: move api_key,
         require_auth: require_auth,
         session_ttl_s: sess_ttl.to_i64(),
