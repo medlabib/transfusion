@@ -533,3 +533,468 @@ test "input schema object and enum default SDL" {
     let .Ok(.Some(v)) = argument_value_with_inputs(q.fields[0], rule, inputs) else { assert false; return }
     assert v.children[0].text == "OPEN" && v.children[1].integer == 5i64
 }
+
+fn abstract_fixture() -> (Vec<FieldRule>, Vec<str>, InputSchema, AbstractSchema) {
+    let inputs = example_inputs()
+    let custom: Vec<str> = ["Long"]
+    let paging: Vec<ArgumentRule> = [
+        ArgumentRule { name: "limit", min: 1i64, max: 20i64, required: true, default_value: .Some(5i64) },
+    ]
+    let rules: Vec<FieldRule> = [
+        FieldRule { parent_type: "Query", name: "node", child_type: "Node", output_type: "Node" },
+        FieldRule { parent_type: "Query", name: "nodes", child_type: "Node", output_type: "[Node!]!" },
+        FieldRule { parent_type: "Query", name: "search", child_type: "SearchResult", output_type: "[SearchResult!]!" },
+        FieldRule { parent_type: "Query", name: "empty", child_type: "Empty", output_type: "Empty" },
+        FieldRule { parent_type: "Query", name: "filterCheck", output_type: "String", arguments: [
+            ArgumentRule { name: "f", scalar_type: "Filter", scalar_default: .Some(ScalarValue { kind: "Object", children: [
+                ScalarValue { kind: "Enum", member: "status", text: "OPEN" },
+            ] }) },
+            ArgumentRule { name: "opt", scalar_type: "String", scalar_default: .Some(ScalarValue { kind: "String", text: "fallback" }) },
+        ] },
+        FieldRule { parent_type: "Project", name: "id", output_type: "Long!" },
+        FieldRule { parent_type: "Project", name: "name", output_type: "String!" },
+        FieldRule { parent_type: "Project", name: "slug", output_type: "String!" },
+        FieldRule { parent_type: "Project", name: "related", child_type: "Project", output_type: "Project!", arguments: paging.clone() },
+        FieldRule { parent_type: "Project", name: "extra", child_type: "SearchResult", output_type: "SearchResult" },
+        FieldRule { parent_type: "Item", name: "id", output_type: "Long!" },
+        FieldRule { parent_type: "Item", name: "title", output_type: "String!" },
+        FieldRule { parent_type: "Item", name: "note", output_type: "String" },
+        FieldRule { parent_type: "Item", name: "related", child_type: "Item", output_type: "Item", arguments: [
+            ArgumentRule { name: "limit", min: 1i64, max: 20i64, required: true, default_value: .Some(5i64) },
+            ArgumentRule { name: "tag", scalar_type: "String" },
+            ArgumentRule { name: "mode", scalar_type: "Int", required: true, default_value: .Some(1i64) },
+        ] },
+    ]
+    let abstracts = AbstractSchema {
+        interfaces: [
+            InterfaceRule { name: "Node", fields: [
+                FieldRule { parent_type: "Node", name: "id", output_type: "Long!" },
+                FieldRule { parent_type: "Node", name: "related", child_type: "Node", output_type: "Node", arguments: paging },
+            ], possible_types: ["Project", "Item"] },
+            InterfaceRule { name: "Named", fields: [
+                FieldRule { parent_type: "Named", name: "name", output_type: "String!" },
+            ], possible_types: ["Project"] },
+            InterfaceRule { name: "Empty", fields: [
+                FieldRule { parent_type: "Empty", name: "id", output_type: "Long!" },
+            ], possible_types: [] },
+        ],
+        unions: [
+            UnionRule { name: "SearchResult", possible_types: ["Project", "Item"] },
+        ],
+    }
+    (move rules, move custom, move inputs, move abstracts)
+}
+
+test "abstract schema SDL and valid interfaces unions and multi-implements" {
+    let (rules, custom, inputs, abstracts) = abstract_fixture()
+    let .Ok(sdl) = schema_sdl_with_schema(rules, "Query", custom, inputs, abstracts) else { assert false; return }
+    assert sdl.contains("interface Node {\n  id: Long!\n  related(limit: Int! = 5): Node\n}\n")
+    assert sdl.contains("interface Empty {\n  id: Long!\n}\n")
+    assert sdl.contains("union SearchResult = Project | Item\n")
+    assert sdl.contains("type Project implements Node & Named {\n")
+    assert sdl.contains("type Item implements Node {\n")
+    let .Ok(q) = parse("{ empty { __typename id } }") else { assert false; return }
+    assert validate_with_schema(q, rules, "Query", custom, inputs, abstracts) is .None
+}
+
+test "reject invalid abstract schemas and covariance violations" {
+    let (rules, custom, inputs, abstracts) = abstract_fixture()
+    // Duplicate names across schema kinds and __-prefixed user names.
+    let dup_iface = AbstractSchema { interfaces: [InterfaceRule { name: "Project", fields: [FieldRule { parent_type: "Project", name: "id", output_type: "Long!" }] }] }
+    assert schema_sdl_with_schema(rules, "Query", custom, inputs, dup_iface) is .Err(_)
+    let dup_union = AbstractSchema { unions: [UnionRule { name: "Node", possible_types: ["Project"] }], interfaces: abstracts.interfaces.clone() }
+    assert schema_sdl_with_schema(rules, "Query", custom, inputs, dup_union) is .Err(_)
+    let dup_scalar: Vec<str> = ["Long", "SearchResult"]
+    assert schema_sdl_with_schema(rules, "Query", dup_scalar, inputs, abstracts) is .Err(_)
+    let dup_enum = AbstractSchema { interfaces: [InterfaceRule { name: "Status", fields: [FieldRule { parent_type: "Status", name: "id", output_type: "Long!" }] }] }
+    assert schema_sdl_with_schema(rules, "Query", custom, inputs, dup_enum) is .Err(_)
+    let dup_input = AbstractSchema { unions: [UnionRule { name: "Filter", possible_types: ["Project"] }] }
+    assert schema_sdl_with_schema(rules, "Query", custom, inputs, dup_input) is .Err(_)
+    assert schema_sdl_with_schema(rules, "Query", ["__Scalar"], inputs, AbstractSchema {}) is .Err(_)
+    assert schema_sdl_with_schema(rules, "Query", custom, inputs, AbstractSchema { interfaces: [InterfaceRule { name: "__Bad", fields: [FieldRule { parent_type: "__Bad", name: "id", output_type: "Long!" }] }] }) is .Err(_)
+    assert schema_sdl_with_schema(rules, "Query", custom, inputs, AbstractSchema { unions: [UnionRule { name: "__Bad", possible_types: ["Project"] }] }) is .Err(_)
+    // Missing field, non-covariant return types, arg mismatches, extra required arg.
+    let missing_field = AbstractSchema { interfaces: [InterfaceRule { name: "HasSlug", fields: [FieldRule { parent_type: "HasSlug", name: "slug", output_type: "String!" }], possible_types: ["Item"] }] }
+    assert schema_sdl_with_schema(rules, "Query", custom, inputs, missing_field) is .Err(_)
+    let null_mismatch = AbstractSchema { interfaces: [InterfaceRule { name: "HasNote", fields: [FieldRule { parent_type: "HasNote", name: "note", output_type: "String!" }], possible_types: ["Item"] }] }
+    assert schema_sdl_with_schema(rules, "Query", custom, inputs, null_mismatch) is .Err(_)
+    let list_rules: Vec<FieldRule> = [
+        FieldRule { parent_type: "Query", name: "items", child_type: "Item", output_type: "[Item]" },
+        FieldRule { parent_type: "Item", name: "id", output_type: "Long!" },
+    ]
+    let list_noncov = AbstractSchema { interfaces: [InterfaceRule { name: "HasItems", fields: [FieldRule { parent_type: "HasItems", name: "items", child_type: "Item", output_type: "[Item!]" }], possible_types: ["Query"] }] }
+    assert schema_sdl_with_schema(list_rules, "Query", custom, inputs, list_noncov) is .Err(_)
+    let list_cov = AbstractSchema { interfaces: [InterfaceRule { name: "HasItems", fields: [FieldRule { parent_type: "HasItems", name: "items", child_type: "Item", output_type: "[Item]" }], possible_types: ["Query"] }] }
+    assert schema_sdl_with_schema(list_rules, "Query", custom, inputs, list_cov) is .Ok(_)
+    let arg_mismatch = AbstractSchema { interfaces: [InterfaceRule { name: "BadArg", fields: [FieldRule { parent_type: "BadArg", name: "related", child_type: "Node", output_type: "Node", arguments: [ArgumentRule { name: "limit", scalar_type: "String", required: true }] }], possible_types: ["Project"] }] }
+    assert schema_sdl_with_schema(rules, "Query", custom, inputs, arg_mismatch) is .Err(_)
+    let extra_req_rules: Vec<FieldRule> = [
+        FieldRule { parent_type: "Query", name: "x", output_type: "String", arguments: [ArgumentRule { name: "req", scalar_type: "Int", required: true }] },
+    ]
+    let extra_req = AbstractSchema { interfaces: [InterfaceRule { name: "I", fields: [FieldRule { parent_type: "I", name: "x", output_type: "String" }], possible_types: ["Query"] }] }
+    assert schema_sdl_with_schema(extra_req_rules, "Query", custom, inputs, extra_req) is .Err(_)
+    // Empty/duplicate/non-object union members, non-object interface implementors, empty interface fields.
+    assert schema_sdl_with_schema(rules, "Query", custom, inputs, AbstractSchema { unions: [UnionRule { name: "U", possible_types: [] }] }) is .Err(_)
+    assert schema_sdl_with_schema(rules, "Query", custom, inputs, AbstractSchema { unions: [UnionRule { name: "U", possible_types: ["Project", "Project"] }] }) is .Err(_)
+    assert schema_sdl_with_schema(rules, "Query", custom, inputs, AbstractSchema { unions: [UnionRule { name: "U", possible_types: ["Node"] }], interfaces: abstracts.interfaces.clone() }) is .Err(_)
+    assert schema_sdl_with_schema(rules, "Query", custom, inputs, AbstractSchema { interfaces: [InterfaceRule { name: "I", fields: [FieldRule { parent_type: "I", name: "id", output_type: "Long!" }], possible_types: ["SearchResult"] }], unions: abstracts.unions.clone() }) is .Err(_)
+    assert schema_sdl_with_schema(rules, "Query", custom, inputs, AbstractSchema { interfaces: [InterfaceRule { name: "I", fields: [] }] }) is .Err(_)
+    // Budgets: MAX_ABSTRACT_TYPES and MAX_ABSTRACT_MEMBERS.
+    let too_many_unions = Vec.new<UnionRule>()
+    for i: u64 in 0..33u64 { too_many_unions.push(UnionRule { name: "U${i}", possible_types: ["Project"] }) }
+    assert schema_sdl_with_schema(rules, "Query", custom, inputs, AbstractSchema { unions: move too_many_unions }) is .Err(_)
+    let too_many_members = Vec.new<str>()
+    for i: u64 in 0..65u64 { too_many_members.push("Project") }
+    assert schema_sdl_with_schema(rules, "Query", custom, inputs, AbstractSchema { unions: [UnionRule { name: "BigU", possible_types: move too_many_members }] }) is .Err(_)
+}
+
+test "abstract fragments overlap merging and scope validation" {
+    let (rules, custom, inputs, abstracts) = abstract_fixture()
+    let valid_docs = [
+        "fragment N on Node { id } query Q { node { __typename ...N ... on Named { name } ... on Project { slug } } }",
+        "fragment P on Project { slug } query Q { search { __typename ...P ... on Item { title } } }",
+        "query Q($$show: Boolean! = true) { node { ... on Node { ... on Project { slug @include(if: $$show) } } ... on Item { id @skip(if: false) } } }",
+        "query Q { search { ... on Project { label: name } ... on Item { label: title } } }",
+    ]
+    for i: u64 in 0..valid_docs.len() {
+        let .Ok(q) = parse(valid_docs[i]) else { assert false; return }
+        assert validate_with_schema(q, rules, "Query", custom, inputs, abstracts) is .None
+    }
+    let invalid_docs = [
+        "{ search { slug } }",
+        "{ empty { ... on Project { slug } } }",
+        "{ node { ... on Named { id } } }",
+        "{ node { ... on Node { ... on Project { ... on Node { slug } } } } }",
+        "{ node { ... on Project { ... on Item { title } } } }",
+        "{ search { ... on Project { label: name } ... on Item { label: id } } }",
+        "{ search { ... on Item { note } ... on Project { note: name } } }",
+        "{ node { ... on Project { a: name } ... on Project { a: slug } } }",
+        "{ node { ... on Node { a: id } ... on Named { a: name } } }",
+        "{ node { ... on Unknown { id } } }",
+    ]
+    for i: u64 in 0..invalid_docs.len() {
+        let .Ok(q) = parse(invalid_docs[i]) else { assert false; return }
+        assert validate_with_schema(q, rules, "Query", custom, inputs, abstracts) is .Some(_)
+    }
+}
+
+test "runtime abstract typename resolution and security" {
+    let (rules, custom, inputs, abstracts) = abstract_fixture()
+    let .Ok(q) = parse("query Q($$skipProj: Boolean! = false) { search { __typename ... on Project { slug @skip(if: $$skipProj) extra { __typename ... on Item { title } } } ... on Item { title } } }") else { assert false; return }
+    let .Ok(types) = validated_types_with_schema(q, rules, "Query", custom, inputs, abstracts) else { assert false; return }
+    let raw_list = "[{\"__typename\":\"Project\",\"slug\":\"castle\",\"title\":\"leak\",\"extra\":{\"__typename\":\"Item\",\"title\":\"t1\",\"slug\":\"leak2\"}},{\"__typename\":\"Item\",\"title\":\"task\",\"slug\":\"leak3\"}]"
+    let .Ok(proj) = project_with_schema(q, 1u64, raw_list, types, abstracts) else { assert false; return }
+    assert proj == "[{\"__typename\":\"Project\",\"slug\":\"castle\",\"extra\":{\"__typename\":\"Item\",\"title\":\"t1\"}},{\"__typename\":\"Item\",\"title\":\"task\"}]"
+    // Skipped fragment branch must not leak through a merged field on another type.
+    let .Ok(skip_q) = parse("{ nodes { ... on Node { id @skip(if: true) } ... on Project { id } } }") else { assert false; return }
+    let .Ok(skip_types) = validated_types_with_schema(skip_q, rules, "Query", custom, inputs, abstracts) else { assert false; return }
+    let .Ok(skip_out) = project_with_schema(skip_q, 1u64, "[{\"__typename\":\"Project\",\"id\":1},{\"__typename\":\"Item\",\"id\":2}]", skip_types, abstracts) else { assert false; return }
+    assert skip_out == "[{\"id\":1},{}]"
+    // Reject missing, non-string, unknown, and non-member __typename on abstract parents.
+    let bad_json = [
+        "[{\"slug\":\"castle\"}]",
+        "[{\"__typename\":123,\"slug\":\"castle\"}]",
+        "[{\"__typename\":null,\"slug\":\"castle\"}]",
+        "[{\"__typename\":\"Fake\",\"slug\":\"castle\"}]",
+        "[{\"__typename\":\"Query\",\"slug\":\"castle\"}]",
+    ]
+    for i: u64 in 0..bad_json.len() {
+        assert project_with_schema(q, 1u64, bad_json[i], types, abstracts) is .Err(_)
+    }
+    // Empty-possible-types interface rejects any runtime __typename.
+    let .Ok(empty_q) = parse("{ empty { __typename id } }") else { assert false; return }
+    let .Ok(empty_types) = validated_types_with_schema(empty_q, rules, "Query", custom, inputs, abstracts) else { assert false; return }
+    assert project_with_schema(empty_q, 1u64, "{\"__typename\":\"Project\",\"id\":1}", empty_types, abstracts) is .Err(_)
+    // Concrete parent ignores spoofed JSON __typename.
+    let .Ok(concrete_q) = parse("{ node { ... on Project { related { __typename name } } } }") else { assert false; return }
+    let .Ok(concrete_types) = validated_types_with_schema(concrete_q, rules, "Query", custom, inputs, abstracts) else { assert false; return }
+    let .Ok(concrete_out) = project_with_schema(concrete_q, 1u64, "{\"__typename\":\"Project\",\"related\":{\"__typename\":\"Spoofed\",\"name\":\"Sub\"}}", concrete_types, abstracts) else { assert false; return }
+    assert concrete_out == "{\"related\":{\"__typename\":\"Project\",\"name\":\"Sub\"}}"
+}
+
+test "introspection schema type kind wrapping directives and invalid queries" {
+    let (rules, custom, inputs, abstracts) = abstract_fixture()
+    let doc = "{ s: __schema { __typename queryType { name } mutationType { name } subscriptionType { name } directives { __typename name locations isRepeatable args { name type { kind name ofType { name } } defaultValue } } types { kind name } } miss: __type(name: \"Nope\") { name } u: __type(name: \"SearchResult\") { kind fields { name } interfaces { name } possibleTypes { name } } i: __type(name: \"Node\") { ... on __Type { __typename kind interfaces { name } possibleTypes { name } } } }"
+    let .Ok(q) = parse(doc) else { assert false; return }
+    assert validate_with_schema(q, rules, "Query", custom, inputs, abstracts) is .None
+    let .Ok(schema_json) = introspect_with_schema(q, 1u64, q.fields[0], rules, "Query", custom, inputs, abstracts) else { assert false; return }
+    assert schema_json.contains("\"__typename\":\"__Schema\"")
+    assert schema_json.contains("\"queryType\":{\"name\":\"Query\"}")
+    assert schema_json.contains("\"mutationType\":null")
+    assert schema_json.contains("\"name\":\"include\",\"locations\":[\"FIELD\",\"FRAGMENT_SPREAD\",\"INLINE_FRAGMENT\"],\"isRepeatable\":false")
+    assert schema_json.contains("\"name\":\"skip\"")
+    assert schema_json.contains("\"name\":\"__DirectiveLocation\"")
+    assert schema_json.contains("\"name\":\"Long\"")
+    assert !schema_json.contains("\"name\":\"Float\"")
+    assert schema_json.contains("\"name\":\"ID\"")
+    // Verify missing __type returns null via direct field call.
+    let .Ok(tq) = parse("{ __type(name: \"Nope\") { name } }") else { assert false; return }
+    let .Ok(miss_val) = introspect_with_schema(tq, 1u64, tq.fields[0], rules, "Query", custom, inputs, abstracts) else { assert false; return }
+    assert miss_val == "null"
+    let .Ok(iq) = parse("{ __type(name: \"Node\") { ... on __Type { __typename kind interfaces { name } possibleTypes { name } } } }") else { assert false; return }
+    let .Ok(i_val) = introspect_with_schema(iq, 1u64, iq.fields[0], rules, "Query", custom, inputs, abstracts) else { assert false; return }
+    assert i_val == "{\"__typename\":\"__Type\",\"kind\":\"INTERFACE\",\"interfaces\":[],\"possibleTypes\":[{\"name\":\"Project\"},{\"name\":\"Item\"}]}"
+    let .Ok(uq) = parse("{ __type(name: \"SearchResult\") { kind fields { name } interfaces { name } possibleTypes { name } } }") else { assert false; return }
+    let .Ok(u_val) = introspect_with_schema(uq, 1u64, uq.fields[0], rules, "Query", custom, inputs, abstracts) else { assert false; return }
+    assert u_val == "{\"kind\":\"UNION\",\"fields\":null,\"interfaces\":null,\"possibleTypes\":[{\"name\":\"Project\"},{\"name\":\"Item\"}]}"
+    // Check defaultValue formatting, wrapping chains at depth 6, and includeDeprecated.
+    let .Ok(dq) = parse("{ __type(name: \"Query\") { fields(includeDeprecated: true) { name args(includeDeprecated: null) { name defaultValue } type { kind ofType { kind ofType { kind name } } } } } }") else { assert false; return }
+    assert validate_with_schema(dq, rules, "Query", custom, inputs, abstracts) is .None
+    let .Ok(d_val) = introspect_with_schema(dq, 1u64, dq.fields[0], rules, "Query", custom, inputs, abstracts) else { assert false; return }
+    assert d_val.contains("\"defaultValue\":\"{status: OPEN, limit: 5}\"")
+    assert d_val.contains("\"defaultValue\":\"\\\"fallback\\\"\"")
+    assert d_val.contains("\"kind\":\"NON_NULL\",\"ofType\":{\"kind\":\"LIST\",\"ofType\":{\"kind\":\"NON_NULL\",\"name\":null}}")
+    // Invalid introspection queries.
+    let invalid = [
+        "{ __schema(x: 1) { queryType { name } } }",
+        "{ __schema { unknown } }",
+        "{ __type { name } }",
+        "{ __type(name: 123) { name } }",
+        "{ __type(name: null) { name } }",
+        "{ __type(name: \"Item\") { kind { name } } }",
+        "{ __type(name: \"Item\") { fields(includeDeprecated: 1) { name } } }",
+        "{ __schema { directives { locations { x } } } }",
+        "{ node { __schema { queryType { name } } } }",
+        "{ node { ... on Project { ... on __Type { name } } } }",
+    ]
+    for i: u64 in 0..invalid.len() {
+        let .Ok(bad) = parse(invalid[i]) else { assert false; return }
+        assert validate_with_schema(bad, rules, "Query", custom, inputs, abstracts) is .Some(_)
+    }
+    assert parse("{ __type(name: \"Query\") { fields { type { ofType { ofType { ofType { name } } } } } } }") is .Err(_)
+}
+
+test "malformed input tokens JSON envelopes and budget gates" {
+    let bom = std.bytes.Bytes.new()
+    bom.push_byte(239u8)
+    bom.push_byte(187u8)
+    bom.push_byte(191u8)
+    bom.push_str("# lead\n{ a, b }")
+    assert parse(bom.to_str() ?? "") is .Ok(_)
+    let ctrl_q = std.bytes.Bytes.new()
+    ctrl_q.push_str("{ x(s: \"a")
+    ctrl_q.push_byte(7u8)
+    ctrl_q.push_str("b\") }")
+    assert parse(ctrl_q.to_str() ?? "") is .Err(_)
+    let ctrl_b = std.bytes.Bytes.new()
+    ctrl_b.push_str("{ x(s: \"\"\"a")
+    ctrl_b.push_byte(0u8)
+    ctrl_b.push_str("b\"\"\") }")
+    assert parse(ctrl_b.to_str() ?? "") is .Err(_)
+    let long_name = "a"
+    for i: u64 in 0..129u64 { long_name = "${long_name}a" }
+    let long_num = "1"
+    for i: u64 in 0..129u64 { long_num = "${long_num}1" }
+    let bad_docs = [
+        "{ . }", "{ .. }", "{ .... }", "{ x(s: \"abc\\) }", "{ x(s: \"\"\"abc) }",
+        "{ x(s: \"\\u123\") }", "{ x(s: \"\\uZZZZ\") }", "{ x(s: \"\\uD800\") }",
+        "{ x(s: \"\\uDC00\") }", "{ x(s: \"\\u{110000}\") }",
+        "{ x(n: 01) }", "{ x(n: -01) }", "{ x(n: 00) }", "{ x(n: -) }",
+        "{ x(n: 1.2.3) }", "{ x(n: 1e) }", "{ x(n: 1E+) }",
+        "{ ${long_name} }", "{ x(n: ${long_num}) }",
+        "mutation { x }", "subscription { x }", "type T { x: Int }", "extend type T { y: Int }",
+        "{ x @custom }", "{ x @skip(if: true) @skip(if: true) }",
+        "query Q @skip(if: true) { x }", "fragment F on Query @skip(if: true) { x }",
+        "{ ...F } fragment on on Query { x }",
+    ]
+    for i: u64 in 0..bad_docs.len() { assert parse(bad_docs[i]) is .Err(_) }
+    let bad_req = [
+        "{\"query\":\"{ x }\",\"qu\\u0065ry\":\"{ y }\"}",
+        "{\"query\":\"{ x }\",\"operationName\":\"\"}",
+        "{\"query\":\"{ x }\",\"extensions\":{\"a\":1}}",
+        "{\"query\":null}",
+        "{}",
+    ]
+    for i: u64 in 0..bad_req.len() { assert parse_request(bad_req[i]) is .Err(_) }
+    assert parse_request("{\"query\":\"{ x }\",\"extensions\":{}}") is .Ok(_)
+    // Budget limits: operations, fragments, arguments, variables, document nodes, string bytes, query/request bytes.
+    let ops = ""
+    for i: u64 in 0..9u64 { ops = "${ops} query Q${i} { x }" }
+    assert parse_operation(ops, "Q0", []) is .Err(_)
+    let frags = "query Q { x }"
+    for i: u64 in 0..17u64 { frags = "${frags} fragment F${i} on Query { x }" }
+    assert parse(frags) is .Err(_)
+    let args = "{ x("
+    for i: u64 in 0..9u64 { args = "${args} a${i}: 1" }
+    assert parse("${args}) }") is .Err(_)
+    let vars = "query Q("
+    for i: u64 in 0..17u64 { vars = "${vars} $$v${i}: Int" }
+    assert parse("${vars}) { x }") is .Err(_)
+    let nodes = "{"
+    for i: u64 in 0..257u64 { nodes = "${nodes} x" }
+    assert parse("${nodes} }") is .Err(_)
+    let big_str = ""
+    for i: u64 in 0..4097u64 { big_str = "${big_str}a" }
+    assert parse("{ x(s: \"${big_str}\") }") is .Err(_)
+    assert parse("{ ${big_str}${big_str} }") is .Err(_)
+    let big_req = "{\"query\":\"{ x }\",\"pad\":\""
+    for i: u64 in 0..32770u64 { big_req = "${big_req}a" }
+    assert parse_request("${big_req}\"}") is .Err(_)
+    // Non-ASCII UTF-8 bytes and raw tab are valid inside quoted and block strings.
+    let rule = ArgumentRule { name: "s", scalar_type: "String" }
+    let .Ok(uq) = parse("{ x(s: \"café\tΩ\") }") else { assert false; return }
+    let .Ok(.Some(uv)) = argument_value(uq.fields[0], rule) else { assert false; return }
+    assert uv.text == "café\tΩ"
+    let .Ok(bq) = parse("{ x(s: \"\"\"café\tΩ\"\"\") }") else { assert false; return }
+    let .Ok(.Some(bv)) = argument_value(bq.fields[0], rule) else { assert false; return }
+    assert bv.text == "café\tΩ"
+}
+
+test "composite branch isolation recursive merge and distinct return types" {
+    let custom: Vec<str> = ["Long"]
+    let rules: Vec<FieldRule> = [
+        FieldRule { parent_type: "Query", name: "node", child_type: "Node", output_type: "Node" },
+        FieldRule { parent_type: "Query", name: "nodes", child_type: "Node", output_type: "[Node!]!" },
+        FieldRule { parent_type: "Project", name: "id", output_type: "Long!" },
+        FieldRule { parent_type: "Project", name: "name", output_type: "String!" },
+        FieldRule { parent_type: "Project", name: "a", child_type: "Project", output_type: "Project" },
+        FieldRule { parent_type: "Project", name: "y", child_type: "Node", output_type: "Node" },
+        FieldRule { parent_type: "Project", name: "extra", child_type: "SearchResult", output_type: "SearchResult" },
+        FieldRule { parent_type: "Item", name: "id", output_type: "Long!" },
+        FieldRule { parent_type: "Item", name: "title", output_type: "String!" },
+        FieldRule { parent_type: "Item", name: "b", child_type: "Item", output_type: "Item" },
+        FieldRule { parent_type: "Item", name: "a", child_type: "Item", output_type: "Item" },
+        FieldRule { parent_type: "Item", name: "y", child_type: "Node", output_type: "Node" },
+        FieldRule { parent_type: "Item", name: "extra", child_type: "SearchResult", output_type: "SearchResult" },
+    ]
+    let abstracts = AbstractSchema {
+        interfaces: [
+            InterfaceRule { name: "Node", fields: [
+                FieldRule { parent_type: "Node", name: "id", output_type: "Long!" },
+                FieldRule { parent_type: "Node", name: "y", child_type: "Node", output_type: "Node" },
+            ], possible_types: ["Project", "Item"] },
+        ],
+        unions: [UnionRule { name: "SearchResult", possible_types: ["Project", "Item"] }],
+    }
+    // Repro 1: subfields on one branch's composite field must not leak into another branch.
+    let .Ok(r1) = parse("{ nodes { ... on Project { extra { __typename ... on Item { title } } } ... on Item { extra { __typename ... on Item { id } } } } }") else { assert false; return }
+    let .Ok(r1_types) = validated_types_with_schema(r1, rules, "Query", custom, InputSchema {}, abstracts) else { assert false; return }
+    let r1_json = "[{\"__typename\":\"Project\",\"extra\":{\"__typename\":\"Item\",\"title\":\"t1\",\"id\":9}},{\"__typename\":\"Item\",\"extra\":{\"__typename\":\"Item\",\"title\":\"t2\",\"id\":2}}]"
+    let .Ok(r1_out) = project_with_schema(r1, 1u64, r1_json, r1_types, abstracts) else { assert false; return }
+    assert r1_out == "[{\"extra\":{\"__typename\":\"Item\",\"title\":\"t1\"}},{\"extra\":{\"__typename\":\"Item\",\"id\":2}}]"
+    // Repro 2: @skip on one branch's subfield must not hide or leak into another branch.
+    let .Ok(r2) = parse("{ nodes { ... on Project { y { ... on Node { id @skip(if: true) } } } ... on Item { y { ... on Node { id } } } } }") else { assert false; return }
+    let .Ok(r2_types) = validated_types_with_schema(r2, rules, "Query", custom, InputSchema {}, abstracts) else { assert false; return }
+    let r2_json = "[{\"__typename\":\"Project\",\"y\":{\"__typename\":\"Project\",\"id\":1}},{\"__typename\":\"Item\",\"y\":{\"__typename\":\"Item\",\"id\":2}}]"
+    let .Ok(r2_out) = project_with_schema(r2, 1u64, r2_json, r2_types, abstracts) else { assert false; return }
+    assert r2_out == "[{\"y\":{}},{\"y\":{\"id\":2}}]"
+    // Overlapping composite branches merge into a single JSON key at runtime.
+    let .Ok(ov) = parse("{ nodes { ... on Node { y { __typename } } ... on Project { y { ... on Project { id } } } } }") else { assert false; return }
+    let .Ok(ov_types) = validated_types_with_schema(ov, rules, "Query", custom, InputSchema {}, abstracts) else { assert false; return }
+    let .Ok(ov_out) = project_with_schema(ov, 1u64, "[{\"__typename\":\"Project\",\"y\":{\"__typename\":\"Project\",\"id\":7}},{\"__typename\":\"Item\",\"y\":{\"__typename\":\"Item\",\"id\":8}}]", ov_types, abstracts) else { assert false; return }
+    assert ov_out == "[{\"y\":{\"__typename\":\"Project\",\"id\":7}},{\"y\":{\"__typename\":\"Item\"}}]"
+    // Finding #2: recursive §5.3.2 rejects conflicting nested shapes across disjoint aliases.
+    let .Ok(bad_nest) = parse("{ node { ... on Project { x: a { k: name } } ... on Item { x: b { k: id } } } }") else { assert false; return }
+    assert validate_with_schema(bad_nest, rules, "Query", custom, InputSchema {}, abstracts) is .Some(_)
+    let .Ok(ok_nest) = parse("{ node { ... on Project { x: a { k: name } } ... on Item { x: b { k: title } } } }") else { assert false; return }
+    assert validate_with_schema(ok_nest, rules, "Query", custom, InputSchema {}, abstracts) is .None
+    // Finding #3: distinct concrete return types with matching shape (nullable and non-null) are valid.
+    let .Ok(same_null) = parse("{ node { ... on Project { a { id } } ... on Item { a { id } } } }") else { assert false; return }
+    let .Ok(sn_types) = validated_types_with_schema(same_null, rules, "Query", custom, InputSchema {}, abstracts) else { assert false; return }
+    let .Ok(sn_out) = project_with_schema(same_null, 1u64, "{\"__typename\":\"Item\",\"a\":{\"id\":42}}", sn_types, abstracts) else { assert false; return }
+    assert sn_out == "{\"a\":{\"id\":42}}"
+    let nn_rules = rules.clone()
+    nn_rules[4] = FieldRule { parent_type: "Project", name: "a", child_type: "Project", output_type: "Project!" }
+    nn_rules[10] = FieldRule { parent_type: "Item", name: "a", child_type: "Item", output_type: "Item!" }
+    assert validate_with_schema(same_null, nn_rules, "Query", custom, InputSchema {}, abstracts) is .None
+    nn_rules[10] = FieldRule { parent_type: "Item", name: "a", child_type: "Item", output_type: "Item" }
+    assert validate_with_schema(same_null, nn_rules, "Query", custom, InputSchema {}, abstracts) is .Some(_)
+}
+
+test "interface fields returning abstract types with covariant implementors" {
+    let custom: Vec<str> = ["Long"]
+    let rules: Vec<FieldRule> = [
+        FieldRule { parent_type: "Query", name: "box", child_type: "Container", output_type: "Container" },
+        FieldRule { parent_type: "Project", name: "id", output_type: "Long!" },
+        FieldRule { parent_type: "Item", name: "id", output_type: "Long!" },
+        FieldRule { parent_type: "Box", name: "entry", child_type: "Project", output_type: "Project!" },
+        FieldRule { parent_type: "Box", name: "result", child_type: "Item", output_type: "Item!" },
+    ]
+    let abstracts = AbstractSchema {
+        interfaces: [
+            InterfaceRule { name: "Node", fields: [FieldRule { parent_type: "Node", name: "id", output_type: "Long!" }], possible_types: ["Project", "Item"] },
+            InterfaceRule { name: "Container", fields: [
+                FieldRule { parent_type: "Container", name: "entry", child_type: "Node", output_type: "Node" },
+                FieldRule { parent_type: "Container", name: "result", child_type: "SearchResult", output_type: "SearchResult" },
+            ], possible_types: ["Box"] },
+        ],
+        unions: [UnionRule { name: "SearchResult", possible_types: ["Project", "Item"] }],
+    }
+    assert schema_sdl_with_schema(rules, "Query", custom, InputSchema {}, abstracts) is .Ok(_)
+    let .Ok(q) = parse("{ box { entry { id } result { __typename ... on Item { id } } } }") else { assert false; return }
+    let .Ok(types) = validated_types_with_schema(q, rules, "Query", custom, InputSchema {}, abstracts) else { assert false; return }
+    let .Ok(out) = project_with_schema(q, 1u64, "{\"__typename\":\"Box\",\"entry\":{\"__typename\":\"Project\",\"id\":1},\"result\":{\"__typename\":\"Item\",\"id\":2}}", types, abstracts) else { assert false; return }
+    assert out == "{\"entry\":{\"id\":1},\"result\":{\"__typename\":\"Item\",\"id\":2}}"
+}
+
+test "introspection variables Empty interface and projection budgets" {
+    let (rules, custom, inputs, abstracts) = abstract_fixture()
+    // Zero-implementor interface introspection.
+    let .Ok(eq) = parse("{ __type(name: \"Empty\") { kind fields { name } interfaces { name } possibleTypes { name } enumValues { name } inputFields { name } ofType { name } } }") else { assert false; return }
+    let .Ok(e_val) = introspect_with_schema(eq, 1u64, eq.fields[0], rules, "Query", custom, inputs, abstracts) else { assert false; return }
+    assert e_val == "{\"kind\":\"INTERFACE\",\"fields\":[{\"name\":\"id\"}],\"interfaces\":[],\"possibleTypes\":[],\"enumValues\":null,\"inputFields\":null,\"ofType\":null}"
+    // Introspection variables on __type(name:) and includeDeprecated.
+    let var_doc = "query Intro($$n: String!, $$d: Boolean) { __type(name: $$n) { fields(includeDeprecated: $$d) { name } } }"
+    let .Ok(vq) = parse_request("{\"query\":\"${var_doc}\",\"variables\":{\"n\":\"Item\",\"d\":true}}") else { assert false; return }
+    assert validate_with_schema(vq, rules, "Query", custom, inputs, abstracts) is .None
+    let .Ok(v_out) = introspect_with_schema(vq, 1u64, vq.fields[0], rules, "Query", custom, inputs, abstracts) else { assert false; return }
+    assert v_out.contains("\"name\":\"title\"")
+    let .Ok(vq_omit) = parse_request("{\"query\":\"${var_doc}\",\"variables\":{\"n\":\"Item\"}}") else { assert false; return }
+    assert validate_with_schema(vq_omit, rules, "Query", custom, inputs, abstracts) is .None
+    let .Ok(vq_null_d) = parse_request("{\"query\":\"${var_doc}\",\"variables\":{\"n\":\"Item\",\"d\":null}}") else { assert false; return }
+    assert validate_with_schema(vq_null_d, rules, "Query", custom, inputs, abstracts) is .None
+    let .Ok(vq_nullable_n) = parse_with_variables("query Q($$n: String) { __type(name: $$n) { name } }", [VariableInput { name: "n", scalar: .Some(ScalarValue { kind: "String", text: "Item" }) }]) else { assert false; return }
+    assert validate_with_schema(vq_nullable_n, rules, "Query", custom, inputs, abstracts) is .Some(_)
+    let .Ok(vq_bad_n) = parse_with_variables("query Q($$n: Int!) { __type(name: $$n) { name } }", [VariableInput { name: "n", value: 1i64 }]) else { assert false; return }
+    assert validate_with_schema(vq_bad_n, rules, "Query", custom, inputs, abstracts) is .Some(_)
+    let .Ok(vq_bad_d) = parse_with_variables("query Q($$d: Int) { __type(name: \"Item\") { fields(includeDeprecated: $$d) { name } } }", [VariableInput { name: "d", value: 1i64 }]) else { assert false; return }
+    assert validate_with_schema(vq_bad_d, rules, "Query", custom, inputs, abstracts) is .Some(_)
+    let .Ok(vq_other) = parse_operation("query A { __typename } query B($$n: Int!) { __type(name: $$n) { name } }", "A", []) else { assert false; return }
+    assert validate_with_schema(vq_other, rules, "Query", custom, inputs, abstracts) is .Some(_)
+    // Introspection MAX_PROJECTION_NODES budget.
+    let big_rules = Vec.new<FieldRule>()
+    big_rules.push(FieldRule { parent_type: "Query", name: "big", child_type: "Big", output_type: "Big" })
+    for i: u64 in 0..200u64 { big_rules.push(FieldRule { parent_type: "Big", name: "f${i}", output_type: "String!" }) }
+    let node_doc = "{ __type(name: \"Big\") {"
+    for i: u64 in 0..21u64 { node_doc = "${node_doc} a${i}: fields { name }" }
+    node_doc = "${node_doc} } }"
+    let .Ok(nq) = parse(node_doc) else { assert false; return }
+    assert validate_with_schema(nq, big_rules, "Query", [], InputSchema {}, AbstractSchema {}) is .None
+    let .Err(ne) = introspect_with_schema(nq, 1u64, nq.fields[0], big_rules, "Query", [], InputSchema {}, AbstractSchema {}) else { assert false; return }
+    assert ne.contains("projection budget")
+    // Introspection MAX_PROJECTION_BYTES budget.
+    let pad = ""
+    for i: u64 in 0..3500u64 { pad = "${pad}x" }
+    let big_arg: Vec<ArgumentRule> = [ArgumentRule { name: "d", scalar_type: "String", scalar_default: .Some(ScalarValue { kind: "String", text: pad }) }]
+    let byte_rules = Vec.new<FieldRule>()
+    byte_rules.push(FieldRule { parent_type: "Query", name: "big", child_type: "Big", output_type: "Big" })
+    for i: u64 in 0..40u64 { byte_rules.push(FieldRule { parent_type: "Big", name: "f${i}", output_type: "String!", arguments: big_arg.clone() }) }
+    let byte_doc = "{ __type(name: \"Big\") {"
+    for i: u64 in 0..10u64 { byte_doc = "${byte_doc} a${i}: fields { args { defaultValue } }" }
+    byte_doc = "${byte_doc} } }"
+    let .Ok(bq) = parse(byte_doc) else { assert false; return }
+    assert validate_with_schema(bq, byte_rules, "Query", [], InputSchema {}, AbstractSchema {}) is .None
+    let .Err(be) = introspect_with_schema(bq, 1u64, bq.fields[0], byte_rules, "Query", [], InputSchema {}, AbstractSchema {}) else { assert false; return }
+    assert be.contains("byte budget")
+    // project_at shared pre-append byte budget with small raw input expanded by aliases.
+    let small_val = ""
+    for i: u64 in 0..1000u64 { small_val = "${small_val}z" }
+    let alias_doc = "{ rows {"
+    for i: u64 in 0..40u64 { alias_doc = "${alias_doc} a${i}: s" }
+    alias_doc = "${alias_doc} } }"
+    let .Ok(pq) = parse(alias_doc) else { assert false; return }
+    let p_rules: Vec<FieldRule> = [
+        FieldRule { parent_type: "Query", name: "rows", child_type: "Row", output_type: "[Row!]!" },
+        FieldRule { parent_type: "Row", name: "s", output_type: "String!" },
+    ]
+    let .Ok(ptypes) = validated_types_with_schema(pq, p_rules, "Query", [], InputSchema {}, AbstractSchema {}) else { assert false; return }
+    let rows_json = "["
+    for i: u64 in 0..30u64 {
+        if i > 0u64 { rows_json = "${rows_json}," }
+        rows_json = "${rows_json}{\"s\":\"${small_val}\"}"
+    }
+    rows_json = "${rows_json}]"
+    assert rows_json.len() < 1048576u64
+    let .Err(pe) = project_with_schema(pq, 1u64, rows_json, ptypes, AbstractSchema {}) else { assert false; return }
+    assert pe.contains("byte budget")
+}

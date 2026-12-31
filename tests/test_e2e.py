@@ -870,6 +870,163 @@ def test_graphql_read_only_schema_projection_and_security():
             assert jreq(base, "POST", "/graphql", q,
                         {"Authorization": f"Bearer {token['access_token']}"})[0] == 200
             assert jreq(base, "GET", "/api/v1/items/1", headers=auth)[0] == 200
+
+            # Introspection differential parity against graphql-core (split to stay within MAX_FIELDS = 64).
+            intro_schema_q = """{
+                __schema {
+                    __typename
+                    description
+                    queryType { name }
+                    mutationType { name }
+                    subscriptionType { name }
+                    directives {
+                        name
+                        description
+                        locations
+                        isRepeatable
+                        args { name description type { kind name ofType { kind name } } defaultValue isDeprecated deprecationReason }
+                    }
+                    types {
+                        kind
+                        name
+                        description
+                        specifiedByURL
+                        isOneOf
+                        interfaces { name }
+                        possibleTypes { name }
+                        enumValues { name description isDeprecated deprecationReason }
+                        inputFields { name description type { kind name ofType { kind name } } defaultValue isDeprecated deprecationReason }
+                    }
+                }
+            }"""
+            exp_s = graphql_sync(reference_schema, intro_schema_q)
+            assert not exp_s.errors, exp_s.errors
+            st, hdr, act_s = jreq(base, "POST", "/graphql", {"query": intro_schema_q}, auth)
+            assert st == 200 and hdr["cache-control"] == "no-store", (st, act_s)
+            intro_fields_q = """{
+                __schema {
+                    types {
+                        name
+                        fields { name description type { kind name ofType { kind name } } args { name defaultValue } isDeprecated deprecationReason }
+                    }
+                }
+            }"""
+            exp_sf = graphql_sync(reference_schema, intro_fields_q)
+            assert not exp_sf.errors, exp_sf.errors
+            st, _, act_sf = jreq(base, "POST", "/graphql", {"query": intro_fields_q}, auth)
+            assert st == 200, (st, act_sf)
+            exp_fields_by_name = {t["name"]: t["fields"] for t in exp_sf.data["__schema"]["types"]}
+            act_fields_by_name = {t["name"]: t["fields"] for t in act_sf["data"]["__schema"]["types"]}
+            for t in exp_s.data["__schema"]["types"]:
+                t["fields"] = exp_fields_by_name[t["name"]]
+            for t in act_s["data"]["__schema"]["types"]:
+                t["fields"] = act_fields_by_name[t["name"]]
+            exp_schema = exp_s.data["__schema"]
+            act_schema = act_s["data"]["__schema"]
+            assert act_schema["__typename"] == exp_schema["__typename"]
+            assert act_schema["queryType"] == exp_schema["queryType"]
+            assert act_schema["mutationType"] == exp_schema["mutationType"]
+            assert act_schema["subscriptionType"] == exp_schema["subscriptionType"]
+            exp_dirs = {d["name"]: d for d in exp_schema["directives"] if d["name"] in ("include", "skip")}
+            act_dirs = {d["name"]: d for d in act_schema["directives"]}
+            assert set(act_dirs) == {"include", "skip"}
+            for dname in ("include", "skip"):
+                ed = {k: v for k, v in exp_dirs[dname].items() if k != "description"}
+                ad = {k: v for k, v in act_dirs[dname].items() if k != "description"}
+                ed["args"] = [{k: v for k, v in a.items() if k != "description"} for a in ed["args"]]
+                ad["args"] = [{k: v for k, v in a.items() if k != "description"} for a in ad["args"]]
+                assert ad == ed, (dname, ad, ed)
+            builtins = {"Boolean", "Int", "String", "Float", "ID"}
+            def norm_types(items):
+                out = {}
+                for t in items:
+                    nt = dict(t)
+                    if nt["name"] in builtins or nt["name"].startswith("__"):
+                        nt.pop("description", None)
+                        if nt["fields"] is not None:
+                            nt["fields"] = [{k: v for k, v in f.items() if k != "description"} for f in nt["fields"]]
+                        if nt["inputFields"] is not None:
+                            nt["inputFields"] = [{k: v for k, v in f.items() if k != "description"} for f in nt["inputFields"]]
+                        if nt["enumValues"] is not None:
+                            nt["enumValues"] = [{k: v for k, v in ev.items() if k != "description"} for ev in nt["enumValues"]]
+                    out[nt["name"]] = nt
+                return out
+            exp_types = norm_types(exp_schema["types"])
+            act_types = norm_types(act_schema["types"])
+            assert set(act_types) == set(exp_types), (set(act_types) ^ set(exp_types))
+            for tname in exp_types:
+                assert act_types[tname] == exp_types[tname], (tname, act_types[tname], exp_types[tname])
+
+            for tname in ("Project", "Item", "ItemStatus", "ItemFilter", "Long", "DoesNotExist"):
+                tq = f"""{{
+                    t: __type(name: "{tname}") {{
+                        __typename kind name specifiedByURL isOneOf
+                        fields(includeDeprecated: true) {{ name type {{ kind name ofType {{ kind name }} }} args(includeDeprecated: null) {{ name defaultValue }} }}
+                        interfaces {{ name }}
+                        possibleTypes {{ name }}
+                        enumValues(includeDeprecated: false) {{ name isDeprecated }}
+                        inputFields {{ name defaultValue }}
+                        ofType {{ name }}
+                    }}
+                }}"""
+                exp_t = graphql_sync(reference_schema, tq)
+                assert not exp_t.errors, (tname, exp_t.errors)
+                st, _, act_t = jreq(base, "POST", "/graphql", {"query": tq}, auth)
+                assert st == 200 and act_t == {"data": exp_t.data}, (tname, act_t, exp_t.data)
+
+            wrap_q = '{ __type(name: "Query") { fields { name type { kind name ofType { kind name ofType { kind name } } } } } }'
+            exp_w = graphql_sync(reference_schema, wrap_q)
+            assert not exp_w.errors
+            st, _, act_w = jreq(base, "POST", "/graphql", {"query": wrap_q}, auth)
+            assert st == 200 and act_w == {"data": exp_w.data}
+
+            frag_intro = (
+                'fragment TypeName on __Type { __typename kind name } '
+                'query Intro($skip: Boolean = true, $show: Boolean!) { '
+                's: __schema @skip(if: $skip) { queryType { name } } '
+                'p: __type(name: "Project") @include(if: $show) { ...TypeName } }'
+            )
+            exp_f = graphql_sync(reference_schema, frag_intro, variable_values={"show": True})
+            assert not exp_f.errors
+            st, _, act_f = jreq(base, "POST", "/graphql", {"query": frag_intro, "variables": {"show": True}}, auth)
+            assert st == 200 and act_f == {"data": exp_f.data}
+
+            var_intro = "query Intro($name: String!, $dep: Boolean) { __type(name: $name) { name fields(includeDeprecated: $dep) { name } } }"
+            for ivars in ({"name": "Project", "dep": True}, {"name": "Item", "dep": None}, {"name": "Item"}):
+                exp_v = graphql_sync(reference_schema, var_intro, variable_values=ivars)
+                assert not exp_v.errors, (ivars, exp_v.errors)
+                st, _, act_v = jreq(base, "POST", "/graphql", {"query": var_intro, "variables": ivars}, auth)
+                assert st == 200 and act_v == {"data": exp_v.data}, (ivars, act_v, exp_v.data)
+
+            # Auth 401 and session CSRF 403 on introspection.
+            intro_ping = {"query": "{ __schema { queryType { name } } }"}
+            assert jreq(base, "POST", "/graphql", intro_ping)[0] == 401
+            assert jreq(base, "POST", "/graphql", intro_ping, opener=opener)[0] == 403
+            st, _, data = jreq(base, "POST", "/graphql", intro_ping,
+                               {"X-CSRF-Token": login["csrf_token"]}, opener=opener)
+            assert st == 200 and data == {"data": {"__schema": {"queryType": {"name": "Query"}}}}
+
+            # Live HTTP malformed-input, budget, and invalid introspection gates.
+            json_hdr = {**auth, "Content-Type": "application/json"}
+            for raw_bad in (
+                b'{"query":"{ item(id: 1) { title } }","variables":{"x":"\\uD800"}}',
+                b'{"query":"\xff"}',
+                json.dumps({"query": "{ __typename }", "pad": "a" * 33000}).encode("utf-8"),
+                json.dumps({"query": "{" + " __typename" * 900 + "}"}).encode("utf-8"),
+            ):
+                st, _, _ = req(base, "POST", "/graphql", raw_bad, json_hdr)
+                assert st == 400, (raw_bad[:60], st)
+            for payload in (
+                {"query": "{ __typename }", "extensions": {"persisted": True}},
+                {"query": "{ __typename }", "operationName": ""},
+                {"query": "query Only { __typename }", "operationName": "Other"},
+                {"query": '{ __type(name: "Query") { fields { type { ofType { ofType { ofType { name } } } } } } }'},
+                {"query": "{ __type { name } }"},
+                {"query": "{ __type(name: null) { name } }"},
+                {"query": "{ __schema(foo: 1) { queryType { name } } }"},
+            ):
+                st, _, data = jreq(base, "POST", "/graphql", payload, auth)
+                assert st == 400 and "errors" in data, (payload, st, data)
         finally:
             proc.terminate()
             proc.wait(timeout=5)

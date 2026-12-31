@@ -20,6 +20,8 @@ pub const MAX_DOCUMENT_NODES: u64 = 256u64
 pub const MAX_EXPANSION_STEPS: u64 = 256u64
 pub const MAX_PROJECTION_NODES: u64 = 4096u64
 pub const MAX_PROJECTION_BYTES: u64 = 1048576u64
+pub const MAX_ABSTRACT_TYPES: u64 = 32u64
+pub const MAX_ABSTRACT_MEMBERS: u64 = 64u64
 
 /// A typed GraphQL input value. Int and Boolean use integer; String and ID
 /// use text; Float uses number; List uses children; Null differs from omission.
@@ -111,6 +113,10 @@ pub struct Field {
     /// Each alternative is a conjunction of conditions inherited from its
     /// selection path. Duplicate response keys contribute alternatives (OR).
     pub guard_paths: Vec<Vec<Guard>> = []
+    /// Fragment type-condition stacks parallel to guard_paths.
+    pub condition_paths: Vec<Vec<str>> = []
+    /// Condition stacks for guard paths that evaluated true during binding.
+    pub active_condition_paths: Vec<Vec<str>> = []
     pub included: bool = true
 }
 
@@ -264,6 +270,8 @@ fn read_block_string(mut p: Parser) -> Option<str> {
         } else if c == '\r' {
             if p.pos < b.len() && b[p.pos] == '\n' { p.pos += 1u64 }
             raw.push_byte('\n')
+        } else if c < 32u8 && c != '\t' && c != '\n' {
+            return .None
         } else {
             raw.push_byte(c)
         }
@@ -362,10 +370,9 @@ fn read_string(mut p: Parser) -> Option<str> {
             if value.len() > MAX_INPUT_STRING_BYTES { return .None }
             return .Some(move value)
         }
-        if c == '\n' || c == '\r' { return .None }
-        if c < 32u8 {
-            let escaped = quote(std.text.from_scalar(c.to_u32()))
-            raw.push_str_range(escaped, 1u64, escaped.len() - 2u64)
+        if c == '\n' || c == '\r' || (c < 32u8 && c != '\t') { return .None }
+        if c == '\t' {
+            raw.push_str("\\t")
             continue
         }
         if c == '\\' {
@@ -886,6 +893,36 @@ fn add_condition(mut conditions: Vec<str>, condition: str) {
     conditions.push(condition.clone())
 }
 
+// Keep condition order so the innermost fragment type stays last for field lookup.
+fn push_path_condition(mut path: Vec<str>, condition: str) {
+    if condition.is_empty() { return }
+    if !path.is_empty() && path[path.len() - 1u64] == condition { return }
+    path.push(condition.clone())
+}
+
+fn has_empty_path(paths: Vec<Vec<str>>) -> bool {
+    for i: u64 in 0..paths.len() {
+        if paths[i].is_empty() { return true }
+    }
+    false
+}
+
+fn same_str_vec(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() { return false }
+    for i: u64 in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+fn all_paths_match(paths: Vec<Vec<str>>, target: Vec<str>) -> bool {
+    if paths.is_empty() { return false }
+    for i: u64 in 0..paths.len() {
+        if !same_str_vec(paths[i], target) { return false }
+    }
+    true
+}
+
 /// Expand fragments into concrete field selections with a bounded work counter,
 /// a cycle stack, and type conditions carried to schema validation.
 fn expand_set(nodes: Vec<Selection>, node_parent: u64, parent: u64, fragments: Vec<Fragment>, mut fields: Vec<Field>, conditions: Vec<str>, guards: Vec<Guard>, stack: Vec<str>, mut used: Vec<str>, depth: u64, mut budget: u64) -> Option<str> {
@@ -910,7 +947,7 @@ fn expand_set(nodes: Vec<Selection>, node_parent: u64, parent: u64, fragments: V
                 next_stack.push(frag.name.clone())
                 add_condition(mut used, frag.name)
                 let next_conditions = conditions.clone()
-                add_condition(mut next_conditions, frag.on_type)
+                push_path_condition(mut next_conditions, frag.on_type)
                 if expand_set(frag.selections, 0u64, parent, fragments, mut fields, next_conditions, next_guards, next_stack, mut used, depth, mut budget) is .Some(e) { return .Some(move e) }
                 break
             }
@@ -919,7 +956,7 @@ fn expand_set(nodes: Vec<Selection>, node_parent: u64, parent: u64, fragments: V
         }
         if node.kind == "inline" {
             let next_conditions = conditions.clone()
-            add_condition(mut next_conditions, node.condition)
+            push_path_condition(mut next_conditions, node.condition)
             if expand_set(nodes, i + 1u64, parent, fragments, mut fields, next_conditions, next_guards, stack, mut used, depth, mut budget) is .Some(e) { return .Some(move e) }
             continue
         }
@@ -927,11 +964,18 @@ fn expand_set(nodes: Vec<Selection>, node_parent: u64, parent: u64, fragments: V
         for j: u64 in 0..fields.len() {
             if fields[j].parent != parent || fields[j].response_key != node.response_key { continue }
             if fields[j].name != node.name || !same_arguments(fields[j].arguments, node.arguments) || fields[j].has_selection != node.selection {
-                return .Some("conflicting response key: ${node.response_key}")
+                if conditions.is_empty() && has_empty_path(fields[j].condition_paths) {
+                    return .Some("conflicting response key: ${node.response_key}")
+                }
+                continue
+            }
+            // Keep composite fields separate per branch so child selections keep outer conditions and guards.
+            if node.selection && !all_paths_match(fields[j].condition_paths, conditions) {
+                continue
             }
             id = j + 1u64
             fields[j].guard_paths.push(next_guards.clone())
-            // All contributing fragments must be valid on this concrete object.
+            fields[j].condition_paths.push(conditions.clone())
             for k: u64 in 0..conditions.len() {
                 add_condition(mut fields[j].type_conditions, conditions[k])
             }
@@ -939,7 +983,7 @@ fn expand_set(nodes: Vec<Selection>, node_parent: u64, parent: u64, fragments: V
         }
         if id == 0u64 {
             if fields.len() >= MAX_FIELDS { return .Some("expanded field budget exceeded") }
-            fields.push(Field { name: node.name.clone(), response_key: node.response_key.clone(), parent: parent, arguments: node.arguments.clone(), type_conditions: conditions.clone(), has_selection: node.selection, guard_paths: [next_guards.clone()] })
+            fields.push(Field { name: node.name.clone(), response_key: node.response_key.clone(), parent: parent, arguments: node.arguments.clone(), type_conditions: conditions.clone(), has_selection: node.selection, guard_paths: [next_guards.clone()], condition_paths: [conditions.clone()] })
             id = fields.len()
         }
         if node.selection {
@@ -1094,6 +1138,10 @@ fn bind_fields(fields: Vec<Field>, vars: Vec<Variable>, symbolic: bool) -> Resul
             if !found { return .Err("undefined variable") }
         }
         let included = f.guard_paths.is_empty()
+        let active_paths = Vec.new<Vec<str>>()
+        if f.guard_paths.is_empty() {
+            active_paths.push(f.type_conditions.clone())
+        }
         for j: u64 in 0..f.guard_paths.len() {
             let guards = f.guard_paths[j]
             let path_included = true
@@ -1115,9 +1163,26 @@ fn bind_fields(fields: Vec<Field>, vars: Vec<Variable>, symbolic: bool) -> Resul
                 }
                 if value != guard.expected { path_included = false }
             }
-            if path_included { included = true }
+            if path_included {
+                included = true
+                if j < f.condition_paths.len() {
+                    active_paths.push(f.condition_paths[j].clone())
+                } else {
+                    active_paths.push(f.type_conditions.clone())
+                }
+            }
         }
-        out.push(Field { name: f.name.clone(), response_key: f.response_key.clone(), parent: f.parent, arguments: move args, type_conditions: f.type_conditions.clone(), has_selection: f.has_selection, included: included })
+        out.push(Field {
+            name: f.name.clone(),
+            response_key: f.response_key.clone(),
+            parent: f.parent,
+            arguments: move args,
+            type_conditions: f.type_conditions.clone(),
+            has_selection: f.has_selection,
+            condition_paths: f.condition_paths.clone(),
+            active_condition_paths: move active_paths,
+            included: included,
+        })
     }
     .Ok(move out)
 }
@@ -1268,87 +1333,165 @@ pub fn error_json(message: str) -> str {
     "{\"errors\":[{\"message\":${quote(message)}}]}"
 }
 
+fn type_matches_condition(concrete: str, cond: str, abstracts: AbstractSchema) -> bool {
+    concrete == cond || is_possible_type(abstracts, cond, concrete)
+}
+
+fn path_applies_to_type(path: Vec<str>, concrete: str, abstracts: AbstractSchema) -> bool {
+    for i: u64 in 0..path.len() {
+        if !type_matches_condition(concrete, path[i], abstracts) { return false }
+    }
+    true
+}
+
+fn field_applies_to_type(field: Field, concrete: str, abstracts: AbstractSchema) -> bool {
+    if !field.active_condition_paths.is_empty() {
+        for i: u64 in 0..field.active_condition_paths.len() {
+            if path_applies_to_type(field.active_condition_paths[i], concrete, abstracts) { return true }
+        }
+        return false
+    }
+    path_applies_to_type(field.type_conditions, concrete, abstracts)
+}
+
+fn contains_u64(items: Vec<u64>, target: u64) -> bool {
+    for i: u64 in 0..items.len() {
+        if items[i] == target { return true }
+    }
+    false
+}
+
 /// Project trusted resolver JSON to only requested scalar fields. For nested fields,
 /// objects and arrays of objects are supported. Validate against your schema FIRST.
-fn project_at(query: Query, parent: u64, cur: std.json.Cursor, types: Vec<str>, depth: u64, mut budget: u64) -> Result<str, str> {
-    if depth > MAX_DEPTH || budget == 0u64 { return .Err("projection budget exceeded") }
+fn project_at(query: Query, parent_ids: Vec<u64>, cur: std.json.Cursor, types: Vec<str>, abstracts: AbstractSchema, mut out: std.bytes.Bytes, depth: u64, mut budget: u64) -> Option<str> {
+    if depth > MAX_DEPTH || budget == 0u64 { return .Some("projection budget exceeded") }
     budget -= 1u64
-    let kind = cur.kind() catch { _ => return .Err("invalid resolver JSON") }
-    if kind is .Null { return .Ok("null") }
+    let kind = cur.kind() catch { _ => return .Some("invalid resolver JSON") }
+    if kind is .Null { return intro_push(mut out, "null") }
     if kind is .Array {
         let arr = cur
-        let out = std.bytes.Bytes.new()
-        out.push_str("[")
+        if intro_push(mut out, "[") is .Some(e) { return .Some(move e) }
         let first = true
         while true {
-            let next = arr.next_elem() catch { _ => return .Err("invalid resolver array") }
+            let next = arr.next_elem() catch { _ => return .Some("invalid resolver array") }
             let .Some(obj) = next else { break }
-            if !((obj.kind() catch { _ => return .Err("invalid resolver element") }) is .Object) { return .Err("expected resolver array of objects") }
-            let res = match project_at(query, parent, obj, types, depth, mut budget) {
-                .Ok(s) => move s,
-                .Err(e) => return .Err(move e),
+            if !((obj.kind() catch { _ => return .Some("invalid resolver element") }) is .Object) {
+                return .Some("expected resolver array of objects")
             }
-            if !first { out.push_str(",") }
+            if !first {
+                if intro_push(mut out, ",") is .Some(e) { return .Some(move e) }
+            }
             first = false
-            out.push_str(res)
-            if out.len() >= MAX_PROJECTION_BYTES { return .Err("projection byte budget exceeded") }
+            if project_at(query, parent_ids, obj, types, abstracts, mut out, depth, mut budget) is .Some(e) {
+                return .Some(move e)
+            }
         }
-        out.push_str("]")
-        return .Ok(out.to_str() ?? "[]")
+        return intro_push(mut out, "]")
     }
-    if !(kind is .Object) { return .Err("expected resolver object") }
-    let out = std.bytes.Bytes.new()
-    out.push_str("{")
-    let first = true
+    if !(kind is .Object) { return .Some("expected resolver object") }
+    // Resolve concrete parents first so concrete types never trust resolver __typename.
+    let concrete = ""
+    for p: u64 in 0..parent_ids.len() {
+        let pid = parent_ids[p]
+        if pid >= types.len() || types[pid].is_empty() || is_abstract_type(abstracts, types[pid]) { continue }
+        if !concrete.is_empty() && concrete != types[pid] { return .Some("conflicting concrete parent type") }
+        concrete = types[pid].clone()
+    }
+    for p: u64 in 0..parent_ids.len() {
+        let pid = parent_ids[p]
+        if pid >= types.len() || types[pid].is_empty() || !is_abstract_type(abstracts, types[pid]) { continue }
+        if concrete.is_empty() {
+            let .Some(tn_cur) = (cur.get_field("__typename") catch { _ => return .Some("invalid abstract __typename") }) else {
+                return .Some("missing abstract __typename")
+            }
+            if !((tn_cur.kind() catch { _ => return .Some("invalid abstract __typename") }) is .Str) {
+                return .Some("invalid abstract __typename")
+            }
+            let tn = tn_cur.as_str() catch { _ => return .Some("invalid abstract __typename") }
+            if !is_possible_type(abstracts, types[pid], tn) { return .Some("invalid abstract __typename") }
+            concrete = move tn
+        } else if !is_possible_type(abstracts, types[pid], concrete) {
+            return .Some("invalid abstract __typename")
+        }
+    }
+    let keys = Vec.new<str>()
     for i: u64 in 0..query.fields.len() {
         let field = query.fields[i]
-        if field.parent != parent || !field.included { continue }
-        if budget == 0u64 { return .Err("projection budget exceeded") }
+        if !contains_u64(parent_ids, field.parent) || !field.included { continue }
+        if !concrete.is_empty() && !field_applies_to_type(field, concrete, abstracts) { continue }
+        add_condition(mut keys, field.response_key)
+    }
+    if intro_push(mut out, "{") is .Some(e) { return .Some(move e) }
+    let first = true
+    for k: u64 in 0..keys.len() {
+        if budget == 0u64 { return .Some("projection budget exceeded") }
         budget -= 1u64
-        let rendered = if field.name == "__typename" {
-            if parent >= types.len() || types[parent].is_empty() { return .Err("__typename requires validated schema types") }
-            if !field.arguments.is_empty() || has_children(query, i + 1u64) { return .Err("invalid __typename selection") }
-            quote(types[parent])
-        } else {
-            let .Some(value) = (cur.get_field(field.name) catch { _ => return .Err("invalid resolver field") }) else { return .Err("missing resolver field") }
-            if has_children(query, i + 1u64) {
-                match project_at(query, i + 1u64, value, types, depth + 1u64, mut budget) {
-                    .Ok(s) => move s,
-                    .Err(e) => return .Err(move e),
-                }
-            } else {
-                let k = value.kind() catch { _ => return .Err("invalid resolver value") }
-                if k is .Object || k is .Array { return .Err("scalar selection required") }
-                let raw = value.raw() catch { _ => return .Err("invalid resolver value") }
-                std.text.from_utf8_slice(raw) catch { _ => return .Err("invalid UTF-8 resolver value") }
+        let key = keys[k]
+        let matching = Vec.new<u64>()
+        for i: u64 in 0..query.fields.len() {
+            let field = query.fields[i]
+            if !contains_u64(parent_ids, field.parent) || !field.included || field.response_key != key { continue }
+            if !concrete.is_empty() && !field_applies_to_type(field, concrete, abstracts) { continue }
+            matching.push(i)
+        }
+        let field = query.fields[matching[0]]
+        for m: u64 in 1u64..matching.len() {
+            let other = query.fields[matching[m]]
+            if other.name != field.name || other.has_selection != field.has_selection {
+                return .Some("conflicting overlapping field at runtime")
             }
         }
-        if !first { out.push_str(",") }
-        first = false
-        out.push_str(quote(field.response_key))
-        out.push_str(":")
-        out.push_str(rendered)
-        if out.len() >= MAX_PROJECTION_BYTES { return .Err("projection byte budget exceeded") }
+        if intro_key(mut out, mut first, key) is .Some(e) { return .Some(move e) }
+        if field.name == "__typename" {
+            if concrete.is_empty() { return .Some("__typename requires validated schema types") }
+            if !field.arguments.is_empty() || has_children(query, matching[0] + 1u64) { return .Some("invalid __typename selection") }
+            if intro_push(mut out, quote(concrete)) is .Some(e) { return .Some(move e) }
+        } else {
+            let .Some(value) = (cur.get_field(field.name) catch { _ => return .Some("invalid resolver field") }) else {
+                return .Some("missing resolver field")
+            }
+            if field.has_selection || has_children(query, matching[0] + 1u64) {
+                let child_ids = Vec.new<u64>()
+                for m: u64 in 0..matching.len() { child_ids.push(matching[m] + 1u64) }
+                if project_at(query, child_ids, value, types, abstracts, mut out, depth + 1u64, mut budget) is .Some(e) {
+                    return .Some(move e)
+                }
+            } else {
+                let vk = value.kind() catch { _ => return .Some("invalid resolver value") }
+                if vk is .Object || vk is .Array { return .Some("scalar selection required") }
+                let raw = value.raw() catch { _ => return .Some("invalid resolver value") }
+                let slice = std.text.from_utf8_slice(raw) catch { _ => return .Some("invalid UTF-8 resolver value") }
+                if intro_push(mut out, slice) is .Some(e) { return .Some(move e) }
+            }
+        }
     }
-    out.push_str("}")
-    .Ok(out.to_str() ?? "{}")
+    intro_push(mut out, "}")
 }
 
 /// Projects one resolved object or list of objects for a given field ID.
 pub fn project(query: Query, parent: u64, raw: str) -> Result<str, str> {
-    project_with_types(query, parent, raw, [])
+    project_with_schema(query, parent, raw, [], AbstractSchema {})
 }
 
 /// Project with a schema type map from validated_types; __typename is derived
 /// from the schema rather than the returned data.
 pub fn project_with_types(query: Query, parent: u64, raw: str, types: Vec<str>) -> Result<str, str> {
+    project_with_schema(query, parent, raw, types, AbstractSchema {})
+}
+
+/// Project using validated type names and abstract type definitions.
+pub fn project_with_schema(query: Query, parent: u64, raw: str, types: Vec<str>, abstracts: AbstractSchema) -> Result<str, str> {
     if raw.len() > MAX_PROJECTION_BYTES { return .Err("resolver byte budget exceeded") }
     let b: [u8] = raw
     let stream = std.json.Cursor.new(b)
     let .Some(cur) = (stream.next_doc() catch { _ => return .Err("invalid resolver JSON") }) else { return .Err("empty resolver JSON") }
     if !stream.at_end() { return .Err("unexpected trailing resolver JSON") }
+    let out = std.bytes.Bytes.new()
     let budget = MAX_PROJECTION_NODES
-    project_at(query, parent, cur, types, 1u64, mut budget)
+    if project_at(query, [parent], cur, types, abstracts, mut out, 1u64, mut budget) is .Some(e) {
+        return .Err(move e)
+    }
+    .Ok(out.to_str() ?? "{}")
 }
 
 /// Declarative allowlist for query validation. An empty child type means scalar.
@@ -1497,14 +1640,429 @@ pub struct FieldRule {
     pub arguments: Vec<ArgumentRule> = []
 }
 
+pub struct InterfaceRule {
+    pub name: str
+    pub fields: Vec<FieldRule> = []
+    pub possible_types: Vec<str> = []
+}
+
+pub struct UnionRule {
+    pub name: str
+    pub possible_types: Vec<str> = []
+}
+
+pub struct AbstractSchema {
+    pub interfaces: Vec<InterfaceRule> = []
+    pub unions: Vec<UnionRule> = []
+}
+
+fn contains_str(items: Vec<str>, target: str) -> bool {
+    for i: u64 in 0..items.len() {
+        if items[i] == target { return true }
+    }
+    false
+}
+
+fn find_interface(abstracts: AbstractSchema, name: str) -> Option<InterfaceRule> {
+    for i: u64 in 0..abstracts.interfaces.len() {
+        if abstracts.interfaces[i].name == name { return .Some(abstracts.interfaces[i].clone()) }
+    }
+    .None
+}
+
+fn find_union(abstracts: AbstractSchema, name: str) -> Option<UnionRule> {
+    for i: u64 in 0..abstracts.unions.len() {
+        if abstracts.unions[i].name == name { return .Some(abstracts.unions[i].clone()) }
+    }
+    .None
+}
+
+fn is_abstract_type(abstracts: AbstractSchema, name: str) -> bool {
+    find_interface(abstracts, name) is .Some(_) || find_union(abstracts, name) is .Some(_)
+}
+
+fn abstract_possible_types(abstracts: AbstractSchema, name: str) -> Vec<str> {
+    if find_interface(abstracts, name) is .Some(iface) { return iface.possible_types.clone() }
+    if find_union(abstracts, name) is .Some(u) { return u.possible_types.clone() }
+    []
+}
+
+fn is_possible_type(abstracts: AbstractSchema, abstract_name: str, concrete: str) -> bool {
+    contains_str(abstract_possible_types(abstracts, abstract_name), concrete)
+}
+
+fn collect_parents(rules: Vec<FieldRule>) -> Vec<str> {
+    let parents = Vec.new<str>()
+    for i: u64 in 0..rules.len() {
+        add_condition(mut parents, rules[i].parent_type)
+    }
+    parents
+}
+
+fn is_concrete_object(name: str, parents: Vec<str>) -> bool {
+    contains_str(parents, name)
+}
+
+fn is_composite_type(name: str, parents: Vec<str>, abstracts: AbstractSchema) -> bool {
+    is_concrete_object(name, parents) || is_abstract_type(abstracts, name)
+}
+
+fn is_scalar_or_enum(name: str, custom_scalars: Vec<str>, inputs: InputSchema) -> bool {
+    builtin_scalar(name) || contains_str(custom_scalars, name) || input_enum(inputs, name) is .Some(_)
+}
+
+fn is_introspection_object(name: str) -> bool {
+    name == "__Schema" || name == "__Type" || name == "__Field" ||
+        name == "__InputValue" || name == "__EnumValue" || name == "__Directive"
+}
+
+fn introspection_type_names() -> Vec<str> {
+    ["__Schema", "__Type", "__TypeKind", "__Field", "__InputValue", "__EnumValue", "__Directive", "__DirectiveLocation"]
+}
+
+fn introspection_enum_values(name: str) -> Vec<str> {
+    if name == "__TypeKind" {
+        return ["SCALAR", "OBJECT", "INTERFACE", "UNION", "ENUM", "INPUT_OBJECT", "LIST", "NON_NULL"]
+    }
+    if name == "__DirectiveLocation" {
+        return [
+            "QUERY", "MUTATION", "SUBSCRIPTION", "FIELD", "FRAGMENT_DEFINITION",
+            "FRAGMENT_SPREAD", "INLINE_FRAGMENT", "VARIABLE_DEFINITION", "SCHEMA",
+            "SCALAR", "OBJECT", "FIELD_DEFINITION", "ARGUMENT_DEFINITION",
+            "INTERFACE", "UNION", "ENUM", "ENUM_VALUE", "INPUT_OBJECT",
+            "INPUT_FIELD_DEFINITION",
+        ]
+    }
+    []
+}
+
+fn include_deprecated_arg() -> ArgumentRule {
+    ArgumentRule { name: "includeDeprecated", scalar_type: "Boolean", scalar_default: .Some(ScalarValue { kind: "Boolean", integer: 0i64 }) }
+}
+
+fn introspection_type_fields(type_name: str) -> Vec<FieldRule> {
+    let inc: Vec<ArgumentRule> = [include_deprecated_arg()]
+    if type_name == "__Schema" {
+        return [
+            FieldRule { parent_type: "__Schema", name: "description", output_type: "String" },
+            FieldRule { parent_type: "__Schema", name: "types", child_type: "__Type", output_type: "[__Type!]!" },
+            FieldRule { parent_type: "__Schema", name: "queryType", child_type: "__Type", output_type: "__Type!" },
+            FieldRule { parent_type: "__Schema", name: "mutationType", child_type: "__Type", output_type: "__Type" },
+            FieldRule { parent_type: "__Schema", name: "subscriptionType", child_type: "__Type", output_type: "__Type" },
+            FieldRule { parent_type: "__Schema", name: "directives", child_type: "__Directive", output_type: "[__Directive!]!" },
+        ]
+    }
+    if type_name == "__Type" {
+        return [
+            FieldRule { parent_type: "__Type", name: "kind", output_type: "__TypeKind!" },
+            FieldRule { parent_type: "__Type", name: "name", output_type: "String" },
+            FieldRule { parent_type: "__Type", name: "description", output_type: "String" },
+            FieldRule { parent_type: "__Type", name: "specifiedByURL", output_type: "String" },
+            FieldRule { parent_type: "__Type", name: "fields", child_type: "__Field", output_type: "[__Field!]", arguments: inc.clone() },
+            FieldRule { parent_type: "__Type", name: "interfaces", child_type: "__Type", output_type: "[__Type!]" },
+            FieldRule { parent_type: "__Type", name: "possibleTypes", child_type: "__Type", output_type: "[__Type!]" },
+            FieldRule { parent_type: "__Type", name: "enumValues", child_type: "__EnumValue", output_type: "[__EnumValue!]", arguments: inc.clone() },
+            FieldRule { parent_type: "__Type", name: "inputFields", child_type: "__InputValue", output_type: "[__InputValue!]", arguments: inc },
+            FieldRule { parent_type: "__Type", name: "ofType", child_type: "__Type", output_type: "__Type" },
+            FieldRule { parent_type: "__Type", name: "isOneOf", output_type: "Boolean" },
+        ]
+    }
+    if type_name == "__Field" {
+        return [
+            FieldRule { parent_type: "__Field", name: "name", output_type: "String!" },
+            FieldRule { parent_type: "__Field", name: "description", output_type: "String" },
+            FieldRule { parent_type: "__Field", name: "args", child_type: "__InputValue", output_type: "[__InputValue!]!", arguments: inc },
+            FieldRule { parent_type: "__Field", name: "type", child_type: "__Type", output_type: "__Type!" },
+            FieldRule { parent_type: "__Field", name: "isDeprecated", output_type: "Boolean!" },
+            FieldRule { parent_type: "__Field", name: "deprecationReason", output_type: "String" },
+        ]
+    }
+    if type_name == "__InputValue" {
+        return [
+            FieldRule { parent_type: "__InputValue", name: "name", output_type: "String!" },
+            FieldRule { parent_type: "__InputValue", name: "description", output_type: "String" },
+            FieldRule { parent_type: "__InputValue", name: "type", child_type: "__Type", output_type: "__Type!" },
+            FieldRule { parent_type: "__InputValue", name: "defaultValue", output_type: "String" },
+            FieldRule { parent_type: "__InputValue", name: "isDeprecated", output_type: "Boolean!" },
+            FieldRule { parent_type: "__InputValue", name: "deprecationReason", output_type: "String" },
+        ]
+    }
+    if type_name == "__EnumValue" {
+        return [
+            FieldRule { parent_type: "__EnumValue", name: "name", output_type: "String!" },
+            FieldRule { parent_type: "__EnumValue", name: "description", output_type: "String" },
+            FieldRule { parent_type: "__EnumValue", name: "isDeprecated", output_type: "Boolean!" },
+            FieldRule { parent_type: "__EnumValue", name: "deprecationReason", output_type: "String" },
+        ]
+    }
+    if type_name == "__Directive" {
+        return [
+            FieldRule { parent_type: "__Directive", name: "name", output_type: "String!" },
+            FieldRule { parent_type: "__Directive", name: "description", output_type: "String" },
+            FieldRule { parent_type: "__Directive", name: "isRepeatable", output_type: "Boolean!" },
+            FieldRule { parent_type: "__Directive", name: "locations", output_type: "[__DirectiveLocation!]!" },
+            FieldRule { parent_type: "__Directive", name: "args", child_type: "__InputValue", output_type: "[__InputValue!]!", arguments: inc },
+        ]
+    }
+    []
+}
+
+fn find_field_rule(parent_type: str, name: str, rules: Vec<FieldRule>, abstracts: AbstractSchema) -> Option<FieldRule> {
+    if parent_type.starts_with("__") {
+        let meta = introspection_type_fields(parent_type)
+        for i: u64 in 0..meta.len() {
+            if meta[i].name == name { return .Some(meta[i].clone()) }
+        }
+        return .None
+    }
+    if find_interface(abstracts, parent_type) is .Some(iface) {
+        for i: u64 in 0..iface.fields.len() {
+            if iface.fields[i].name == name { return .Some(iface.fields[i].clone()) }
+        }
+        return .None
+    }
+    if find_union(abstracts, parent_type) is .Some(_) { return .None }
+    for i: u64 in 0..rules.len() {
+        if rules[i].parent_type == parent_type && rules[i].name == name { return .Some(rules[i].clone()) }
+    }
+    .None
+}
+
+fn lookup_selection_rule(parent_id: u64, parent_type: str, name: str, rules: Vec<FieldRule>, abstracts: AbstractSchema) -> Option<FieldRule> {
+    if parent_id == 0u64 && !parent_type.starts_with("__") {
+        if name == "__schema" {
+            return .Some(FieldRule { parent_type: parent_type.clone(), name: "__schema", child_type: "__Schema", output_type: "__Schema!" })
+        }
+        if name == "__type" {
+            return .Some(FieldRule {
+                parent_type: parent_type.clone(),
+                name: "__type",
+                child_type: "__Type",
+                output_type: "__Type",
+                arguments: [ArgumentRule { name: "name", scalar_type: "String", required: true }],
+            })
+        }
+    }
+    find_field_rule(parent_type, name, rules, abstracts)
+}
+
+fn types_overlap(a: str, b: str, parents: Vec<str>, abstracts: AbstractSchema) -> bool {
+    if a == b {
+        return is_composite_type(a, parents, abstracts) || is_introspection_object(a)
+    }
+    if a.starts_with("__") || b.starts_with("__") { return false }
+    if is_concrete_object(a, parents) { return is_possible_type(abstracts, b, a) }
+    if is_concrete_object(b, parents) { return is_possible_type(abstracts, a, b) }
+    let pa = abstract_possible_types(abstracts, a)
+    let pb = abstract_possible_types(abstracts, b)
+    for i: u64 in 0..pa.len() {
+        if contains_str(pb, pa[i]) { return true }
+    }
+    false
+}
+
+fn is_covariant(sub: str, sup: str, abstracts: AbstractSchema, depth: u64) -> bool {
+    if depth > MAX_INPUT_DEPTH || sub.is_empty() || sup.is_empty() { return false }
+    if sup.ends_with("!") && !sub.ends_with("!") { return false }
+    let s = nullable_type(sub)
+    let p = nullable_type(sup)
+    if p.starts_with("[") {
+        if !s.starts_with("[") || !s.ends_with("]") || !p.ends_with("]") || s.len() < 3u64 || p.len() < 3u64 { return false }
+        return is_covariant(s[1u64..s.len() - 1u64].clone(), p[1u64..p.len() - 1u64].clone(), abstracts, depth + 1u64)
+    }
+    if s.starts_with("[") { return false }
+    s == p || is_possible_type(abstracts, p, s)
+}
+
+fn same_response_shape(a: str, b: str, custom_scalars: Vec<str>, inputs: InputSchema, depth: u64) -> bool {
+    if depth > MAX_INPUT_DEPTH { return false }
+    if a.is_empty() || b.is_empty() { return a.is_empty() && b.is_empty() }
+    if a.ends_with("!") != b.ends_with("!") { return false }
+    let x = nullable_type(a)
+    let y = nullable_type(b)
+    if x.starts_with("[") != y.starts_with("[") { return false }
+    if x.starts_with("[") {
+        if !x.ends_with("]") || !y.ends_with("]") || x.len() < 3u64 || y.len() < 3u64 { return false }
+        return same_response_shape(x[1u64..x.len() - 1u64].clone(), y[1u64..y.len() - 1u64].clone(), custom_scalars, inputs, depth + 1u64)
+    }
+    if x == y { return true }
+    let x_leaf = is_scalar_or_enum(x, custom_scalars, inputs) || x == "__TypeKind" || x == "__DirectiveLocation"
+    let y_leaf = is_scalar_or_enum(y, custom_scalars, inputs) || y == "__TypeKind" || y == "__DirectiveLocation"
+    !(x_leaf || y_leaf)
+}
+
+fn validate_argument_rules(args: Vec<ArgumentRule>, inputs: InputSchema) -> Option<str> {
+    for a: u64 in 0..args.len() {
+        let arg = args[a]
+        for k: u64 in 0..a {
+            if args[k].name == arg.name { return .Some("duplicate SDL argument") }
+        }
+        if !argument_rule_valid(arg, inputs) { return .Some("invalid SDL argument rule") }
+        if rule_default(arg) is .Some(d) {
+            let budget = MAX_INPUT_NODES
+            if !valid_input_value(d, 1u64, mut budget) || checked_value(d, arg, inputs) is .Err(_) {
+                return .Some("invalid default value")
+            }
+        }
+    }
+    .None
+}
+
+fn validate_field_rule_output(rule: FieldRule, parents: Vec<str>, custom_scalars: Vec<str>, inputs: InputSchema, abstracts: AbstractSchema) -> Option<str> {
+    let .Some((named, list)) = sdl_named_type(rule.output_type) else { return .Some("invalid SDL output type") }
+    let scalar = is_scalar_or_enum(named, custom_scalars, inputs)
+    if rule.child_type.is_empty() {
+        if list || !scalar { return .Some("scalar SDL type does not match field rule") }
+    } else if scalar || !is_composite_type(named, parents, abstracts) || rule.child_type != named {
+        return .Some("object SDL type does not match field rule")
+    }
+    validate_argument_rules(rule.arguments, inputs)
+}
+
+fn validate_schema_types(rules: Vec<FieldRule>, root_type: str, custom_scalars: Vec<str>, inputs: InputSchema, abstracts: AbstractSchema, strict_sdl: bool) -> Result<Vec<str>, str> {
+    if validate_input_schema(inputs) is .Some(e) { return .Err(move e) }
+    if abstracts.interfaces.len() + abstracts.unions.len() > MAX_ABSTRACT_TYPES {
+        return .Err("abstract schema type budget exceeded")
+    }
+    let seen = Vec.new<str>()
+    for i: u64 in 0..custom_scalars.len() {
+        let scalar = custom_scalars[i]
+        if !sdl_name(scalar) || builtin_scalar(scalar) || contains_str(seen, scalar) || input_type_name(inputs, scalar) {
+            return .Err("invalid custom scalar")
+        }
+        seen.push(scalar.clone())
+    }
+    for i: u64 in 0..inputs.enums.len() { seen.push(inputs.enums[i].name.clone()) }
+    for i: u64 in 0..inputs.objects.len() { seen.push(inputs.objects[i].name.clone()) }
+    let parents = Vec.new<str>()
+    for i: u64 in 0..rules.len() {
+        let rule = rules[i]
+        if !sdl_name(rule.parent_type) || !sdl_name(rule.name) || (strict_sdl && rule.output_type.is_empty()) || input_type_name(inputs, rule.parent_type) {
+            return .Err("invalid SDL field declaration")
+        }
+        for j: u64 in 0..i {
+            if rules[j].parent_type == rule.parent_type && rules[j].name == rule.name { return .Err("duplicate SDL field") }
+        }
+        if !contains_str(parents, rule.parent_type) {
+            if contains_str(seen, rule.parent_type) { return .Err("duplicate schema type name: ${rule.parent_type}") }
+            parents.push(rule.parent_type.clone())
+            seen.push(rule.parent_type.clone())
+        }
+    }
+    if !sdl_name(root_type) { return .Err("invalid query root type") }
+    if strict_sdl && !contains_str(parents, root_type) { return .Err("missing query root type") }
+    for i: u64 in 0..abstracts.interfaces.len() {
+        let iface = abstracts.interfaces[i]
+        if !sdl_name(iface.name) || builtin_scalar(iface.name) || contains_str(seen, iface.name) {
+            return .Err("invalid or duplicate interface name: ${iface.name}")
+        }
+        if iface.fields.is_empty() { return .Err("interface must declare at least one field: ${iface.name}") }
+        if iface.possible_types.len() > MAX_ABSTRACT_MEMBERS { return .Err("abstract member budget exceeded: ${iface.name}") }
+        seen.push(iface.name.clone())
+    }
+    for i: u64 in 0..abstracts.unions.len() {
+        let u = abstracts.unions[i]
+        if !sdl_name(u.name) || builtin_scalar(u.name) || contains_str(seen, u.name) {
+            return .Err("invalid or duplicate union name: ${u.name}")
+        }
+        if u.possible_types.is_empty() || u.possible_types.len() > MAX_ABSTRACT_MEMBERS {
+            return .Err("invalid union member count: ${u.name}")
+        }
+        seen.push(u.name.clone())
+    }
+    if is_abstract_type(abstracts, root_type) || input_type_name(inputs, root_type) || contains_str(custom_scalars, root_type) {
+        return .Err("query root type must be a concrete object")
+    }
+    if strict_sdl {
+        for i: u64 in 0..rules.len() {
+            if validate_field_rule_output(rules[i], parents, custom_scalars, inputs, abstracts) is .Some(e) {
+                return .Err(move e)
+            }
+        }
+    }
+    for i: u64 in 0..abstracts.interfaces.len() {
+        let iface = abstracts.interfaces[i]
+        for j: u64 in 0..iface.fields.len() {
+            let f = iface.fields[j]
+            if f.parent_type != iface.name || !sdl_name(f.name) || f.output_type.is_empty() {
+                return .Err("invalid interface field declaration: ${iface.name}.${f.name}")
+            }
+            for k: u64 in 0..j {
+                if iface.fields[k].name == f.name { return .Err("duplicate interface field: ${iface.name}.${f.name}") }
+            }
+            if validate_field_rule_output(f, parents, custom_scalars, inputs, abstracts) is .Some(e) {
+                return .Err(move e)
+            }
+        }
+        for m: u64 in 0..iface.possible_types.len() {
+            let member = iface.possible_types[m]
+            if !is_concrete_object(member, parents) { return .Err("interface implementor must be a concrete object: ${member}") }
+            for k: u64 in 0..m {
+                if iface.possible_types[k] == member { return .Err("duplicate interface implementor: ${member}") }
+            }
+            for j: u64 in 0..iface.fields.len() {
+                let ifield = iface.fields[j]
+                let .Some(ofield) = find_field_rule(member, ifield.name, rules, AbstractSchema {}) else {
+                    return .Err("object ${member} missing interface field ${iface.name}.${ifield.name}")
+                }
+                if ifield.child_type.is_empty() != ofield.child_type.is_empty() {
+                    return .Err("object ${member}.${ifield.name} shape mismatch")
+                }
+                if !is_covariant(ofield.output_type, ifield.output_type, abstracts, 1u64) {
+                    return .Err("object ${member}.${ifield.name} is not covariant with ${iface.name}.${ifield.name}")
+                }
+                for a: u64 in 0..ifield.arguments.len() {
+                    let iarg = ifield.arguments[a]
+                    let found_arg = false
+                    for b: u64 in 0..ofield.arguments.len() {
+                        let oarg = ofield.arguments[b]
+                        if oarg.name != iarg.name { continue }
+                        found_arg = true
+                        if oarg.scalar_type != iarg.scalar_type || oarg.required != iarg.required {
+                            return .Err("argument mismatch on ${member}.${ifield.name}(${iarg.name})")
+                        }
+                        break
+                    }
+                    if !found_arg { return .Err("missing interface argument on ${member}.${ifield.name}(${iarg.name})") }
+                }
+                for b: u64 in 0..ofield.arguments.len() {
+                    let oarg = ofield.arguments[b]
+                    let in_iface = false
+                    for a: u64 in 0..ifield.arguments.len() {
+                        if ifield.arguments[a].name == oarg.name { in_iface = true; break }
+                    }
+                    if !in_iface && oarg.required && !non_null(rule_default(oarg)) {
+                        return .Err("extra required argument on ${member}.${ifield.name}(${oarg.name})")
+                    }
+                }
+            }
+        }
+    }
+    for i: u64 in 0..abstracts.unions.len() {
+        let u = abstracts.unions[i]
+        for m: u64 in 0..u.possible_types.len() {
+            let member = u.possible_types[m]
+            if !is_concrete_object(member, parents) { return .Err("union member must be a concrete object: ${member}") }
+            for k: u64 in 0..m {
+                if u.possible_types[k] == member { return .Err("duplicate union member: ${member}") }
+            }
+        }
+    }
+    .Ok(move parents)
+}
+
 /// Validate the entire query before any resolver runs. Parent types are resolved
 /// from the schema, not from user input or the shape of the returned JSON.
 pub fn validate(query: Query, rules: Vec<FieldRule>, root_type: str) -> Option<str> {
-    validate_with_inputs(query, rules, root_type, InputSchema {})
+    validate_with_schema(query, rules, root_type, [], InputSchema {}, AbstractSchema {})
 }
 
 pub fn validate_with_inputs(query: Query, rules: Vec<FieldRule>, root_type: str, inputs: InputSchema) -> Option<str> {
-    match validated_types_with_inputs(query, rules, root_type, inputs) {
+    validate_with_schema(query, rules, root_type, [], inputs, AbstractSchema {})
+}
+
+pub fn validate_with_schema(query: Query, rules: Vec<FieldRule>, root_type: str, custom_scalars: Vec<str>, inputs: InputSchema, abstracts: AbstractSchema) -> Option<str> {
+    match validated_types_with_schema(query, rules, root_type, custom_scalars, inputs, abstracts) {
         .Ok(_) => .None,
         .Err(e) => .Some(move e),
     }
@@ -1513,75 +2071,194 @@ pub fn validate_with_inputs(query: Query, rules: Vec<FieldRule>, root_type: str,
 /// Return schema object types indexed by field ID (zero is the root).
 /// Scalars have an empty type-map entry.
 pub fn validated_types(query: Query, rules: Vec<FieldRule>, root_type: str) -> Result<Vec<str>, str> {
-    validated_types_with_inputs(query, rules, root_type, InputSchema {})
+    validated_types_with_schema(query, rules, root_type, [], InputSchema {}, AbstractSchema {})
 }
 
 pub fn validated_types_with_inputs(query: Query, rules: Vec<FieldRule>, root_type: str, inputs: InputSchema) -> Result<Vec<str>, str> {
-    if validate_input_schema(inputs) is .Some(e) { return .Err(move e) }
-    for i: u64 in 0..query.other_operations.len() {
-        let other = Query { operation_name: "", fields: query.other_operations[i].clone() }
-        if validate_fields(other, rules, root_type, true, inputs) is .Err(e) { return .Err(move e) }
-    }
-    validate_fields(query, rules, root_type, false, inputs)
+    validated_types_with_schema(query, rules, root_type, [], inputs, AbstractSchema {})
 }
 
-fn validate_fields(query: Query, rules: Vec<FieldRule>, root_type: str, symbolic: bool, inputs: InputSchema) -> Result<Vec<str>, str> {
+pub fn validated_types_with_schema(query: Query, rules: Vec<FieldRule>, root_type: str, custom_scalars: Vec<str>, inputs: InputSchema, abstracts: AbstractSchema) -> Result<Vec<str>, str> {
+    let parents = match validate_schema_types(rules, root_type, custom_scalars, inputs, abstracts, false) {
+        .Ok(p) => move p,
+        .Err(e) => return .Err(move e),
+    }
+    for i: u64 in 0..query.other_operations.len() {
+        let other = Query { operation_name: "", fields: query.other_operations[i].clone() }
+        if validate_fields(other, rules, root_type, true, custom_scalars, inputs, abstracts, parents) is .Err(e) { return .Err(move e) }
+    }
+    validate_fields(query, rules, root_type, false, custom_scalars, inputs, abstracts, parents)
+}
+
+fn validate_field_arguments(query: Query, field_idx: u64, field: Field, rule: FieldRule, symbolic: bool, inputs: InputSchema) -> Option<str> {
+    if has_children(query, field_idx + 1u64) == rule.child_type.is_empty() {
+        return .Some("invalid selection set for field ${field.name}")
+    }
+    for k: u64 in 0..field.arguments.len() {
+        let arg = field.arguments[k]
+        let known = false
+        for a: u64 in 0..rule.arguments.len() {
+            let ar = rule.arguments[a]
+            if ar.name != arg.name { continue }
+            known = true
+            if !arg.variable.is_empty() {
+                if !compatible_types(arg.scalar_type, ar.scalar_type, 1u64) { return .Some("variable argument type mismatch: ${arg.name}") }
+                if ar.required && !non_null(rule_default(ar)) && arg.nullable_without_default { return .Some("nullable variable cannot supply required argument: ${arg.name}") }
+            }
+            if raw_argument(arg) is .Some(v) {
+                if checked_value(v, ar, inputs) is .Err(e) { return .Some(move e) }
+            }
+            break
+        }
+        if !known { return .Some("unknown argument: ${arg.name}") }
+    }
+    for a: u64 in 0..rule.arguments.len() {
+        let ar = rule.arguments[a]
+        if symbolic {
+            let declared = false
+            for k: u64 in 0..field.arguments.len() {
+                if field.arguments[k].name == ar.name && !field.arguments[k].variable.is_empty() { declared = true; break }
+            }
+            if declared { continue }
+        }
+        if argument_value_with_inputs(field, ar, inputs) is .Err(e) { return .Some(move e) }
+    }
+    .None
+}
+
+fn check_field_pair_merge(
+    query: Query,
+    j: u64,
+    i: u64,
+    outputs: Vec<str>,
+    scopes_by_field: Vec<Vec<str>>,
+    parents: Vec<str>,
+    custom_scalars: Vec<str>,
+    inputs: InputSchema,
+    outer_exclusive: bool,
+    depth: u64,
+    mut budget: u64,
+) -> Option<str> {
+    if depth > MAX_DEPTH || budget == 0u64 { return .Some("selection merge budget exceeded") }
+    budget -= 1u64
+    let prev = query.fields[j]
+    let cur = query.fields[i]
+    if prev.has_selection != cur.has_selection || !same_response_shape(outputs[j], outputs[i], custom_scalars, inputs, 1u64) {
+        return .Some("conflicting response shape: ${cur.response_key}")
+    }
+    let mutually_exclusive = outer_exclusive
+    if !mutually_exclusive {
+        let disjoint = true
+        for a: u64 in 0..scopes_by_field[j].len() {
+            let s1 = scopes_by_field[j][a]
+            for b: u64 in 0..scopes_by_field[i].len() {
+                let s2 = scopes_by_field[i][b]
+                if !(is_concrete_object(s1, parents) && is_concrete_object(s2, parents) && s1 != s2) {
+                    disjoint = false
+                }
+            }
+        }
+        mutually_exclusive = disjoint
+    }
+    if !mutually_exclusive && (prev.name != cur.name || !same_arguments(prev.arguments, cur.arguments)) {
+        return .Some("conflicting response key: ${cur.response_key}")
+    }
+    if prev.has_selection && cur.has_selection {
+        let p1 = j + 1u64
+        let p2 = i + 1u64
+        for c1: u64 in 0..query.fields.len() {
+            if query.fields[c1].parent != p1 { continue }
+            for c2: u64 in 0..query.fields.len() {
+                if query.fields[c2].parent != p2 { continue }
+                if query.fields[c1].response_key != query.fields[c2].response_key { continue }
+                if check_field_pair_merge(query, c1, c2, outputs, scopes_by_field, parents, custom_scalars, inputs, mutually_exclusive, depth + 1u64, mut budget) is .Some(e) {
+                    return .Some(move e)
+                }
+            }
+        }
+    }
+    .None
+}
+
+fn validate_fields(query: Query, rules: Vec<FieldRule>, root_type: str, symbolic: bool, custom_scalars: Vec<str>, inputs: InputSchema, abstracts: AbstractSchema, parents: Vec<str>) -> Result<Vec<str>, str> {
     let types = Vec.new<str>()
     types.push(root_type.clone())
+    let outputs = Vec.new<str>()
+    let scopes_by_field = Vec.new<Vec<str>>()
     for i: u64 in 0..query.fields.len() {
         let field = query.fields[i]
         if field.parent >= types.len() { return .Err("invalid selection parent") }
         let parent_type = types[field.parent]
         if parent_type.is_empty() { return .Err("scalar field cannot have children") }
-        for c: u64 in 0..field.type_conditions.len() {
-            if field.type_conditions[c] != parent_type { return .Err("fragment type condition does not match ${parent_type}") }
+        let paths: Vec<Vec<str>> = if !field.condition_paths.is_empty() {
+            field.condition_paths.clone()
+        } else {
+            [field.type_conditions.clone()]
         }
-        if field.name == "__typename" {
-            if !field.arguments.is_empty() || has_children(query, i + 1u64) { return .Err("invalid __typename selection") }
-            types.push("")
-            continue
-        }
-        let matched = false
-        for j: u64 in 0..rules.len() {
-            let rule = rules[j]
-            if rule.parent_type != parent_type || rule.name != field.name { continue }
-            matched = true
-            if has_children(query, i + 1u64) == rule.child_type.is_empty() {
-                return .Err("invalid selection set for field ${field.name}")
-            }
-            for k: u64 in 0..field.arguments.len() {
-                let arg = field.arguments[k]
-                let known = false
-                for a: u64 in 0..rule.arguments.len() {
-                    let ar = rule.arguments[a]
-                    if ar.name != arg.name { continue }
-                    known = true
-                    if !arg.variable.is_empty() {
-                        if !compatible_types(arg.scalar_type, ar.scalar_type, 1u64) { return .Err("variable argument type mismatch: ${arg.name}") }
-                        if ar.required && !non_null(rule_default(ar)) && arg.nullable_without_default { return .Err("nullable variable cannot supply required argument: ${arg.name}") }
-                    }
-                    if raw_argument(arg) is .Some(v) {
-                        if checked_value(v, ar, inputs) is .Err(e) { return .Err(move e) }
-                    }
-                    break
+        let resolved_child = ""
+        let resolved_output = ""
+        let have_resolved = false
+        let field_scopes = Vec.new<str>()
+        for p: u64 in 0..paths.len() {
+            let path = paths[p]
+            let prev_type = parent_type.clone()
+            let narrowed_object = if is_concrete_object(parent_type, parents) || is_introspection_object(parent_type) {
+                parent_type.clone()
+            } else { "" }
+            for c: u64 in 0..path.len() {
+                let cond = path[c]
+                let valid_target = is_composite_type(cond, parents, abstracts) || (parent_type.starts_with("__") && is_introspection_object(cond))
+                if !valid_target { return .Err("unknown fragment type condition: ${cond}") }
+                if !types_overlap(parent_type, cond, parents, abstracts) || !types_overlap(prev_type, cond, parents, abstracts) {
+                    return .Err("fragment type condition does not match ${parent_type}")
                 }
-                if !known { return .Err("unknown argument: ${arg.name}") }
-            }
-            for a: u64 in 0..rule.arguments.len() {
-                let ar = rule.arguments[a]
-                if symbolic {
-                    let declared = false
-                    for k: u64 in 0..field.arguments.len() {
-                        if field.arguments[k].name == ar.name && !field.arguments[k].variable.is_empty() { declared = true; break }
+                if is_concrete_object(cond, parents) || is_introspection_object(cond) {
+                    if !narrowed_object.is_empty() && narrowed_object != cond {
+                        return .Err("fragment type condition does not match ${narrowed_object}")
                     }
-                    if declared { continue }
+                    narrowed_object = cond.clone()
                 }
-                if argument_value_with_inputs(field, ar, inputs) is .Err(e) { return .Err(move e) }
+                prev_type = cond.clone()
             }
-            types.push(rule.child_type.clone())
-            break
+            let scope = if path.is_empty() { parent_type.clone() } else { path[path.len() - 1u64].clone() }
+            field_scopes.push(scope.clone())
+            let path_child = ""
+            let path_output = ""
+            if field.name == "__typename" {
+                if !field.arguments.is_empty() || has_children(query, i + 1u64) { return .Err("invalid __typename selection") }
+                path_output = "String!"
+            } else {
+                let .Some(rule) = lookup_selection_rule(field.parent, scope, field.name, rules, abstracts) else {
+                    return .Err("unknown field: ${field.name}")
+                }
+                if validate_field_arguments(query, i, field, rule, symbolic, inputs) is .Some(e) { return .Err(move e) }
+                path_child = rule.child_type.clone()
+                path_output = rule.output_type.clone()
+            }
+            if !have_resolved {
+                resolved_child = move path_child
+                resolved_output = move path_output
+                have_resolved = true
+            } else {
+                if resolved_child != path_child { return .Err("conflicting merged field type: ${field.response_key}") }
+                if !same_response_shape(resolved_output, path_output, custom_scalars, inputs, 1u64) {
+                    return .Err("conflicting response shape: ${field.response_key}")
+                }
+            }
         }
-        if !matched { return .Err("unknown field: ${field.name}") }
+        types.push(move resolved_child)
+        outputs.push(move resolved_output)
+        scopes_by_field.push(move field_scopes)
+    }
+    // GraphQL §5.3.2: check sibling response-key merges recursively once all child types are resolved.
+    let merge_budget = MAX_PROJECTION_NODES
+    for i: u64 in 0..query.fields.len() {
+        for j: u64 in 0..i {
+            if query.fields[j].parent != query.fields[i].parent || query.fields[j].response_key != query.fields[i].response_key { continue }
+            if check_field_pair_merge(query, j, i, outputs, scopes_by_field, parents, custom_scalars, inputs, false, 1u64, mut merge_budget) is .Some(e) {
+                return .Err(move e)
+            }
+        }
     }
     .Ok(move types)
 }
@@ -1615,43 +2292,38 @@ fn sdl_named_type(raw: str) -> Option<(str, bool)> {
     .Some((move s, list))
 }
 
+fn append_field_sdl(mut out: std.bytes.Bytes, rule: FieldRule, inputs: InputSchema) -> Option<str> {
+    out.push_str("  ${rule.name}")
+    if !rule.arguments.is_empty() {
+        out.push_str("(")
+        for a: u64 in 0..rule.arguments.len() {
+            if a > 0u64 { out.push_str(", ") }
+            if append_argument_sdl(mut out, rule.arguments[a], inputs) is .Some(e) { return .Some(move e) }
+        }
+        out.push_str(")")
+    }
+    out.push_str(": ${rule.output_type}\n")
+    .None
+}
+
 /// Render an SDL schema from the same rules used by query validation.
 /// This subset describes named scalars and object/list fields with scalar arguments.
 pub fn schema_sdl(rules: Vec<FieldRule>, root_type: str, custom_scalars: Vec<str>) -> Result<str, str> {
-    schema_sdl_with_inputs(rules, root_type, custom_scalars, InputSchema {})
+    schema_sdl_with_schema(rules, root_type, custom_scalars, InputSchema {}, AbstractSchema {})
 }
 
 pub fn schema_sdl_with_inputs(rules: Vec<FieldRule>, root_type: str, custom_scalars: Vec<str>, inputs: InputSchema) -> Result<str, str> {
-    if validate_input_schema(inputs) is .Some(e) { return .Err(move e) }
+    schema_sdl_with_schema(rules, root_type, custom_scalars, inputs, AbstractSchema {})
+}
+
+pub fn schema_sdl_with_schema(rules: Vec<FieldRule>, root_type: str, custom_scalars: Vec<str>, inputs: InputSchema, abstracts: AbstractSchema) -> Result<str, str> {
+    let parents = match validate_schema_types(rules, root_type, custom_scalars, inputs, abstracts, true) {
+        .Ok(p) => move p,
+        .Err(e) => return .Err(move e),
+    }
     let out = std.bytes.Bytes.new()
-    let parents = Vec.new<str>()
-    for i: u64 in 0..rules.len() {
-        let rule = rules[i]
-        if !sdl_name(rule.parent_type) || !sdl_name(rule.name) || rule.output_type.is_empty() || input_type_name(inputs, rule.parent_type) { return .Err("invalid SDL field declaration") }
-        let found = false
-        for j: u64 in 0..parents.len() {
-            if parents[j] == rule.parent_type { found = true; break }
-        }
-        if !found { parents.push(rule.parent_type.clone()) }
-        for j: u64 in 0..i {
-            if rules[j].parent_type == rule.parent_type && rules[j].name == rule.name { return .Err("duplicate SDL field") }
-        }
-    }
-    let root_found = false
-    for i: u64 in 0..parents.len() {
-        if parents[i] == root_type { root_found = true }
-    }
-    if !root_found { return .Err("missing query root type") }
     for i: u64 in 0..custom_scalars.len() {
-        let scalar = custom_scalars[i]
-        if !sdl_name(scalar) || input_type_name(inputs, scalar) { return .Err("invalid custom scalar") }
-        for j: u64 in 0..i {
-            if custom_scalars[j] == scalar { return .Err("duplicate custom scalar") }
-        }
-        for j: u64 in 0..parents.len() {
-            if parents[j] == scalar { return .Err("custom scalar conflicts with object type") }
-        }
-        out.push_str("scalar ${scalar}\n\n")
+        out.push_str("scalar ${custom_scalars[i]}\n\n")
     }
     for i: u64 in 0..inputs.enums.len() {
         let en = inputs.enums[i]
@@ -1669,48 +2341,465 @@ pub fn schema_sdl_with_inputs(rules: Vec<FieldRule>, root_type: str, custom_scal
         }
         out.push_str("}\n\n")
     }
+    for i: u64 in 0..abstracts.interfaces.len() {
+        let iface = abstracts.interfaces[i]
+        out.push_str("interface ${iface.name} {\n")
+        for j: u64 in 0..iface.fields.len() {
+            if append_field_sdl(mut out, iface.fields[j], inputs) is .Some(e) { return .Err(move e) }
+        }
+        out.push_str("}\n\n")
+    }
+    for i: u64 in 0..abstracts.unions.len() {
+        let u = abstracts.unions[i]
+        out.push_str("union ${u.name} = ")
+        for j: u64 in 0..u.possible_types.len() {
+            if j > 0u64 { out.push_str(" | ") }
+            out.push_str(u.possible_types[j])
+        }
+        out.push_str("\n\n")
+    }
     if root_type != "Query" {
         out.push_str("schema { query: ${root_type} }\n\n")
     }
     for i: u64 in 0..parents.len() {
         if i > 0u64 { out.push_str("\n") }
         let parent = parents[i]
-        out.push_str("type ${parent} {\n")
+        out.push_str("type ${parent}")
+        let impl_count = 0u64
+        for m: u64 in 0..abstracts.interfaces.len() {
+            if contains_str(abstracts.interfaces[m].possible_types, parent) {
+                if impl_count == 0u64 { out.push_str(" implements ") } else { out.push_str(" & ") }
+                out.push_str(abstracts.interfaces[m].name)
+                impl_count += 1u64
+            }
+        }
+        out.push_str(" {\n")
         for j: u64 in 0..rules.len() {
-            let rule = rules[j]
-            if rule.parent_type != parent { continue }
-            let .Some((named, list)) = sdl_named_type(rule.output_type) else { return .Err("invalid SDL output type") }
-            let scalar = builtin_scalar(named) || input_enum(inputs, named) is .Some(_)
-            for k: u64 in 0..custom_scalars.len() {
-                if custom_scalars[k] == named { scalar = true }
-            }
-            if rule.child_type.is_empty() {
-                if list || !scalar { return .Err("scalar SDL type does not match field rule") }
-            } else {
-                let target = false
-                for k: u64 in 0..parents.len() {
-                    if parents[k] == named { target = true }
-                }
-                if scalar || !target || rule.child_type != named { return .Err("object SDL type does not match field rule") }
-            }
-            out.push_str("  ${rule.name}")
-            if !rule.arguments.is_empty() {
-                out.push_str("(")
-                for a: u64 in 0..rule.arguments.len() {
-                    let arg = rule.arguments[a]
-                    for k: u64 in 0..a {
-                        if rule.arguments[k].name == arg.name { return .Err("duplicate SDL argument") }
-                    }
-                    if a > 0u64 { out.push_str(", ") }
-                    if append_argument_sdl(mut out, arg, inputs) is .Some(e) { return .Err(move e) }
-                }
-                out.push_str(")")
-            }
-            out.push_str(": ${rule.output_type}\n")
+            if rules[j].parent_type != parent { continue }
+            if append_field_sdl(mut out, rules[j], inputs) is .Some(e) { return .Err(move e) }
         }
         out.push_str("}\n")
     }
     .Ok(out.to_str() ?? "")
+}
+
+fn unwrap_type_name(raw: str) -> str {
+    let s = raw.clone()
+    let changed = true
+    while changed && !s.is_empty() {
+        changed = false
+        if s.ends_with("!") {
+            s = s[0..s.len() - 1u64].clone()
+            changed = true
+        } else if s.starts_with("[") && s.ends_with("]") && s.len() >= 3u64 {
+            s = s[1u64..s.len() - 1u64].clone()
+            changed = true
+        }
+    }
+    s
+}
+
+fn add_builtin_ref(mut refs: Vec<str>, raw: str) {
+    let named = unwrap_type_name(raw)
+    if builtin_scalar(named) { add_condition(mut refs, named) }
+}
+
+fn collect_referenced_builtins(rules: Vec<FieldRule>, inputs: InputSchema, abstracts: AbstractSchema) -> Vec<str> {
+    // @include/@skip reference Boolean and __type/meta-schema reference String.
+    let refs: Vec<str> = ["Boolean", "String"]
+    for i: u64 in 0..rules.len() {
+        add_builtin_ref(mut refs, rules[i].output_type)
+        for j: u64 in 0..rules[i].arguments.len() {
+            add_builtin_ref(mut refs, rules[i].arguments[j].scalar_type)
+        }
+    }
+    for i: u64 in 0..abstracts.interfaces.len() {
+        let iface = abstracts.interfaces[i]
+        for j: u64 in 0..iface.fields.len() {
+            add_builtin_ref(mut refs, iface.fields[j].output_type)
+            for k: u64 in 0..iface.fields[j].arguments.len() {
+                add_builtin_ref(mut refs, iface.fields[j].arguments[k].scalar_type)
+            }
+        }
+    }
+    for i: u64 in 0..inputs.objects.len() {
+        for j: u64 in 0..inputs.objects[i].fields.len() {
+            add_builtin_ref(mut refs, inputs.objects[i].fields[j].scalar_type)
+        }
+    }
+    refs
+}
+
+fn collect_all_schema_types(parents: Vec<str>, custom_scalars: Vec<str>, inputs: InputSchema, abstracts: AbstractSchema, builtins: Vec<str>) -> Vec<str> {
+    let all = Vec.new<str>()
+    for i: u64 in 0..builtins.len() { all.push(builtins[i].clone()) }
+    for i: u64 in 0..custom_scalars.len() { all.push(custom_scalars[i].clone()) }
+    for i: u64 in 0..inputs.enums.len() { all.push(inputs.enums[i].name.clone()) }
+    for i: u64 in 0..inputs.objects.len() { all.push(inputs.objects[i].name.clone()) }
+    for i: u64 in 0..abstracts.interfaces.len() { all.push(abstracts.interfaces[i].name.clone()) }
+    for i: u64 in 0..abstracts.unions.len() { all.push(abstracts.unions[i].name.clone()) }
+    for i: u64 in 0..parents.len() { all.push(parents[i].clone()) }
+    let meta = introspection_type_names()
+    for i: u64 in 0..meta.len() { all.push(meta[i].clone()) }
+    all
+}
+
+fn intro_push(mut out: std.bytes.Bytes, s: str) -> Option<str> {
+    if out.len() + s.len() > MAX_PROJECTION_BYTES { return .Some("projection byte budget exceeded") }
+    out.push_str(s)
+    .None
+}
+
+fn intro_key(mut out: std.bytes.Bytes, mut first: bool, key: str) -> Option<str> {
+    if !first {
+        if intro_push(mut out, ",") is .Some(e) { return .Some(move e) }
+    }
+    first = false
+    if intro_push(mut out, quote(key)) is .Some(e) { return .Some(move e) }
+    intro_push(mut out, ":")
+}
+
+fn intro_step(depth: u64, mut budget: u64) -> Option<str> {
+    if depth > MAX_DEPTH || budget == 0u64 { return .Some("projection budget exceeded") }
+    budget -= 1u64
+    .None
+}
+
+fn schema_type_kind(name: str, parents: Vec<str>, custom_scalars: Vec<str>, inputs: InputSchema, abstracts: AbstractSchema) -> str {
+    if builtin_scalar(name) || contains_str(custom_scalars, name) { return "SCALAR" }
+    if input_enum(inputs, name) is .Some(_) || name == "__TypeKind" || name == "__DirectiveLocation" { return "ENUM" }
+    if input_object(inputs, name) is .Some(_) { return "INPUT_OBJECT" }
+    if find_interface(abstracts, name) is .Some(_) { return "INTERFACE" }
+    if find_union(abstracts, name) is .Some(_) { return "UNION" }
+    if contains_str(parents, name) || is_introspection_object(name) { return "OBJECT" }
+    ""
+}
+
+fn write_intro_enum_value(query: Query, parent: u64, value_name: str, abstracts: AbstractSchema, mut out: std.bytes.Bytes, depth: u64, mut budget: u64) -> Option<str> {
+    if intro_step(depth, mut budget) is .Some(e) { return .Some(move e) }
+    if intro_push(mut out, "{") is .Some(e) { return .Some(move e) }
+    let first = true
+    for i: u64 in 0..query.fields.len() {
+        let f = query.fields[i]
+        if f.parent != parent || !f.included || !field_applies_to_type(f, "__EnumValue", abstracts) { continue }
+        if intro_key(mut out, mut first, f.response_key) is .Some(e) { return .Some(move e) }
+        let val = match f.name {
+            "__typename" => quote("__EnumValue"),
+            "name" => quote(value_name),
+            "isDeprecated" => "false",
+            "description" => "null",
+            "deprecationReason" => "null",
+            _ => return .Some("unknown __EnumValue field: ${f.name}"),
+        }
+        if intro_push(mut out, val) is .Some(e) { return .Some(move e) }
+    }
+    intro_push(mut out, "}")
+}
+
+fn write_intro_input_value(query: Query, parent: u64, arg: ArgumentRule, is_meta: bool, rules: Vec<FieldRule>, root_type: str, parents: Vec<str>, custom_scalars: Vec<str>, inputs: InputSchema, abstracts: AbstractSchema, all_types: Vec<str>, mut out: std.bytes.Bytes, depth: u64, mut budget: u64) -> Option<str> {
+    if intro_step(depth, mut budget) is .Some(e) { return .Some(move e) }
+    if intro_push(mut out, "{") is .Some(e) { return .Some(move e) }
+    let first = true
+    for i: u64 in 0..query.fields.len() {
+        let f = query.fields[i]
+        if f.parent != parent || !f.included || !field_applies_to_type(f, "__InputValue", abstracts) { continue }
+        if intro_key(mut out, mut first, f.response_key) is .Some(e) { return .Some(move e) }
+        if f.name == "type" {
+            let t = if arg.required { "${arg.scalar_type}!" } else { arg.scalar_type.clone() }
+            if write_intro_type(query, i + 1u64, t, rules, root_type, parents, custom_scalars, inputs, abstracts, all_types, mut out, depth + 1u64, mut budget) is .Some(e) { return .Some(move e) }
+            continue
+        }
+        let val = match f.name {
+            "__typename" => quote("__InputValue"),
+            "name" => quote(arg.name),
+            "isDeprecated" => "false",
+            "description" => "null",
+            "deprecationReason" => "null",
+            "defaultValue" => {
+                if rule_default(arg) is .Some(d) {
+                    if is_meta {
+                        quote(scalar_literal(d))
+                    } else {
+                        let v = match checked_value(d, arg, inputs) {
+                            .Ok(x) => move x,
+                            .Err(e) => return .Some(move e),
+                        }
+                        quote(scalar_literal(v))
+                    }
+                } else { "null" }
+            },
+            _ => return .Some("unknown __InputValue field: ${f.name}"),
+        }
+        if intro_push(mut out, val) is .Some(e) { return .Some(move e) }
+    }
+    intro_push(mut out, "}")
+}
+
+fn write_intro_field(query: Query, parent: u64, rule: FieldRule, is_meta: bool, rules: Vec<FieldRule>, root_type: str, parents: Vec<str>, custom_scalars: Vec<str>, inputs: InputSchema, abstracts: AbstractSchema, all_types: Vec<str>, mut out: std.bytes.Bytes, depth: u64, mut budget: u64) -> Option<str> {
+    if intro_step(depth, mut budget) is .Some(e) { return .Some(move e) }
+    if intro_push(mut out, "{") is .Some(e) { return .Some(move e) }
+    let first = true
+    for i: u64 in 0..query.fields.len() {
+        let f = query.fields[i]
+        if f.parent != parent || !f.included || !field_applies_to_type(f, "__Field", abstracts) { continue }
+        if intro_key(mut out, mut first, f.response_key) is .Some(e) { return .Some(move e) }
+        if f.name == "type" {
+            if write_intro_type(query, i + 1u64, rule.output_type, rules, root_type, parents, custom_scalars, inputs, abstracts, all_types, mut out, depth + 1u64, mut budget) is .Some(e) { return .Some(move e) }
+            continue
+        }
+        if f.name == "args" {
+            if intro_push(mut out, "[") is .Some(e) { return .Some(move e) }
+            for a: u64 in 0..rule.arguments.len() {
+                if a > 0u64 {
+                    if intro_push(mut out, ",") is .Some(e) { return .Some(move e) }
+                }
+                if write_intro_input_value(query, i + 1u64, rule.arguments[a], is_meta, rules, root_type, parents, custom_scalars, inputs, abstracts, all_types, mut out, depth + 1u64, mut budget) is .Some(e) { return .Some(move e) }
+            }
+            if intro_push(mut out, "]") is .Some(e) { return .Some(move e) }
+            continue
+        }
+        let val = match f.name {
+            "__typename" => quote("__Field"),
+            "name" => quote(rule.name),
+            "isDeprecated" => "false",
+            "description" => "null",
+            "deprecationReason" => "null",
+            _ => return .Some("unknown __Field field: ${f.name}"),
+        }
+        if intro_push(mut out, val) is .Some(e) { return .Some(move e) }
+    }
+    intro_push(mut out, "}")
+}
+
+fn write_intro_directive(query: Query, parent: u64, dname: str, rules: Vec<FieldRule>, root_type: str, parents: Vec<str>, custom_scalars: Vec<str>, inputs: InputSchema, abstracts: AbstractSchema, all_types: Vec<str>, mut out: std.bytes.Bytes, depth: u64, mut budget: u64) -> Option<str> {
+    if intro_step(depth, mut budget) is .Some(e) { return .Some(move e) }
+    if intro_push(mut out, "{") is .Some(e) { return .Some(move e) }
+    let first = true
+    let if_arg = ArgumentRule { name: "if", scalar_type: "Boolean", required: true }
+    for i: u64 in 0..query.fields.len() {
+        let f = query.fields[i]
+        if f.parent != parent || !f.included || !field_applies_to_type(f, "__Directive", abstracts) { continue }
+        if intro_key(mut out, mut first, f.response_key) is .Some(e) { return .Some(move e) }
+        if f.name == "args" {
+            if intro_push(mut out, "[") is .Some(e) { return .Some(move e) }
+            if write_intro_input_value(query, i + 1u64, if_arg, true, rules, root_type, parents, custom_scalars, inputs, abstracts, all_types, mut out, depth + 1u64, mut budget) is .Some(e) { return .Some(move e) }
+            if intro_push(mut out, "]") is .Some(e) { return .Some(move e) }
+            continue
+        }
+        let val = match f.name {
+            "__typename" => quote("__Directive"),
+            "name" => quote(dname),
+            "description" => "null",
+            "isRepeatable" => "false",
+            "locations" => "[\"FIELD\",\"FRAGMENT_SPREAD\",\"INLINE_FRAGMENT\"]",
+            _ => return .Some("unknown __Directive field: ${f.name}"),
+        }
+        if intro_push(mut out, val) is .Some(e) { return .Some(move e) }
+    }
+    intro_push(mut out, "}")
+}
+
+fn write_intro_type(query: Query, parent: u64, type_ref: str, rules: Vec<FieldRule>, root_type: str, parents: Vec<str>, custom_scalars: Vec<str>, inputs: InputSchema, abstracts: AbstractSchema, all_types: Vec<str>, mut out: std.bytes.Bytes, depth: u64, mut budget: u64) -> Option<str> {
+    if intro_step(depth, mut budget) is .Some(e) { return .Some(move e) }
+    let kind = ""
+    let named = ""
+    let inner = ""
+    if type_ref.ends_with("!") {
+        kind = "NON_NULL"
+        inner = type_ref[0..type_ref.len() - 1u64].clone()
+    } else if type_ref.starts_with("[") && type_ref.ends_with("]") && type_ref.len() >= 3u64 {
+        kind = "LIST"
+        inner = type_ref[1u64..type_ref.len() - 1u64].clone()
+    } else {
+        named = type_ref.clone()
+        kind = schema_type_kind(named, parents, custom_scalars, inputs, abstracts)
+        if kind.is_empty() { return .Some("unknown introspection type: ${named}") }
+    }
+    let is_meta = !named.is_empty() && is_introspection_object(named)
+    if intro_push(mut out, "{") is .Some(e) { return .Some(move e) }
+    let first = true
+    for i: u64 in 0..query.fields.len() {
+        let f = query.fields[i]
+        if f.parent != parent || !f.included || !field_applies_to_type(f, "__Type", abstracts) { continue }
+        if intro_key(mut out, mut first, f.response_key) is .Some(e) { return .Some(move e) }
+        if f.name == "__typename" {
+            if intro_push(mut out, quote("__Type")) is .Some(e) { return .Some(move e) }
+        } else if f.name == "kind" {
+            if intro_push(mut out, quote(kind)) is .Some(e) { return .Some(move e) }
+        } else if f.name == "name" {
+            let v = if named.is_empty() { "null" } else { quote(named) }
+            if intro_push(mut out, v) is .Some(e) { return .Some(move e) }
+        } else if f.name == "description" || f.name == "specifiedByURL" {
+            if intro_push(mut out, "null") is .Some(e) { return .Some(move e) }
+        } else if f.name == "isOneOf" {
+            let v = if kind == "INPUT_OBJECT" { "false" } else { "null" }
+            if intro_push(mut out, v) is .Some(e) { return .Some(move e) }
+        } else if f.name == "ofType" {
+            if inner.is_empty() {
+                if intro_push(mut out, "null") is .Some(e) { return .Some(move e) }
+            } else if write_intro_type(query, i + 1u64, inner, rules, root_type, parents, custom_scalars, inputs, abstracts, all_types, mut out, depth + 1u64, mut budget) is .Some(e) {
+                return .Some(move e)
+            }
+        } else if f.name == "fields" {
+            if kind != "OBJECT" && kind != "INTERFACE" {
+                if intro_push(mut out, "null") is .Some(e) { return .Some(move e) }
+                continue
+            }
+            let list = Vec.new<FieldRule>()
+            if is_meta {
+                list = introspection_type_fields(named)
+            } else if find_interface(abstracts, named) is .Some(iface) {
+                list = iface.fields.clone()
+            } else {
+                for r: u64 in 0..rules.len() {
+                    if rules[r].parent_type == named { list.push(rules[r].clone()) }
+                }
+            }
+            if intro_push(mut out, "[") is .Some(e) { return .Some(move e) }
+            for r: u64 in 0..list.len() {
+                if r > 0u64 {
+                    if intro_push(mut out, ",") is .Some(e) { return .Some(move e) }
+                }
+                if write_intro_field(query, i + 1u64, list[r], is_meta, rules, root_type, parents, custom_scalars, inputs, abstracts, all_types, mut out, depth + 1u64, mut budget) is .Some(e) { return .Some(move e) }
+            }
+            if intro_push(mut out, "]") is .Some(e) { return .Some(move e) }
+        } else if f.name == "interfaces" {
+            if kind != "OBJECT" && kind != "INTERFACE" {
+                if intro_push(mut out, "null") is .Some(e) { return .Some(move e) }
+                continue
+            }
+            if intro_push(mut out, "[") is .Some(e) { return .Some(move e) }
+            if kind == "OBJECT" && !is_meta {
+                let emitted = 0u64
+                for m: u64 in 0..abstracts.interfaces.len() {
+                    if !contains_str(abstracts.interfaces[m].possible_types, named) { continue }
+                    if emitted > 0u64 {
+                        if intro_push(mut out, ",") is .Some(e) { return .Some(move e) }
+                    }
+                    if write_intro_type(query, i + 1u64, abstracts.interfaces[m].name, rules, root_type, parents, custom_scalars, inputs, abstracts, all_types, mut out, depth + 1u64, mut budget) is .Some(e) { return .Some(move e) }
+                    emitted += 1u64
+                }
+            }
+            if intro_push(mut out, "]") is .Some(e) { return .Some(move e) }
+        } else if f.name == "possibleTypes" {
+            if kind != "INTERFACE" && kind != "UNION" {
+                if intro_push(mut out, "null") is .Some(e) { return .Some(move e) }
+                continue
+            }
+            let members = abstract_possible_types(abstracts, named)
+            if intro_push(mut out, "[") is .Some(e) { return .Some(move e) }
+            for m: u64 in 0..members.len() {
+                if m > 0u64 {
+                    if intro_push(mut out, ",") is .Some(e) { return .Some(move e) }
+                }
+                if write_intro_type(query, i + 1u64, members[m], rules, root_type, parents, custom_scalars, inputs, abstracts, all_types, mut out, depth + 1u64, mut budget) is .Some(e) { return .Some(move e) }
+            }
+            if intro_push(mut out, "]") is .Some(e) { return .Some(move e) }
+        } else if f.name == "enumValues" {
+            if kind != "ENUM" {
+                if intro_push(mut out, "null") is .Some(e) { return .Some(move e) }
+                continue
+            }
+            let vals = if input_enum(inputs, named) is .Some(en) { en.values.clone() } else { introspection_enum_values(named) }
+            if intro_push(mut out, "[") is .Some(e) { return .Some(move e) }
+            for v: u64 in 0..vals.len() {
+                if v > 0u64 {
+                    if intro_push(mut out, ",") is .Some(e) { return .Some(move e) }
+                }
+                if write_intro_enum_value(query, i + 1u64, vals[v], abstracts, mut out, depth + 1u64, mut budget) is .Some(e) { return .Some(move e) }
+            }
+            if intro_push(mut out, "]") is .Some(e) { return .Some(move e) }
+        } else if f.name == "inputFields" {
+            if kind != "INPUT_OBJECT" {
+                if intro_push(mut out, "null") is .Some(e) { return .Some(move e) }
+                continue
+            }
+            let .Some(obj) = input_object(inputs, named) else { return .Some("unknown input object: ${named}") }
+            if intro_push(mut out, "[") is .Some(e) { return .Some(move e) }
+            for r: u64 in 0..obj.fields.len() {
+                if r > 0u64 {
+                    if intro_push(mut out, ",") is .Some(e) { return .Some(move e) }
+                }
+                if write_intro_input_value(query, i + 1u64, obj.fields[r], false, rules, root_type, parents, custom_scalars, inputs, abstracts, all_types, mut out, depth + 1u64, mut budget) is .Some(e) { return .Some(move e) }
+            }
+            if intro_push(mut out, "]") is .Some(e) { return .Some(move e) }
+        } else {
+            return .Some("unknown __Type field: ${f.name}")
+        }
+    }
+    intro_push(mut out, "}")
+}
+
+fn write_intro_schema(query: Query, parent: u64, rules: Vec<FieldRule>, root_type: str, parents: Vec<str>, custom_scalars: Vec<str>, inputs: InputSchema, abstracts: AbstractSchema, all_types: Vec<str>, mut out: std.bytes.Bytes, depth: u64, mut budget: u64) -> Option<str> {
+    if intro_step(depth, mut budget) is .Some(e) { return .Some(move e) }
+    if intro_push(mut out, "{") is .Some(e) { return .Some(move e) }
+    let first = true
+    for i: u64 in 0..query.fields.len() {
+        let f = query.fields[i]
+        if f.parent != parent || !f.included || !field_applies_to_type(f, "__Schema", abstracts) { continue }
+        if intro_key(mut out, mut first, f.response_key) is .Some(e) { return .Some(move e) }
+        if f.name == "__typename" {
+            if intro_push(mut out, quote("__Schema")) is .Some(e) { return .Some(move e) }
+        } else if f.name == "description" || f.name == "mutationType" || f.name == "subscriptionType" {
+            if intro_push(mut out, "null") is .Some(e) { return .Some(move e) }
+        } else if f.name == "queryType" {
+            if write_intro_type(query, i + 1u64, root_type, rules, root_type, parents, custom_scalars, inputs, abstracts, all_types, mut out, depth + 1u64, mut budget) is .Some(e) { return .Some(move e) }
+        } else if f.name == "types" {
+            if intro_push(mut out, "[") is .Some(e) { return .Some(move e) }
+            for t: u64 in 0..all_types.len() {
+                if t > 0u64 {
+                    if intro_push(mut out, ",") is .Some(e) { return .Some(move e) }
+                }
+                if write_intro_type(query, i + 1u64, all_types[t], rules, root_type, parents, custom_scalars, inputs, abstracts, all_types, mut out, depth + 1u64, mut budget) is .Some(e) { return .Some(move e) }
+            }
+            if intro_push(mut out, "]") is .Some(e) { return .Some(move e) }
+        } else if f.name == "directives" {
+            let dirs: Vec<str> = ["include", "skip"]
+            if intro_push(mut out, "[") is .Some(e) { return .Some(move e) }
+            for d: u64 in 0..dirs.len() {
+                if d > 0u64 {
+                    if intro_push(mut out, ",") is .Some(e) { return .Some(move e) }
+                }
+                if write_intro_directive(query, i + 1u64, dirs[d], rules, root_type, parents, custom_scalars, inputs, abstracts, all_types, mut out, depth + 1u64, mut budget) is .Some(e) { return .Some(move e) }
+            }
+            if intro_push(mut out, "]") is .Some(e) { return .Some(move e) }
+        } else {
+            return .Some("unknown __Schema field: ${f.name}")
+        }
+    }
+    intro_push(mut out, "}")
+}
+
+/// Lazily serialize a validated __schema or __type selection under depth, node, and byte budgets.
+pub fn introspect_with_schema(query: Query, field_id: u64, field: Field, rules: Vec<FieldRule>, root_type: str, custom_scalars: Vec<str>, inputs: InputSchema, abstracts: AbstractSchema) -> Result<str, str> {
+    let parents = match validate_schema_types(rules, root_type, custom_scalars, inputs, abstracts, false) {
+        .Ok(p) => move p,
+        .Err(e) => return .Err(move e),
+    }
+    let builtins = collect_referenced_builtins(rules, inputs, abstracts)
+    let all_types = collect_all_schema_types(parents, custom_scalars, inputs, abstracts, builtins)
+    let out = std.bytes.Bytes.new()
+    let budget = MAX_PROJECTION_NODES
+    if field.name == "__schema" {
+        if write_intro_schema(query, field_id, rules, root_type, parents, custom_scalars, inputs, abstracts, all_types, mut out, 1u64, mut budget) is .Some(e) {
+            return .Err(move e)
+        }
+        return .Ok(out.to_str() ?? "{}")
+    }
+    if field.name == "__type" {
+        let name_rule = ArgumentRule { name: "name", scalar_type: "String", required: true }
+        let arg = match argument_value_with_inputs(field, name_rule, inputs) {
+            .Ok(v) => move v,
+            .Err(e) => return .Err(move e),
+        }
+        let .Some(target) = arg else { return .Err("required argument: name") }
+        if !contains_str(all_types, target.text) { return .Ok("null") }
+        if write_intro_type(query, field_id, target.text, rules, root_type, parents, custom_scalars, inputs, abstracts, all_types, mut out, 1u64, mut budget) is .Some(e) {
+            return .Err(move e)
+        }
+        return .Ok(out.to_str() ?? "null")
+    }
+    .Err("unknown introspection field")
 }
 
 fn append_argument_sdl(mut out: std.bytes.Bytes, arg: ArgumentRule, inputs: InputSchema) -> Option<str> {

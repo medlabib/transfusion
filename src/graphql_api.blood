@@ -113,7 +113,8 @@ pub fn execute_graphql(mut db: bsqlite.Database, raw: str, request_id: str) -> G
         .Ok(v) => move v,
         .Err(e) => return gql_error(400u16, e),
     }
-    let types = match transfusion_graphql.validated_types_with_inputs(q, graphql_rules(), "Query", inputs) {
+    let abstracts = transfusion_graphql.AbstractSchema {}
+    let types = match transfusion_graphql.validated_types_with_schema(q, graphql_rules(), "Query", ["Long"], inputs, abstracts) {
         .Ok(v) => move v,
         .Err(e) => return gql_error(400u16, e),
     }
@@ -135,6 +136,14 @@ pub fn execute_graphql(mut db: bsqlite.Database, raw: str, request_id: str) -> G
         out.push_str(":")
         if field.name == "__typename" {
             push_json_str(mut out, types[0])
+            continue
+        }
+        if field.name == "__schema" || field.name == "__type" {
+            let value = match transfusion_graphql.introspect_with_schema(q, i + 1u64, field, graphql_rules(), "Query", ["Long"], inputs, abstracts) {
+                .Ok(v) => move v,
+                .Err(e) => return gql_error(400u16, e),
+            }
+            out.push_str(value)
             continue
         }
         let limit = transfusion_graphql.argument(field, "limit") ?? GQL_DEFAULT_LIMIT
@@ -166,7 +175,7 @@ pub fn execute_graphql(mut db: bsqlite.Database, raw: str, request_id: str) -> G
                     .Err(_) => return gql_error(500u16, "resolver failed"),
                 }
             } else { result.body.clone() }
-            value = match transfusion_graphql.project_with_types(q, i + 1u64, source, types) {
+            value = match transfusion_graphql.project_with_schema(q, i + 1u64, source, types, abstracts) {
                 .Ok(v) => move v,
                 .Err(_) => return gql_error(500u16, "resolver failed"),
             }

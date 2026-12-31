@@ -131,6 +131,7 @@ The public API is in [graphql.blood](../libs/transfusion_graphql/src/graphql.blo
 - `argument(field, name)` obtains a present Int argument. `argument_value(field, rule)` validates/coerces it against a typed `ArgumentRule` and applies its default when omitted; it returns `.None` for omission and `.Some(ScalarValue { kind: "Null" })` for explicit null. For a list argument use `scalar_type: "[ID!]"` and set `required: true` for the outer non-null marker. The type of each element and nested list is validated. A single non-list literal or JSON variable input can be wrapped into a list; a variable declared as a scalar cannot be used in a list-typed position.
 - `project(query, field_id, resolver_json)` projects trusted resolver JSON to only selected fields, respecting aliases and conditional directives. Check `Field.included` before invoking a custom resolver. A field ID is its zero-based index plus one; zero is the root.
 - `validated_types(query, rules, root_type)` returns validated type information; `project_with_types(query, field_id, resolver_json, types)` additionally handles `__typename` without trusting the resolver JSON.
+- `validate_with_schema`, `validated_types_with_schema`, `schema_sdl_with_schema`, `project_with_schema`, and `introspect_with_schema` add `custom_scalars`, `InputSchema`, and `AbstractSchema` (`InterfaceRule` and `UnionRule`). Existing functions remain unchanged and pass an empty `AbstractSchema {}`.
 - `error_json(message)` builds a GraphQL-style error response.
 
 For example, a standalone resolver that accepts a required String argument with an optional Boolean variable:
@@ -162,6 +163,8 @@ if q.fields[0].included {
 
 Use `InputSchema` to declare named `EnumRule` and `InputObjectRule` definitions. An enum input uses `ScalarValue { kind: "Enum", text: "OPEN" }`; an object uses `kind: "Object"` with `children` whose `member` names identify fields. The same `InputSchema` is used by `parse_operation_with_inputs`, `parse_request_with_inputs`, `validate_with_inputs`, `validated_types_with_inputs`, `argument_value_with_inputs` and `schema_sdl_with_inputs`. `validate_input_schema` rejects invalid declarations, unknown member types, ambiguous or recursive defaults, and unbroken required singular input cycles.
 
+Use `AbstractSchema` with `InterfaceRule` and `UnionRule` to declare interfaces and unions. Interface implementors must define every interface field with a covariant return type and matching required arguments; extra arguments on an implementing object must be optional or have a non-null default. SDL generation emits `interface`, `union`, and `type ... implements ...` declarations. For concrete parents, `project_with_schema` ignores `__typename` in resolver JSON. For abstract parents, it reads `__typename`, checks exact membership in `possible_types`, and emits only fields whose active fragment paths match that concrete type.
+
 For a complete native example, see [the application's ItemFilter schema and resolver](../src/graphql_api.blood) and [standalone input tests](../libs/transfusion_graphql/src/graphql_tests.blood).
 
 Always validate the parsed query against the application's declared schema before resolving it. The library does not decide which records or fields an authenticated caller is authorized to access.
@@ -181,15 +184,18 @@ The framework exposes the project and item read methods with the same access pol
 | Decoded input string / numeric token | 4 KiB / 128 bytes |
 | Input nesting / list items or object members / nodes per value | 8 / 64 / 256 |
 | Named input types / enum values per type | 64 / 128 |
+| Abstract types / members per abstract type | 32 / 64 |
 | Bound input nodes per operation | 4,096 |
 | Root fields per HTTP request | 4 |
 | List size / offset | 1–20 (default 20) / 0–10,000 (default 0) |
-| Resolver projection | 4,096 nodes and 1 MiB per root |
+| Resolver projection and introspection | 4,096 nodes and 1 MiB per root |
 
-The accepted format supports anonymous or named queries, multiple named operations, concrete named and inline fragments, compatible selection merging, aliases, comments, nested selections in the library, all five built-in scalar argument and variable types, lists, enums, input objects, null and defaults, and conditional directives. The built-in schema currently exposes only one level of project/item fields. Unused/undefined fragments, fragment cycles, duplicate arguments, and conflicting response keys are rejected. Interfaces and unions are not yet supported, so fragment conditions must match the concrete object type. The custom `Long` scalar represents database 64-bit integers; clients should handle integer precision appropriately.
+The accepted format supports anonymous or named queries, multiple named operations, named and inline fragments over concrete, interface, and union types, recursive GraphQL §5.3.2 selection merging (disjoint concrete object branches may share a response key across matching response shapes and distinct return object types, while overlapping composite branches merge per branch without leaking subfields or `@skip`/`@include` guards), aliases, comments, nested selections in the library, all five built-in scalar argument and variable types, lists, enums, input objects, null and defaults, and conditional directives. The built-in HTTP schema currently exposes only one level of project/item fields with no abstract types of its own. Unused/undefined fragments, fragment cycles, duplicate arguments, and conflicting response keys are rejected. The custom `Long` scalar represents database 64-bit integers; clients should handle integer precision appropriately.
+
+Root queries support `__schema` and `__type(name: String!)` introspection via `introspect_with_schema`. Introspection serializes lazily under `MAX_DEPTH` (6), `MAX_PROJECTION_NODES` (4,096), and `MAX_PROJECTION_BYTES` (1 MiB). It exposes the referenced built-in scalars (`Boolean`, `String`, and any scalar used in the schema), custom scalars, enums, input objects, interfaces, unions, concrete object types, the eight `__*` meta-types, and the `@include` and `@skip` directives. It accepts `includeDeprecated` on `fields`, `inputFields`, `enumValues`, and `args` (none are deprecated). The `MAX_DEPTH = 6` cap stays enforced, so deeper queries such as GraphiQL's 7-level `ofType` introspection query are rejected with HTTP 400.
 
 Invalid request documents return HTTP 400 with `errors`; unsupported HTTP methods and media types return 405 and 415. Successful queries return 200. GraphQL responses use `application/graphql-response+json`; existing HTTP auth and CSRF errors use the framework's normal error envelope.
 
-Custom input scalars, custom directives, abstract types, full standard introspection (`__schema` and `__type`), mutations, subscriptions, persisted queries and full GraphQL content negotiation are not implemented. See the [roadmap](roadmap.md) for what comes next.
+Custom input scalars, custom directives, `@deprecated`/`@specifiedBy`/`@oneOf` directive metadata, mutations, subscriptions, persisted queries and full GraphQL content negotiation are not implemented. See the [roadmap](roadmap.md) for what comes next.
 
-The native HTTP result is regression-tested against an independent graphql-core reference executor for the supported subset, using the generated SDL. This is a test dependency only, not part of the Blood runtime.
+The native HTTP result is regression-tested against an independent graphql-core reference executor for the supported subset and introspection, using the generated SDL. This is a test dependency only, not part of the Blood runtime.

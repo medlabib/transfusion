@@ -18,8 +18,8 @@ The six-library workspace now includes `transfusion_graphql`, a bounded query pa
 - [x] All five built-in scalar types, typed argument rules, defaults, explicit null and strict Unicode handling.
 - [x] Bounded nested list input coercion, nested variable references and type compatibility.
 - [x] Named enum/input object schemas, recursive coercion, defaults and a typed item filter backed by existing model queries.
-- [ ] Introspection and abstract type support.
-- [ ] Expanded conformance and malformed-input gates.
+- [x] Introspection and abstract type support.
+- [x] Expanded conformance and malformed-input gates.
 
 ## Next phases
 
