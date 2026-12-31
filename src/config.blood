@@ -1,13 +1,14 @@
 /// Settings loaded from defaults, dracula.toml, .env, and DRACULA_* env vars.
 namespace dracula
 
-@derive(Eq, Show)
+@derive(Eq)
 pub struct DraculaConfig {
     pub host: str
     pub port: u16
     pub db_path: str
     pub database_url: str
     pub redis_url: str
+    pub redis_password: str
     pub api_key: str
     pub require_auth: bool
     pub session_ttl_s: i64
@@ -17,6 +18,11 @@ pub struct DraculaConfig {
     pub cookie_secure: bool
     pub tls_cert: str
     pub tls_key: str
+    pub encryption_key: str
+    pub jwt_secret: str
+    pub cors_origins: str
+    pub public_metrics: bool
+    pub json_logs: bool
 }
 
 fn parse_bool_cfg(raw: str, key: str) -> bool fails { config.Error } {
@@ -68,6 +74,7 @@ pub fn load_config() -> DraculaConfig needs { std.sys.Env, std.sys.Fs } fails { 
             ("db_path", "dracula.db"),
             ("database_url", ""),
             ("redis_url", ""),
+            ("redis_password", ""),
             ("require_auth", "true"),
             ("api_key", ""),
             ("session_ttl_s", "86400"),
@@ -77,16 +84,22 @@ pub fn load_config() -> DraculaConfig needs { std.sys.Env, std.sys.Fs } fails { 
             ("cookie_secure", "false"),
             ("tls_cert", ""),
             ("tls_key", ""),
+            ("encryption_key", ""),
+            ("jwt_secret", ""),
+            ("cors_origins", ""),
+            ("public_metrics", "false"),
+            ("json_logs", "false"),
         ])
         .with_toml_file("dracula.toml", true)
         .with_dotenv_file(".env", true)
         .with_env_prefixed(
             "DRACULA_",
             [
-                "HOST", "PORT", "DB_PATH", "DATABASE_URL", "REDIS_URL",
+                "HOST", "PORT", "DB_PATH", "DATABASE_URL", "REDIS_URL", "REDIS_PASSWORD",
                 "REQUIRE_AUTH", "API_KEY", "SESSION_TTL_S", "IDEMPOTENCY_TTL_S",
                 "RATE_LIMIT_RPM", "RATE_LIMIT_BURST", "COOKIE_SECURE",
-                "TLS_CERT", "TLS_KEY",
+                "TLS_CERT", "TLS_KEY", "ENCRYPTION_KEY", "JWT_SECRET",
+                "CORS_ORIGINS", "PUBLIC_METRICS", "JSON_LOGS",
             ],
         )
     let snap = ldr.finish()?
@@ -100,6 +113,7 @@ pub fn load_config() -> DraculaConfig needs { std.sys.Env, std.sys.Fs } fails { 
         raw_db_path
     }
     let redis_url = snap_env_or_key(snap, "REDIS_URL", "redis_url", "").trim()
+    let redis_password = snap_env_or_key(snap, "REDIS_PASSWORD", "redis_password", "").trim()
     let api_key = snap_env_or_key(snap, "API_KEY", "api_key", "").trim()
     let req_auth_raw = snap_env_or_key(snap, "REQUIRE_AUTH", "require_auth", "true")
     let require_auth = parse_bool_cfg(req_auth_raw, "require_auth")?
@@ -110,12 +124,39 @@ pub fn load_config() -> DraculaConfig needs { std.sys.Env, std.sys.Fs } fails { 
     let tls_cert = snap_env_or_key(snap, "TLS_CERT", "tls_cert", "").trim()
     let tls_key = snap_env_or_key(snap, "TLS_KEY", "tls_key", "").trim()
     let cookie_secure = parse_bool_cfg(snap_env_or_key(snap, "COOKIE_SECURE", "cookie_secure", "false"), "cookie_secure")? || (!tls_cert.is_empty() && !tls_key.is_empty())
+    let encryption_key = snap_env_or_key(snap, "ENCRYPTION_KEY", "encryption_key", "").trim()
+    if !encryption_key.is_empty() {
+        let dec = std.enc.hex_decode_vec(encryption_key) catch {
+            _ => {
+                let err = config.Error.new()
+                err.push(config.Issue.invalid_value("encryption_key", "64 hex chars (32 bytes)", "[REDACTED]", .None, false))
+                fail err
+            },
+        }
+        let dlen = dec.len()
+        std.crypto.Wipe.wipe_in_place(mut dec)
+        if dlen != 32u64 {
+            let err = config.Error.new()
+            err.push(config.Issue.invalid_value("encryption_key", "64 hex chars (32 bytes)", "[REDACTED]", .None, false))
+            fail err
+        }
+    }
+    let jwt_secret = snap_env_or_key(snap, "JWT_SECRET", "jwt_secret", "").trim()
+    if !jwt_secret.is_empty() && jwt_secret.len() < 32u64 {
+        let err = config.Error.new()
+        err.push(config.Issue.invalid_value("jwt_secret", ">= 32 bytes", "[REDACTED]", .None, false))
+        fail err
+    }
+    let cors_origins = snap_env_or_key(snap, "CORS_ORIGINS", "cors_origins", "").trim()
+    let public_metrics = parse_bool_cfg(snap_env_or_key(snap, "PUBLIC_METRICS", "public_metrics", "false"), "public_metrics")?
+    let json_logs = parse_bool_cfg(snap_env_or_key(snap, "JSON_LOGS", "json_logs", "false"), "json_logs")?
     DraculaConfig {
         host: move host,
         port: port_u64.to_u16(),
         db_path: move db_path,
         database_url: move database_url,
         redis_url: move redis_url,
+        redis_password: move redis_password,
         api_key: move api_key,
         require_auth: require_auth,
         session_ttl_s: sess_ttl.to_i64(),
@@ -125,5 +166,10 @@ pub fn load_config() -> DraculaConfig needs { std.sys.Env, std.sys.Fs } fails { 
         cookie_secure: cookie_secure,
         tls_cert: move tls_cert,
         tls_key: move tls_key,
+        encryption_key: move encryption_key,
+        jwt_secret: move jwt_secret,
+        cors_origins: move cors_origins,
+        public_metrics: public_metrics,
+        json_logs: json_logs,
     }
 }

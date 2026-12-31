@@ -119,7 +119,7 @@ def test_cli_exit_codes_config_precedence_users_and_jobs():
         assert subprocess.run([str(BIN), "check", "--db", db], cwd=tmp, env=env, capture_output=True, text=True).returncode != 0
 
         m1 = subprocess.run([str(BIN), "migrate", "--db", db], cwd=tmp, env=env, capture_output=True, text=True, check=True)
-        assert "migrated: 3 applied" in m1.stdout
+        assert "migrated: 4 applied" in m1.stdout
         m2 = subprocess.run([str(BIN), "migrate", "--db", db], cwd=tmp, env=env, capture_output=True, text=True, check=True)
         assert "migrated: 0 applied" in m2.stdout
         chk = subprocess.run([str(BIN), "check", "--db", db], cwd=tmp, env=env, capture_output=True, text=True, check=True)
@@ -140,9 +140,11 @@ def test_cli_exit_codes_config_precedence_users_and_jobs():
         doc_env = subprocess.run([str(BIN), "doctor"], cwd=tmp, env=env_override, capture_output=True, text=True, check=True)
         assert "127.0.0.1:4321" in doc_env.stdout and db in doc_env.stdout and "ports/query_spec" in doc_env.stdout
 
-        # Invalid boolean or port fails fast instead of falling back silently.
+        # Invalid boolean, port, encryption key, or short JWT secret fails fast instead of falling back silently.
         assert subprocess.run([str(BIN), "doctor"], cwd=tmp, env=clean_env(DRACULA_PORT="99999"), capture_output=True, text=True).returncode != 0
         assert subprocess.run([str(BIN), "doctor"], cwd=tmp, env=clean_env(DRACULA_COOKIE_SECURE="tru"), capture_output=True, text=True).returncode != 0
+        assert subprocess.run([str(BIN), "doctor"], cwd=tmp, env=clean_env(DRACULA_ENCRYPTION_KEY="z" * 64), capture_output=True, text=True).returncode != 0
+        assert subprocess.run([str(BIN), "doctor"], cwd=tmp, env=clean_env(DRACULA_JWT_SECRET="short"), capture_output=True, text=True).returncode != 0
         (Path(tmp) / "dracula.toml").unlink()
         (Path(tmp) / ".env").unlink()
         refused = subprocess.run([str(BIN), "serve", "--port", "0", "--db", db], cwd=tmp, env=env, capture_output=True, text=True)
@@ -176,7 +178,7 @@ def test_live_http_full_batteries_admin_csrf_rbac_and_poll_concurrency():
                 stalled.close()
 
             st, _, body = jreq(base, "GET", "/ready")
-            assert st == 200 and body["schema_version"] == 3
+            assert st == 200 and body["schema_version"] == 4
             st, _, body = jreq(base, "GET", "/.well-known/agent.json")
             assert st == 200 and "list_projects" in body["tools"] and "run_jobs" in body["tools"]
             st, _, body = jreq(base, "GET", "/openapi.json")
@@ -411,3 +413,216 @@ def test_mcp_stdio_and_utf8_chunks():
         assert len(lines) == 3
         assert lines[1]["result"]["isError"] is False and "From stdio 🧛" in lines[1]["result"]["content"][0]["text"]
         assert "sessionCookie" in lines[2]["result"]["contents"][0]["text"]
+
+
+def _b64url(data: bytes) -> str:
+    import base64
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def _resp_encode(*args: str) -> bytes:
+    out = f"*{len(args)}\r\n".encode("utf-8")
+    for a in args:
+        b = a.encode("utf-8")
+        out += f"${len(b)}\r\n".encode("utf-8") + b + b"\r\n"
+    return out
+
+
+def _resp_read_line(sock: socket.socket, buf: bytearray) -> bytes:
+    while True:
+        idx = buf.find(b"\r\n")
+        if idx != -1:
+            line = bytes(buf[:idx])
+            del buf[: idx + 2]
+            return line
+        chunk = sock.recv(4096)
+        if not chunk:
+            raise EOFError("unexpected EOF from RESP2 server")
+        buf.extend(chunk)
+
+
+def _resp_read_exact(sock: socket.socket, buf: bytearray, n: int) -> bytes:
+    while len(buf) < n:
+        chunk = sock.recv(4096)
+        if not chunk:
+            raise EOFError("unexpected EOF from RESP2 server")
+        buf.extend(chunk)
+    data = bytes(buf[:n])
+    del buf[:n]
+    return data
+
+
+def _resp_read(sock: socket.socket, buf: bytearray):
+    line = _resp_read_line(sock, buf)
+    prefix, rest = line[:1], line[1:]
+    if prefix == b"+":
+        return ("simple", rest.decode("utf-8"))
+    if prefix == b"-":
+        return ("err", rest.decode("utf-8"))
+    if prefix == b":":
+        return ("int", int(rest))
+    if prefix == b"$":
+        n = int(rest)
+        if n == -1:
+            return ("bulk", None)
+        data = _resp_read_exact(sock, buf, n)
+        assert _resp_read_exact(sock, buf, 2) == b"\r\n"
+        return ("bulk", data.decode("utf-8"))
+    if prefix == b"*":
+        n = int(rest)
+        if n == -1:
+            return ("array", None)
+        return ("array", [_resp_read(sock, buf) for _ in range(n)])
+    raise AssertionError(f"unexpected RESP2 frame: {line!r}")
+
+
+def _resp_cmd(sock: socket.socket, buf: bytearray, *args: str):
+    sock.sendall(_resp_encode(*args))
+    return _resp_read(sock, buf)
+
+
+def test_v030_transfusion_libraries_and_live_redis():
+    assert BIN.exists(), f"missing binary at {BIN}"
+    enc_key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    jwt_secret = "transfusion-test-jwt-secret-key-32b!"
+    with tempfile.TemporaryDirectory() as tmp:
+        db = str(Path(tmp) / "v030.db")
+        env = clean_env(
+            DRACULA_API_KEY=API_KEY,
+            DRACULA_ENCRYPTION_KEY=enc_key,
+            DRACULA_JWT_SECRET=jwt_secret,
+            DRACULA_CORS_ORIGINS="https://app.example",
+        )
+        subprocess.run([str(BIN), "createsuperuser", "--db", db, "--username", "admin", "--password", "castle-pass-9", "--role", "admin"], cwd=tmp, env=env, check=True, capture_output=True)
+        subprocess.run([str(BIN), "createsuperuser", "--db", db, "--username", "alice", "--password", "alice-pass-99", "--role", "user"], cwd=tmp, env=env, check=True, capture_output=True)
+
+        proc = subprocess.Popen(
+            [str(BIN), "serve", "--host", "127.0.0.1", "--port", "0", "--db", db],
+            cwd=tmp, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            port = wait_port(proc, "http")
+            base = f"http://127.0.0.1:{port}"
+            admin_auth = {"Authorization": f"Bearer {API_KEY}"}
+
+            # 1. JSON Schema Draft 2020-12 catalog.
+            st, _, schemas = jreq(base, "GET", "/api/v1/schemas")
+            assert st == 200
+            for name in ("Project", "Item", "Login"):
+                assert schemas["schemas"][name]["$schema"].startswith("https://json-schema.org/draft/2020-12")
+
+            # 2. CORS preflight: allowed origin reflected; disallowed omitted.
+            st, h_ok, _ = req(base, "OPTIONS", "/api/v1/items", headers={"Origin": "https://app.example"})
+            assert st == 204 and h_ok.get("access-control-allow-origin") == "https://app.example"
+            assert h_ok.get("access-control-allow-credentials") == "true"
+            st, h_bad, _ = req(base, "OPTIONS", "/api/v1/items", headers={"Origin": "https://evil.example"})
+            assert st == 204 and "access-control-allow-origin" not in h_bad
+
+            # 3. Login payload validated via transfusion_schema.
+            st, _, err_v = jreq(base, "POST", "/api/v1/auth/token", {"username": "a"})
+            assert st == 400 and err_v["error"]["code"] == "validation_error" and len(err_v["error"]["issues"]) >= 1
+
+            # 4. JWT HS256 issuance, Bearer access, alg:none rejection, and user RBAC.
+            st, _, tok_admin = jreq(base, "POST", "/api/v1/auth/token", {"username": "admin", "password": "castle-pass-9"})
+            assert st == 200 and tok_admin["token_type"] == "Bearer"
+            jwt_admin = tok_admin["access_token"]
+            jwt_hdr = {"Authorization": f"Bearer {jwt_admin}"}
+            st, _, me = jreq(base, "GET", "/api/v1/auth/me", headers=jwt_hdr)
+            assert st == 200 and me["actor"] == "admin" and me["role"] == "admin"
+
+            st, _, tok_user = jreq(base, "POST", "/api/v1/auth/token", {"username": "alice", "password": "alice-pass-99"})
+            assert st == 200
+            jwt_user_hdr = {"Authorization": f"Bearer {tok_user['access_token']}"}
+
+            forged_none = f"{_b64url(b'{\"alg\":\"none\",\"typ\":\"JWT\"}')}.{_b64url(b'{\"sub\":\"admin\",\"role\":\"admin\",\"iss\":\"dracula\",\"aud\":\"dracula-api\",\"exp\":4102444800}')}."
+            assert jreq(base, "GET", "/api/v1/items", headers={"Authorization": f"Bearer {forged_none}"})[0] == 401
+            parts = jwt_admin.split(".")
+            tampered = f"{parts[0]}.{parts[1]}.{'A' * len(parts[2])}"
+            assert jreq(base, "GET", "/api/v1/items", headers={"Authorization": f"Bearer {tampered}"})[0] == 401
+
+            # 5. Auth-gated Prometheus /metrics with cache hit/miss counters + CORS on GET.
+            assert req(base, "GET", "/metrics")[0] == 401
+            assert req(base, "GET", "/metrics", headers=jwt_user_hdr)[0] == 403
+            st_i1, h_i1, _ = jreq(base, "GET", "/api/v1/items", headers={**jwt_hdr, "Origin": "https://app.example"})
+            assert st_i1 == 200 and h_i1.get("access-control-allow-origin") == "https://app.example"
+            assert jreq(base, "GET", "/api/v1/items", headers=jwt_hdr)[0] == 200
+            st, h_m, metrics_txt = req(base, "GET", "/metrics", headers=jwt_hdr)
+            assert st == 200 and "text/plain" in h_m.get("content-type", "")
+            assert "http_requests_total{service=\"dracula\"}" in metrics_txt
+            assert "cache_lookups_total{service=\"dracula\",result=\"hit\"} 1" in metrics_txt
+            assert "cache_lookups_total{service=\"dracula\",result=\"miss\"} 1" in metrics_txt
+
+            # 6. AEAD envelope encryption/decryption API (HKDF subkey, strict Content-Type/aad).
+            assert jreq(base, "POST", "/api/v1/crypto/seal", {"plaintext": "nope"}, jwt_user_hdr)[0] == 403
+            assert req(base, "POST", "/api/v1/crypto/seal", b'{"plaintext":"x"}', {**admin_auth, "Content-Type": "text/plain"})[0] == 415
+            assert jreq(base, "POST", "/api/v1/crypto/seal", {"plaintext": "x", "aad": 123}, admin_auth)[0] == 400
+            st, _, sealed = jreq(base, "POST", "/api/v1/crypto/seal", {"plaintext": "secret fangs", "aad": "item:42"}, admin_auth)
+            assert st == 200 and sealed["envelope"].startswith("v1:api-k1:")
+            st, _, opened = jreq(base, "POST", "/api/v1/crypto/open", {"envelope": sealed["envelope"], "aad": "item:42"}, admin_auth)
+            assert st == 200 and opened["plaintext"] == "secret fangs"
+            assert jreq(base, "POST", "/api/v1/crypto/open", {"envelope": sealed["envelope"], "aad": "item:99"}, admin_auth)[0] == 400
+            assert jreq(base, "POST", "/api/v1/crypto/seal", {"plaintext": "x", "aad": "a" * 1025}, admin_auth)[0] == 400
+
+            # 7. JWT logout revokes jti immediately.
+            assert jreq(base, "POST", "/api/v1/auth/logout", {}, jwt_hdr)[0] == 200
+            assert jreq(base, "GET", "/api/v1/auth/me", headers=jwt_hdr)[0] == 401
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+
+        # 8. Live pure-Blood RESP2 server reading DRACULA_REDIS_PASSWORD from .env, plus edge cases.
+        (Path(tmp) / ".env").write_text("DRACULA_REDIS_PASSWORD=redis-pass-123\n")
+        r_env = clean_env()
+        rproc = subprocess.Popen(
+            [str(BIN), "redis-serve", "--host", "127.0.0.1", "--port", "0"],
+            cwd=tmp, env=r_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            rport = wait_port(rproc, "redis")
+            with socket.create_connection(("127.0.0.1", rport), timeout=5) as sock:
+                buf = bytearray()
+                t, v = _resp_cmd(sock, buf, "PING")
+                assert t == "err" and "NOAUTH" in v
+                t, v = _resp_cmd(sock, buf, "AUTH", "wrong")
+                assert t == "err" and "WRONGPASS" in v
+                assert _resp_cmd(sock, buf, "AUTH", "redis-pass-123") == ("simple", "OK")
+                assert _resp_cmd(sock, buf, "PING") == ("simple", "PONG")
+                # CRLF injection attempt in unknown command must stay a single error frame.
+                t, v = _resp_cmd(sock, buf, "FOO\r\n+INJECTED")
+                assert t == "err" and "\r" not in v and "\n" not in v
+                assert _resp_cmd(sock, buf, "SET", "k", "hello") == ("simple", "OK")
+                assert _resp_cmd(sock, buf, "GET", "k") == ("bulk", "hello")
+                t, v = _resp_cmd(sock, buf, "HSET", "k", "f", "v")
+                assert t == "err" and "WRONGTYPE" in v
+                t, v = _resp_cmd(sock, buf, "EXPIRE", "k", "92233720368547758")
+                assert t == "err" and "invalid expire" in v
+                assert _resp_cmd(sock, buf, "SET", "maxc", "9223372036854775807") == ("simple", "OK")
+                t, v = _resp_cmd(sock, buf, "INCR", "maxc")
+                assert t == "err" and "overflow" in v
+                assert _resp_cmd(sock, buf, "INCR", "ctr") == ("int", 1)
+                assert _resp_cmd(sock, buf, "INCR", "ctr") == ("int", 2)
+                assert _resp_cmd(sock, buf, "EXPIRE", "k", "60") == ("int", 1)
+                t, ttl = _resp_cmd(sock, buf, "TTL", "k")
+                assert t == "int" and 1 <= ttl <= 60
+                assert _resp_cmd(sock, buf, "HSET", "u:1", "name", "vlad") == ("int", 1)
+                assert _resp_cmd(sock, buf, "HGET", "u:1", "name") == ("bulk", "vlad")
+                assert _resp_cmd(sock, buf, "LPUSH", "q", "b", "a") == ("int", 2)
+                assert _resp_cmd(sock, buf, "LRANGE", "q", "0", "-1") == ("array", [("bulk", "a"), ("bulk", "b")])
+                assert _resp_cmd(sock, buf, "SADD", "tags", "blood", "fast", "blood") == ("int", 2)
+                t, members = _resp_cmd(sock, buf, "SMEMBERS", "tags")
+                assert t == "array" and {m[1] for m in members} == {"blood", "fast"}
+                assert _resp_cmd(sock, buf, "ZADD", "lb", "20", "bob", "10", "alice") == ("int", 2)
+                assert _resp_cmd(sock, buf, "ZRANGE", "lb", "0", "-1") == ("array", [("bulk", "alice"), ("bulk", "bob")])
+                assert _resp_cmd(sock, buf, "DEL", "k") == ("int", 1)
+                assert _resp_cmd(sock, buf, "GET", "k") == ("bulk", None)
+                assert _resp_cmd(sock, buf, "QUIT") == ("simple", "OK")
+        finally:
+            rproc.terminate()
+            try:
+                rproc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                rproc.kill()
+

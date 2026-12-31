@@ -1,0 +1,744 @@
+/// Pure-Blood embedded Redis-compatible key-value engine supporting Strings, Hashes, Lists,
+/// Sets, Sorted Sets, lazy TTL expiry, bounded key cap, glob KEYS, and AOF snapshot export/replay.
+/// For external Redis clusters, pair with Blood's official `redis` client package.
+namespace transfusion_redis
+
+pub struct ZEntry {
+    pub member: str
+    pub score: i64
+}
+
+pub struct RedisStore {
+    pub max_keys: u64
+    pub strings: Map<str, str>
+    pub hashes: Map<str, Map<str, str>>
+    pub lists: Map<str, Vec<str>>
+    pub sets: Map<str, Vec<str>>
+    pub zsets: Map<str, Vec<ZEntry>>
+    pub expires_ms: Map<str, i64>
+    pub aof_log: Vec<Vec<str>>
+}
+
+pub fn RedisStore.new(max_keys: u64) -> RedisStore {
+    RedisStore {
+        max_keys: if max_keys == 0u64 { 10000u64 } else { max_keys },
+        strings: Map.new<str, str>(),
+        hashes: Map.new<str, Map<str, str>>(),
+        lists: Map.new<str, Vec<str>>(),
+        sets: Map.new<str, Vec<str>>(),
+        zsets: Map.new<str, Vec<ZEntry>>(),
+        expires_ms: Map.new<str, i64>(),
+        aof_log: Vec.new<Vec<str>>(),
+    }
+}
+
+fn now_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000i64
+}
+
+fn remove_key_raw(mut st: RedisStore, key: str) -> bool {
+    let had = st.strings.contains(key) || st.hashes.contains(key) || st.lists.contains(key) || st.sets.contains(key) || st.zsets.contains(key)
+    let _ = st.strings.remove(key)
+    let _ = st.hashes.remove(key)
+    let _ = st.lists.remove(key)
+    let _ = st.sets.remove(key)
+    let _ = st.zsets.remove(key)
+    let _ = st.expires_ms.remove(key)
+    had
+}
+
+fn is_expired(mut st: RedisStore, key: str, t_ms: i64) -> bool {
+    if st.expires_ms.lookup(key) is .Some(exp) {
+        if exp <= t_ms {
+            let _ = remove_key_raw(mut st, key)
+            return true
+        }
+    }
+    false
+}
+
+fn key_exists(mut st: RedisStore, key: str, t_ms: i64) -> bool {
+    if is_expired(mut st, key, t_ms) { return false }
+    st.strings.contains(key) || st.hashes.contains(key) || st.lists.contains(key) || st.sets.contains(key) || st.zsets.contains(key)
+}
+
+fn key_count(st: RedisStore) -> u64 {
+    st.strings.len() + st.hashes.len() + st.lists.len() + st.sets.len() + st.zsets.len()
+}
+
+fn ensure_capacity(mut st: RedisStore, key: str, t_ms: i64) -> bool {
+    if key_exists(mut st, key, t_ms) { return true }
+    if key_count(st) < st.max_keys { return true }
+    // Opportunistic sweep of expired keys before refusing insert.
+    let exp_keys = Vec.new<str>()
+    let ek = st.expires_ms.keys()
+    for i: u64 in 0..ek.len() {
+        if st.expires_ms.lookup(ek[i]) is .Some(e) && e <= t_ms {
+            exp_keys.push(ek[i].clone())
+        }
+    }
+    for i: u64 in 0..exp_keys.len() { let _ = remove_key_raw(mut st, exp_keys[i]) }
+    key_count(st) < st.max_keys
+}
+
+pub fn key_type(mut st: RedisStore, key: str, t_ms: i64) -> str {
+    if is_expired(mut st, key, t_ms) { return "none" }
+    if st.strings.contains(key) { return "string" }
+    if st.hashes.contains(key) { return "hash" }
+    if st.lists.contains(key) { return "list" }
+    if st.sets.contains(key) { return "set" }
+    if st.zsets.contains(key) { return "zset" }
+    "none"
+}
+
+fn glob_match(pat: str, text: str) -> bool {
+    let p: [u8] = pat
+    let t: [u8] = text
+    let pi: u64 = 0u64
+    let ti: u64 = 0u64
+    let star_pi: Option<u64> = .None
+    let star_ti: u64 = 0u64
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1u64; ti += 1u64
+        } else if pi < p.len() && p[pi] == '*' {
+            star_pi = .Some(pi); pi += 1u64; star_ti = ti
+        } else if star_pi is .Some(sp) {
+            pi = sp + 1u64; star_ti += 1u64; ti = star_ti
+        } else {
+            return false
+        }
+    }
+    while pi < p.len() && p[pi] == '*' { pi += 1u64 }
+    pi == p.len()
+}
+
+fn all_live_keys(mut st: RedisStore, t_ms: i64) -> Vec<str> {
+    let out = Vec.new<str>()
+    let s1 = st.strings.keys()
+    for i: u64 in 0..s1.len() { if !is_expired(mut st, s1[i], t_ms) { out.push(s1[i].clone()) } }
+    let s2 = st.hashes.keys()
+    for i: u64 in 0..s2.len() { if !is_expired(mut st, s2[i], t_ms) { out.push(s2[i].clone()) } }
+    let s3 = st.lists.keys()
+    for i: u64 in 0..s3.len() { if !is_expired(mut st, s3[i], t_ms) { out.push(s3[i].clone()) } }
+    let s4 = st.sets.keys()
+    for i: u64 in 0..s4.len() { if !is_expired(mut st, s4[i], t_ms) { out.push(s4[i].clone()) } }
+    let s5 = st.zsets.keys()
+    for i: u64 in 0..s5.len() { if !is_expired(mut st, s5[i], t_ms) { out.push(s5[i].clone()) } }
+    out
+}
+
+pub const MAX_VALUE_BYTES: u64 = 1_048_576u64
+pub const MAX_COLLECTION_LEN: u64 = 10_000u64
+pub const MAX_AOF_ENTRIES: u64 = 100_000u64
+
+fn safe_add_ms(t_ms: i64, delta_ms: i64) -> Option<i64> {
+    let max_i = 9223372036854775807i64
+    if delta_ms <= 0i64 { return .None }
+    if t_ms > max_i - delta_ms { return .None }
+    .Some(t_ms + delta_ms)
+}
+
+fn safe_expire_secs_ms(t_ms: i64, secs: i64) -> Option<i64> {
+    let max_i = 9223372036854775807i64
+    if secs <= 0i64 { return .None }
+    if t_ms < 0i64 || secs > (max_i - t_ms) / 1000i64 { return .None }
+    .Some(t_ms + secs * 1000i64)
+}
+
+fn safe_add_i64(a: i64, b: i64) -> Option<i64> {
+    let max_i = 9223372036854775807i64
+    let min_i = -9223372036854775807i64
+    if b > 0i64 && a > max_i - b { return .None }
+    if b < 0i64 && a < min_i - b { return .None }
+    .Some(a + b)
+}
+
+fn wrongtype_if_not(mut st: RedisStore, key: str, want: str, t_ms: i64) -> bool {
+    let kt = key_type(mut st, key, t_ms)
+    kt != "none" && kt != want
+}
+
+fn record_aof(mut st: RedisStore, args: [str]) {
+    if st.aof_log.len() >= MAX_AOF_ENTRIES { return }
+    let row = Vec.new<str>()
+    for i: u64 in 0..args.len() { row.push(args[i].clone()) }
+    st.aof_log.push(move row)
+}
+
+fn sort_zset(mut zs: Vec<ZEntry>) {
+    // Simple insertion sort (bounded lists).
+    let i: u64 = 1u64
+    while i < zs.len() {
+        let j = i
+        while j > 0u64 {
+            let prev = zs[j - 1u64].clone()
+            let cur = zs[j].clone()
+            if prev.score > cur.score || (prev.score == cur.score && prev.member > cur.member) {
+                zs[j - 1u64] = cur
+                zs[j] = prev
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+        i += 1u64
+    }
+}
+
+pub fn RedisStore.exec_at(mut st: RedisStore, args: [str], t_ms: i64, log_mut: bool) -> RespVal {
+    if args.len() == 0u64 { return .Err { s: "ERR empty command" } }
+    let cmd = std.text.ascii_upper_str(args[0])
+    match cmd {
+        "PING" => {
+            if args.len() >= 2u64 { .Bulk { s: args[1].clone() } } else { .Simple { s: "PONG" } }
+        },
+        "ECHO" => {
+            if args.len() != 2u64 { return .Err { s: "ERR wrong number of arguments for 'ECHO'" } }
+            .Bulk { s: args[1].clone() }
+        },
+        "DBSIZE" => {
+            let ks = all_live_keys(mut st, t_ms)
+            .Int { n: ks.len().to_i64() }
+        },
+        "FLUSHDB" => {
+            st.strings = Map.new<str, str>()
+            st.hashes = Map.new<str, Map<str, str>>()
+            st.lists = Map.new<str, Vec<str>>()
+            st.sets = Map.new<str, Vec<str>>()
+            st.zsets = Map.new<str, Vec<ZEntry>>()
+            st.expires_ms = Map.new<str, i64>()
+            st.aof_log = Vec.new<Vec<str>>()
+            if log_mut { record_aof(mut st, args) }
+            .Simple { s: "OK" }
+        },
+        "EXISTS" => {
+            let n: i64 = 0i64
+            for i: u64 in 1..args.len() {
+                if key_exists(mut st, args[i], t_ms) { n += 1i64 }
+            }
+            .Int { n: n }
+        },
+        "DEL" => {
+            let n: i64 = 0i64
+            for i: u64 in 1..args.len() {
+                if !is_expired(mut st, args[i], t_ms) && remove_key_raw(mut st, args[i]) { n += 1i64 }
+            }
+            if n > 0i64 && log_mut { record_aof(mut st, args) }
+            .Int { n: n }
+        },
+        "TYPE" => {
+            if args.len() != 2u64 { return .Err { s: "ERR wrong number of arguments for 'TYPE'" } }
+            .Simple { s: key_type(mut st, args[1], t_ms) }
+        },
+        "KEYS" => {
+            if args.len() != 2u64 { return .Err { s: "ERR wrong number of arguments for 'KEYS'" } }
+            let ks = all_live_keys(mut st, t_ms)
+            let items = Vec.new<RespVal>()
+            for i: u64 in 0..ks.len() {
+                if glob_match(args[1], ks[i]) { items.push(.Bulk { s: ks[i].clone() }) }
+            }
+            .Array { items: move items }
+        },
+        "EXPIRE" => {
+            if args.len() != 3u64 { return .Err { s: "ERR wrong number of arguments for 'EXPIRE'" } }
+            let secs = std.num.parse_i64(args[2]) catch { _ => return .Err { s: "ERR value is not an integer" } }
+            if !key_exists(mut st, args[1], t_ms) { return .Int { n: 0i64 } }
+            if secs <= 0i64 {
+                let _ = remove_key_raw(mut st, args[1])
+            } else {
+                let .Some(exp_at) = safe_expire_secs_ms(t_ms, secs) else {
+                    return .Err { s: "ERR invalid expire time" }
+                }
+                st.expires_ms.insert(args[1].clone(), exp_at)
+            }
+            if log_mut { record_aof(mut st, args) }
+            .Int { n: 1i64 }
+        },
+        "PERSIST" => {
+            if args.len() != 2u64 { return .Err { s: "ERR wrong number of arguments for 'PERSIST'" } }
+            if !key_exists(mut st, args[1], t_ms) { return .Int { n: 0i64 } }
+            if st.expires_ms.remove(args[1]) is .Some(_) {
+                if log_mut { record_aof(mut st, args) }
+                .Int { n: 1i64 }
+            } else {
+                .Int { n: 0i64 }
+            }
+        },
+        "TTL" => {
+            if args.len() != 2u64 { return .Err { s: "ERR wrong number of arguments for 'TTL'" } }
+            if !key_exists(mut st, args[1], t_ms) { return .Int { n: -2i64 } }
+            match st.expires_ms.lookup(args[1]) {
+                .Some(exp) => {
+                    let rem_ms = exp - t_ms
+                    .Int { n: if rem_ms <= 0i64 { 0i64 } else { (rem_ms + 999i64) / 1000i64 } }
+                },
+                .None => .Int { n: -1i64 },
+            }
+        },
+        "PTTL" => {
+            if args.len() != 2u64 { return .Err { s: "ERR wrong number of arguments for 'PTTL'" } }
+            if !key_exists(mut st, args[1], t_ms) { return .Int { n: -2i64 } }
+            match st.expires_ms.lookup(args[1]) {
+                .Some(exp) => .Int { n: exp - t_ms },
+                .None => .Int { n: -1i64 },
+            }
+        },
+        "GET" => {
+            if args.len() != 2u64 { return .Err { s: "ERR wrong number of arguments for 'GET'" } }
+            if is_expired(mut st, args[1], t_ms) { return .NullBulk }
+            match st.strings.lookup(args[1]) {
+                .Some(v) => .Bulk { s: move v },
+                .None => if key_exists(mut st, args[1], t_ms) { .Err { s: "WRONGTYPE Operation against a key holding the wrong kind of value" } } else { .NullBulk },
+            }
+        },
+        "SET" => {
+            if args.len() < 3u64 { return .Err { s: "ERR wrong number of arguments for 'SET'" } }
+            let key = args[1]
+            let val = args[2]
+            if val.len() > MAX_VALUE_BYTES { return .Err { s: "ERR value exceeds max size" } }
+            let nx = false
+            let xx = false
+            let exp_at_opt: Option<i64> = .None
+            let i: u64 = 3u64
+            while i < args.len() {
+                let opt = std.text.ascii_upper_str(args[i])
+                if opt == "NX" { nx = true; i += 1u64 }
+                else if opt == "XX" { xx = true; i += 1u64 }
+                else if opt == "EX" && i + 1u64 < args.len() {
+                    let s = std.num.parse_i64(args[i + 1u64]) catch { _ => return .Err { s: "ERR invalid expire time" } }
+                    let .Some(ea) = safe_expire_secs_ms(t_ms, s) else { return .Err { s: "ERR invalid expire time" } }
+                    exp_at_opt = .Some(ea); i += 2u64
+                } else if opt == "PX" && i + 1u64 < args.len() {
+                    let ms = std.num.parse_i64(args[i + 1u64]) catch { _ => return .Err { s: "ERR invalid expire time" } }
+                    let .Some(ea) = safe_add_ms(t_ms, ms) else { return .Err { s: "ERR invalid expire time" } }
+                    exp_at_opt = .Some(ea); i += 2u64
+                } else {
+                    return .Err { s: "ERR syntax error" }
+                }
+            }
+            let exists = key_exists(mut st, key, t_ms)
+            if nx && exists { return .NullBulk }
+            if xx && !exists { return .NullBulk }
+            if !ensure_capacity(mut st, key, t_ms) { return .Err { s: "OOM max keys reached" } }
+            let _ = remove_key_raw(mut st, key)
+            st.strings.insert(key.clone(), val.clone())
+            if exp_at_opt is .Some(ea) {
+                st.expires_ms.insert(key.clone(), ea)
+            }
+            if log_mut { record_aof(mut st, args) }
+            .Simple { s: "OK" }
+        },
+        "MGET" => {
+            let items = Vec.new<RespVal>()
+            for i: u64 in 1..args.len() {
+                if is_expired(mut st, args[i], t_ms) { items.push(.NullBulk) }
+                else {
+                    match st.strings.lookup(args[i]) {
+                        .Some(v) => items.push(.Bulk { s: move v }),
+                        .None => items.push(.NullBulk),
+                    }
+                }
+            }
+            .Array { items: move items }
+        },
+        "MSET" => {
+            if args.len() < 3u64 || (args.len() - 1u64) % 2u64 != 0u64 {
+                return .Err { s: "ERR wrong number of arguments for 'MSET'" }
+            }
+            let new_keys: u64 = 0u64
+            let seen = Map.new<str, bool>()
+            let p: u64 = 1u64
+            while p < args.len() {
+                if args[p + 1u64].len() > MAX_VALUE_BYTES { return .Err { s: "ERR value exceeds max size" } }
+                if !seen.contains(args[p]) {
+                    seen.insert(args[p].clone(), true)
+                    if !key_exists(mut st, args[p], t_ms) { new_keys += 1u64 }
+                }
+                p += 2u64
+            }
+            if key_count(st) + new_keys > st.max_keys {
+                let exp_keys = Vec.new<str>()
+                let ek = st.expires_ms.keys()
+                for i: u64 in 0..ek.len() {
+                    if st.expires_ms.lookup(ek[i]) is .Some(e) && e <= t_ms { exp_keys.push(ek[i].clone()) }
+                }
+                for i: u64 in 0..exp_keys.len() { let _ = remove_key_raw(mut st, exp_keys[i]) }
+                if key_count(st) + new_keys > st.max_keys { return .Err { s: "OOM max keys reached" } }
+            }
+            let i: u64 = 1u64
+            while i < args.len() {
+                let _ = remove_key_raw(mut st, args[i])
+                st.strings.insert(args[i].clone(), args[i + 1u64].clone())
+                i += 2u64
+            }
+            if log_mut { record_aof(mut st, args) }
+            .Simple { s: "OK" }
+        },
+        "APPEND" => {
+            if args.len() != 3u64 { return .Err { s: "ERR wrong number of arguments for 'APPEND'" } }
+            if wrongtype_if_not(mut st, args[1], "string", t_ms) { return .Err { s: "WRONGTYPE Operation against a key holding the wrong kind of value" } }
+            if !ensure_capacity(mut st, args[1], t_ms) { return .Err { s: "OOM max keys reached" } }
+            let cur = if is_expired(mut st, args[1], t_ms) { "" } else { st.strings.lookup(args[1]) ?? "" }
+            if cur.len() > MAX_VALUE_BYTES || args[2].len() > MAX_VALUE_BYTES - cur.len() {
+                return .Err { s: "ERR value exceeds max size" }
+            }
+            let next = "${cur}${args[2]}"
+            let nlen = next.len().to_i64()
+            st.strings.insert(args[1].clone(), move next)
+            if log_mut { record_aof(mut st, args) }
+            .Int { n: nlen }
+        },
+        "INCR" | "DECR" | "INCRBY" => {
+            let delta: i64 = if cmd == "INCR" {
+                if args.len() != 2u64 { return .Err { s: "ERR wrong number of arguments for 'INCR'" } }
+                1i64
+            } else if cmd == "DECR" {
+                if args.len() != 2u64 { return .Err { s: "ERR wrong number of arguments for 'DECR'" } }
+                -1i64
+            } else {
+                if args.len() != 3u64 { return .Err { s: "ERR wrong number of arguments for 'INCRBY'" } }
+                std.num.parse_i64(args[2]) catch { _ => return .Err { s: "ERR value is not an integer" } }
+            }
+            if wrongtype_if_not(mut st, args[1], "string", t_ms) { return .Err { s: "WRONGTYPE Operation against a key holding the wrong kind of value" } }
+            if !ensure_capacity(mut st, args[1], t_ms) { return .Err { s: "OOM max keys reached" } }
+            let cur = if is_expired(mut st, args[1], t_ms) { 0i64 } else {
+                match st.strings.lookup(args[1]) {
+                    .Some(s) => std.num.parse_i64(s) catch { _ => return .Err { s: "ERR value is not an integer" } },
+                    .None => 0i64,
+                }
+            }
+            let .Some(next) = safe_add_i64(cur, delta) else {
+                return .Err { s: "ERR increment or decrement would overflow" }
+            }
+            st.strings.insert(args[1].clone(), "${next}")
+            if log_mut { record_aof(mut st, args) }
+            .Int { n: next }
+        },
+        "HSET" => {
+            if args.len() < 4u64 || (args.len() - 2u64) % 2u64 != 0u64 {
+                return .Err { s: "ERR wrong number of arguments for 'HSET'" }
+            }
+            if wrongtype_if_not(mut st, args[1], "hash", t_ms) { return .Err { s: "WRONGTYPE Operation against a key holding the wrong kind of value" } }
+            if !ensure_capacity(mut st, args[1], t_ms) { return .Err { s: "OOM max keys reached" } }
+            let h = st.hashes.lookup(args[1]) ?? Map.new<str, str>()
+            let added: i64 = 0i64
+            let i: u64 = 2u64
+            while i < args.len() {
+                if args[i + 1u64].len() > MAX_VALUE_BYTES { return .Err { s: "ERR value exceeds max size" } }
+                if !h.contains(args[i]) {
+                    if h.len() >= MAX_COLLECTION_LEN { return .Err { s: "OOM hash max fields reached" } }
+                    added += 1i64
+                }
+                h.insert(args[i].clone(), args[i + 1u64].clone())
+                i += 2u64
+            }
+            st.hashes.insert(args[1].clone(), move h)
+            if log_mut { record_aof(mut st, args) }
+            .Int { n: added }
+        },
+        "HGET" => {
+            if args.len() != 3u64 { return .Err { s: "ERR wrong number of arguments for 'HGET'" } }
+            if wrongtype_if_not(mut st, args[1], "hash", t_ms) { return .Err { s: "WRONGTYPE Operation against a key holding the wrong kind of value" } }
+            if is_expired(mut st, args[1], t_ms) { return .NullBulk }
+            let .Some(h) = st.hashes.lookup(args[1]) else { return .NullBulk }
+            match h.lookup(args[2]) {
+                .Some(v) => .Bulk { s: move v },
+                .None => .NullBulk,
+            }
+        },
+        "HDEL" => {
+            if args.len() < 3u64 { return .Err { s: "ERR wrong number of arguments for 'HDEL'" } }
+            if wrongtype_if_not(mut st, args[1], "hash", t_ms) { return .Err { s: "WRONGTYPE Operation against a key holding the wrong kind of value" } }
+            if is_expired(mut st, args[1], t_ms) { return .Int { n: 0i64 } }
+            let .Some(h) = st.hashes.lookup(args[1]) else { return .Int { n: 0i64 } }
+            let removed: i64 = 0i64
+            for i: u64 in 2..args.len() {
+                if h.remove(args[i]) is .Some(_) { removed += 1i64 }
+            }
+            if h.len() == 0u64 { let _ = st.hashes.remove(args[1]) } else { st.hashes.insert(args[1].clone(), move h) }
+            if removed > 0i64 && log_mut { record_aof(mut st, args) }
+            .Int { n: removed }
+        },
+        "HLEN" => {
+            if args.len() != 2u64 { return .Err { s: "ERR wrong number of arguments for 'HLEN'" } }
+            if wrongtype_if_not(mut st, args[1], "hash", t_ms) { return .Err { s: "WRONGTYPE Operation against a key holding the wrong kind of value" } }
+            if is_expired(mut st, args[1], t_ms) { return .Int { n: 0i64 } }
+            match st.hashes.lookup(args[1]) {
+                .Some(h) => .Int { n: h.len().to_i64() },
+                .None => .Int { n: 0i64 },
+            }
+        },
+        "HGETALL" => {
+            if args.len() != 2u64 { return .Err { s: "ERR wrong number of arguments for 'HGETALL'" } }
+            if wrongtype_if_not(mut st, args[1], "hash", t_ms) { return .Err { s: "WRONGTYPE Operation against a key holding the wrong kind of value" } }
+            let items = Vec.new<RespVal>()
+            if !is_expired(mut st, args[1], t_ms) {
+                if st.hashes.lookup(args[1]) is .Some(h) {
+                    let ks = h.keys()
+                    for i: u64 in 0..ks.len() {
+                        items.push(.Bulk { s: ks[i].clone() })
+                        items.push(.Bulk { s: h.lookup(ks[i]) ?? "" })
+                    }
+                }
+            }
+            .Array { items: move items }
+        },
+        "LPUSH" | "RPUSH" => {
+            if args.len() < 3u64 { return .Err { s: "ERR wrong number of arguments" } }
+            if wrongtype_if_not(mut st, args[1], "list", t_ms) { return .Err { s: "WRONGTYPE Operation against a key holding the wrong kind of value" } }
+            if !ensure_capacity(mut st, args[1], t_ms) { return .Err { s: "OOM max keys reached" } }
+            let lst = if is_expired(mut st, args[1], t_ms) { Vec.new<str>() } else { st.lists.lookup(args[1]) ?? Vec.new<str>() }
+            let adding = args.len() - 2u64
+            if lst.len() > MAX_COLLECTION_LEN || adding > MAX_COLLECTION_LEN - lst.len() {
+                return .Err { s: "OOM list max length reached" }
+            }
+            for i: u64 in 2..args.len() {
+                if args[i].len() > MAX_VALUE_BYTES { return .Err { s: "ERR value exceeds max size" } }
+            }
+            if cmd == "LPUSH" {
+                let next = Vec.with_capacity<str>(lst.len() + adding)
+                let i = args.len()
+                while i > 2u64 {
+                    i -= 1u64
+                    next.push(args[i].clone())
+                }
+                for j: u64 in 0..lst.len() { next.push(lst[j].clone()) }
+                lst = move next
+            } else {
+                for i: u64 in 2..args.len() { lst.push(args[i].clone()) }
+            }
+            let n = lst.len().to_i64()
+            st.lists.insert(args[1].clone(), move lst)
+            if log_mut { record_aof(mut st, args) }
+            .Int { n: n }
+        },
+        "LPOP" | "RPOP" => {
+            if args.len() != 2u64 { return .Err { s: "ERR wrong number of arguments" } }
+            if wrongtype_if_not(mut st, args[1], "list", t_ms) { return .Err { s: "WRONGTYPE Operation against a key holding the wrong kind of value" } }
+            if is_expired(mut st, args[1], t_ms) { return .NullBulk }
+            let .Some(lst) = st.lists.lookup(args[1]) else { return .NullBulk }
+            if lst.is_empty() { return .NullBulk }
+            let popped = if cmd == "LPOP" {
+                let first = lst[0].clone()
+                let next = Vec.new<str>()
+                for j: u64 in 1..lst.len() { next.push(lst[j].clone()) }
+                lst = move next
+                first
+            } else {
+                let last = lst[lst.len() - 1u64].clone()
+                let next = Vec.new<str>()
+                for j: u64 in 0..lst.len() - 1u64 { next.push(lst[j].clone()) }
+                lst = move next
+                last
+            }
+            if lst.is_empty() { let _ = st.lists.remove(args[1]) } else { st.lists.insert(args[1].clone(), move lst) }
+            if log_mut { record_aof(mut st, args) }
+            .Bulk { s: move popped }
+        },
+        "LLEN" => {
+            if args.len() != 2u64 { return .Err { s: "ERR wrong number of arguments for 'LLEN'" } }
+            if wrongtype_if_not(mut st, args[1], "list", t_ms) { return .Err { s: "WRONGTYPE Operation against a key holding the wrong kind of value" } }
+            if is_expired(mut st, args[1], t_ms) { return .Int { n: 0i64 } }
+            match st.lists.lookup(args[1]) {
+                .Some(lst) => .Int { n: lst.len().to_i64() },
+                .None => .Int { n: 0i64 },
+            }
+        },
+        "LRANGE" => {
+            if args.len() != 4u64 { return .Err { s: "ERR wrong number of arguments for 'LRANGE'" } }
+            if wrongtype_if_not(mut st, args[1], "list", t_ms) { return .Err { s: "WRONGTYPE Operation against a key holding the wrong kind of value" } }
+            let items = Vec.new<RespVal>()
+            if is_expired(mut st, args[1], t_ms) { return .Array { items: move items } }
+            let .Some(lst) = st.lists.lookup(args[1]) else { return .Array { items: move items } }
+            let len = lst.len().to_i64()
+            let s = std.num.parse_i64(args[2]) catch { _ => return .Err { s: "ERR invalid start" } }
+            let e = std.num.parse_i64(args[3]) catch { _ => return .Err { s: "ERR invalid stop" } }
+            if s < 0i64 { s = if -s > len { 0i64 } else { len + s } }
+            if e < 0i64 { e = if -e > len { -1i64 } else { len + e } }
+            if s < 0i64 { s = 0i64 }
+            if e >= len { e = len - 1i64 }
+            let idx = s
+            while idx <= e && idx < len {
+                items.push(.Bulk { s: lst[idx.to_u64()].clone() })
+                idx += 1i64
+            }
+            .Array { items: move items }
+        },
+        "SADD" => {
+            if args.len() < 3u64 { return .Err { s: "ERR wrong number of arguments for 'SADD'" } }
+            if wrongtype_if_not(mut st, args[1], "set", t_ms) { return .Err { s: "WRONGTYPE Operation against a key holding the wrong kind of value" } }
+            if !ensure_capacity(mut st, args[1], t_ms) { return .Err { s: "OOM max keys reached" } }
+            let s = if is_expired(mut st, args[1], t_ms) { Vec.new<str>() } else { st.sets.lookup(args[1]) ?? Vec.new<str>() }
+            let added: i64 = 0i64
+            for i: u64 in 2..args.len() {
+                if args[i].len() > MAX_VALUE_BYTES { return .Err { s: "ERR value exceeds max size" } }
+                let found = false
+                for j: u64 in 0..s.len() { if s[j] == args[i] { found = true; break } }
+                if !found {
+                    if s.len() >= MAX_COLLECTION_LEN { return .Err { s: "OOM set max cardinality reached" } }
+                    s.push(args[i].clone()); added += 1i64
+                }
+            }
+            st.sets.insert(args[1].clone(), move s)
+            if added > 0i64 && log_mut { record_aof(mut st, args) }
+            .Int { n: added }
+        },
+        "SREM" => {
+            if args.len() < 3u64 { return .Err { s: "ERR wrong number of arguments for 'SREM'" } }
+            if wrongtype_if_not(mut st, args[1], "set", t_ms) { return .Err { s: "WRONGTYPE Operation against a key holding the wrong kind of value" } }
+            if is_expired(mut st, args[1], t_ms) { return .Int { n: 0i64 } }
+            let .Some(s) = st.sets.lookup(args[1]) else { return .Int { n: 0i64 } }
+            let next = Vec.new<str>()
+            let rem: i64 = 0i64
+            for j: u64 in 0..s.len() {
+                let drop_it = false
+                for i: u64 in 2..args.len() { if s[j] == args[i] { drop_it = true; break } }
+                if drop_it { rem += 1i64 } else { next.push(s[j].clone()) }
+            }
+            if next.is_empty() { let _ = st.sets.remove(args[1]) } else { st.sets.insert(args[1].clone(), move next) }
+            if rem > 0i64 && log_mut { record_aof(mut st, args) }
+            .Int { n: rem }
+        },
+        "SISMEMBER" => {
+            if args.len() != 3u64 { return .Err { s: "ERR wrong number of arguments for 'SISMEMBER'" } }
+            if wrongtype_if_not(mut st, args[1], "set", t_ms) { return .Err { s: "WRONGTYPE Operation against a key holding the wrong kind of value" } }
+            if is_expired(mut st, args[1], t_ms) { return .Int { n: 0i64 } }
+            let .Some(s) = st.sets.lookup(args[1]) else { return .Int { n: 0i64 } }
+            for j: u64 in 0..s.len() { if s[j] == args[2] { return .Int { n: 1i64 } } }
+            .Int { n: 0i64 }
+        },
+        "SCARD" => {
+            if args.len() != 2u64 { return .Err { s: "ERR wrong number of arguments for 'SCARD'" } }
+            if wrongtype_if_not(mut st, args[1], "set", t_ms) { return .Err { s: "WRONGTYPE Operation against a key holding the wrong kind of value" } }
+            if is_expired(mut st, args[1], t_ms) { return .Int { n: 0i64 } }
+            match st.sets.lookup(args[1]) { .Some(s) => .Int { n: s.len().to_i64() }, .None => .Int { n: 0i64 } }
+        },
+        "SMEMBERS" => {
+            if args.len() != 2u64 { return .Err { s: "ERR wrong number of arguments for 'SMEMBERS'" } }
+            if wrongtype_if_not(mut st, args[1], "set", t_ms) { return .Err { s: "WRONGTYPE Operation against a key holding the wrong kind of value" } }
+            let items = Vec.new<RespVal>()
+            if !is_expired(mut st, args[1], t_ms) {
+                if st.sets.lookup(args[1]) is .Some(s) {
+                    for j: u64 in 0..s.len() { items.push(.Bulk { s: s[j].clone() }) }
+                }
+            }
+            .Array { items: move items }
+        },
+        "ZADD" => {
+            if args.len() < 4u64 || (args.len() - 2u64) % 2u64 != 0u64 {
+                return .Err { s: "ERR wrong number of arguments for 'ZADD'" }
+            }
+            if wrongtype_if_not(mut st, args[1], "zset", t_ms) { return .Err { s: "WRONGTYPE Operation against a key holding the wrong kind of value" } }
+            if !ensure_capacity(mut st, args[1], t_ms) { return .Err { s: "OOM max keys reached" } }
+            let zs = if is_expired(mut st, args[1], t_ms) { Vec.new<ZEntry>() } else { st.zsets.lookup(args[1]) ?? Vec.new<ZEntry>() }
+            let added: i64 = 0i64
+            let i: u64 = 2u64
+            while i < args.len() {
+                let sc = std.num.parse_i64(args[i]) catch { _ => return .Err { s: "ERR score is not an integer" } }
+                let mem = args[i + 1u64]
+                if mem.len() > MAX_VALUE_BYTES { return .Err { s: "ERR value exceeds max size" } }
+                let updated = false
+                for j: u64 in 0..zs.len() {
+                    if zs[j].member == mem { zs[j].score = sc; updated = true; break }
+                }
+                if !updated {
+                    if zs.len() >= MAX_COLLECTION_LEN { return .Err { s: "OOM zset max cardinality reached" } }
+                    zs.push(ZEntry { member: mem.clone(), score: sc }); added += 1i64
+                }
+                i += 2u64
+            }
+            sort_zset(mut zs)
+            st.zsets.insert(args[1].clone(), move zs)
+            if log_mut { record_aof(mut st, args) }
+            .Int { n: added }
+        },
+        "ZSCORE" => {
+            if args.len() != 3u64 { return .Err { s: "ERR wrong number of arguments for 'ZSCORE'" } }
+            if wrongtype_if_not(mut st, args[1], "zset", t_ms) { return .Err { s: "WRONGTYPE Operation against a key holding the wrong kind of value" } }
+            if is_expired(mut st, args[1], t_ms) { return .NullBulk }
+            let .Some(zs) = st.zsets.lookup(args[1]) else { return .NullBulk }
+            for j: u64 in 0..zs.len() { if zs[j].member == args[2] { return .Bulk { s: "${zs[j].score}" } } }
+            .NullBulk
+        },
+        "ZREM" => {
+            if args.len() < 3u64 { return .Err { s: "ERR wrong number of arguments for 'ZREM'" } }
+            if wrongtype_if_not(mut st, args[1], "zset", t_ms) { return .Err { s: "WRONGTYPE Operation against a key holding the wrong kind of value" } }
+            if is_expired(mut st, args[1], t_ms) { return .Int { n: 0i64 } }
+            let .Some(zs) = st.zsets.lookup(args[1]) else { return .Int { n: 0i64 } }
+            let next = Vec.new<ZEntry>()
+            let rem: i64 = 0i64
+            for j: u64 in 0..zs.len() {
+                let drop_it = false
+                for i: u64 in 2..args.len() { if zs[j].member == args[i] { drop_it = true; break } }
+                if drop_it { rem += 1i64 } else { next.push(zs[j].clone()) }
+            }
+            if next.is_empty() { let _ = st.zsets.remove(args[1]) } else { st.zsets.insert(args[1].clone(), move next) }
+            if rem > 0i64 && log_mut { record_aof(mut st, args) }
+            .Int { n: rem }
+        },
+        "ZCARD" => {
+            if args.len() != 2u64 { return .Err { s: "ERR wrong number of arguments for 'ZCARD'" } }
+            if wrongtype_if_not(mut st, args[1], "zset", t_ms) { return .Err { s: "WRONGTYPE Operation against a key holding the wrong kind of value" } }
+            if is_expired(mut st, args[1], t_ms) { return .Int { n: 0i64 } }
+            match st.zsets.lookup(args[1]) { .Some(zs) => .Int { n: zs.len().to_i64() }, .None => .Int { n: 0i64 } }
+        },
+        "ZRANGE" => {
+            if args.len() < 4u64 { return .Err { s: "ERR wrong number of arguments for 'ZRANGE'" } }
+            if wrongtype_if_not(mut st, args[1], "zset", t_ms) { return .Err { s: "WRONGTYPE Operation against a key holding the wrong kind of value" } }
+            let items = Vec.new<RespVal>()
+            if is_expired(mut st, args[1], t_ms) { return .Array { items: move items } }
+            let .Some(zs) = st.zsets.lookup(args[1]) else { return .Array { items: move items } }
+            let with_scores = args.len() >= 5u64 && std.text.ascii_upper_str(args[4]) == "WITHSCORES"
+            let len = zs.len().to_i64()
+            let s = std.num.parse_i64(args[2]) catch { _ => return .Err { s: "ERR invalid start" } }
+            let e = std.num.parse_i64(args[3]) catch { _ => return .Err { s: "ERR invalid stop" } }
+            if s < 0i64 { s = if -s > len { 0i64 } else { len + s } }
+            if e < 0i64 { e = if -e > len { -1i64 } else { len + e } }
+            if s < 0i64 { s = 0i64 }
+            if e >= len { e = len - 1i64 }
+            let idx = s
+            while idx <= e && idx < len {
+                items.push(.Bulk { s: zs[idx.to_u64()].member.clone() })
+                if with_scores { items.push(.Bulk { s: "${zs[idx.to_u64()].score}" }) }
+                idx += 1i64
+            }
+            .Array { items: move items }
+        },
+        _ => {
+            let safe_cmd = if cmd.len() > 32u64 { cmd[0..32u64].clone() } else { cmd }
+            .Err { s: "ERR unknown command '${safe_cmd}'" }
+        },
+    }
+}
+
+pub fn RedisStore.exec(mut st: RedisStore, args: [str]) -> RespVal needs { std.sys.Clock } {
+    st.exec_at(args, now_ms(), true)
+}
+
+pub fn RedisStore.export_aof(st: RedisStore) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for i: u64 in 0..st.aof_log.len() {
+        encode_command(st.aof_log[i].view_of(), mut out)
+    }
+    out.view_of().to_vec()
+}
+
+pub fn RedisStore.replay_aof(mut st: RedisStore, buf: [u8]) -> u64 needs { std.sys.Clock } {
+    let off: u64 = 0u64
+    let count: u64 = 0u64
+    let t = now_ms()
+    while off < buf.len() {
+        match parse_resp(buf[off..buf.len()]) {
+            .Ok { val, consumed } => {
+                if resp_to_args(val) is .Some(args) {
+                    let _ = st.exec_at(args.view_of(), t, false)
+                    count += 1u64
+                }
+                off += consumed
+            },
+            _ => break,
+        }
+    }
+    count
+}

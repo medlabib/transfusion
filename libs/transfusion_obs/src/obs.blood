@@ -1,0 +1,160 @@
+/// Structured JSON logging (with secret redaction), Prometheus metrics exposition,
+/// and pagination envelope helpers for Blood backends.
+namespace transfusion_obs
+
+@derive(Eq, Show)
+pub enum LogLevel {
+    Debug
+    Info
+    Warn
+    Error
+}
+
+pub fn level_str(l: LogLevel) -> str {
+    match l {
+        .Debug => "debug",
+        .Info => "info",
+        .Warn => "warn",
+        .Error => "error",
+    }
+}
+
+fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    std.json.push_str_with(mut out, s, std.json.PutStrOptions { escape_del: false, escape_non_ascii: false })
+}
+
+fn is_secret_log_key(k: str) -> bool {
+    let low = std.text.ascii_lower_str(k.trim())
+    if low == "password" || low == "passwd" || low == "secret" || low == "token" || low == "csrf_token"
+        || low == "authorization" || low == "cookie" || low == "set-cookie" || low == "api_key"
+        || low == "x-api-key" || low == "x-csrf-token" || low == "private_key" || low == "encryption_key"
+        || low == "jwt_secret" || low == "access_token" || low == "refresh_token" || low == "id_token"
+        || low == "dracula_api_key" || low == "dracula_jwt_secret" || low == "dracula_encryption_key"
+        || low == "dracula_redis_password" || low == "dracula_session" || low == "password_hash"
+        || low == "database_url" || low == "redis_url" || low == "client_secret"
+        || low == "totp_secret" || low == "recovery_code" {
+        return true
+    }
+    low.ends_with("_secret") || low.ends_with("_token") || low.ends_with("_password") || low.ends_with("_key")
+}
+
+fn escape_prom_label(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let b: [u8] = s
+    for i: u64 in 0..b.len() {
+        let c = b[i]
+        if c == '\\' { out.push_str("\\\\") }
+        else if c == '"' { out.push_str("\\\"") }
+        else if c == '\n' { out.push_str("\\n") }
+        else if c == '\r' { out.push_byte(' ') }
+        else { out.push_byte(c) }
+    }
+    out.to_str() ?? ""
+}
+
+pub fn format_log_json(level: LogLevel, request_id: str, msg: str, fields: [(str, str)], unix_s: i64) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"ts\":")
+    out.push_i64(unix_s)
+    out.push_str(",\"level\":")
+    push_json_str(mut out, level_str(level))
+    if !request_id.is_empty() {
+        out.push_str(",\"request_id\":")
+        push_json_str(mut out, request_id)
+    }
+    out.push_str(",\"msg\":")
+    push_json_str(mut out, msg)
+    for i: u64 in 0..fields.len() {
+        let fk = fields[i].0
+        if fk == "ts" || fk == "level" || fk == "msg" || fk == "request_id" { continue }
+        out.push_str(",")
+        push_json_str(mut out, fk)
+        out.push_str(":")
+        if is_secret_log_key(fk) {
+            out.push_str("\"[REDACTED]\"")
+        } else {
+            push_json_str(mut out, fields[i].1)
+        }
+    }
+    out.push_str("}")
+    out.to_str() ?? "{}"
+}
+
+pub fn log_event(level: LogLevel, request_id: str, msg: str, fields: [(str, str)]) needs { std.sys.Clock, std.sys.Stdio } {
+    let ts = std.sys.Clock.wall().ns / 1_000_000_000i64
+    std.sys.Stdio.eprintln(format_log_json(level, request_id, msg, fields, ts))
+}
+
+/// In-process Prometheus metrics registry (zero mutexes under single-threaded Poll reactor).
+pub struct Metrics {
+    pub requests_total: u64 = 0u64
+    pub status_2xx: u64 = 0u64
+    pub status_3xx: u64 = 0u64
+    pub status_4xx: u64 = 0u64
+    pub status_5xx: u64 = 0u64
+    pub rate_limited_total: u64 = 0u64
+    pub cache_hits: u64 = 0u64
+    pub cache_misses: u64 = 0u64
+    pub active_conns: u64 = 0u64
+    pub lat_sum_us: u64 = 0u64
+    pub lat_le_1ms: u64 = 0u64
+    pub lat_le_5ms: u64 = 0u64
+    pub lat_le_25ms: u64 = 0u64
+    pub lat_le_100ms: u64 = 0u64
+}
+
+pub fn Metrics.new() -> Metrics {
+    Metrics {}
+}
+
+pub fn Metrics.observe_request(mut m: Metrics, status: u16, latency_us: u64) {
+    m.requests_total += 1u64
+    if status >= 200u16 && status < 300u16 { m.status_2xx += 1u64 }
+    else if status >= 300u16 && status < 400u16 { m.status_3xx += 1u64 }
+    else if status >= 400u16 && status < 500u16 { m.status_4xx += 1u64 }
+    else if status >= 500u16 { m.status_5xx += 1u64 }
+    if status == 429u16 { m.rate_limited_total += 1u64 }
+    m.lat_sum_us += latency_us
+    if latency_us <= 1000u64 { m.lat_le_1ms += 1u64 }
+    if latency_us <= 5000u64 { m.lat_le_5ms += 1u64 }
+    if latency_us <= 25000u64 { m.lat_le_25ms += 1u64 }
+    if latency_us <= 100000u64 { m.lat_le_100ms += 1u64 }
+}
+
+pub fn Metrics.render_prometheus(m: Metrics, service: str) -> str {
+    let svc = escape_prom_label(service)
+    let out = std.bytes.Bytes.new()
+    out.push_str("# HELP http_requests_total Total HTTP requests handled.\n# TYPE http_requests_total counter\n")
+    out.push_str("http_requests_total{service=\"${svc}\"} ${m.requests_total}\n")
+    out.push_str("# HELP http_responses_total HTTP responses by status class.\n# TYPE http_responses_total counter\n")
+    out.push_str("http_responses_total{service=\"${svc}\",class=\"2xx\"} ${m.status_2xx}\n")
+    out.push_str("http_responses_total{service=\"${svc}\",class=\"3xx\"} ${m.status_3xx}\n")
+    out.push_str("http_responses_total{service=\"${svc}\",class=\"4xx\"} ${m.status_4xx}\n")
+    out.push_str("http_responses_total{service=\"${svc}\",class=\"5xx\"} ${m.status_5xx}\n")
+    out.push_str("# HELP rate_limited_total Requests rejected with HTTP 429.\n# TYPE rate_limited_total counter\n")
+    out.push_str("rate_limited_total{service=\"${svc}\"} ${m.rate_limited_total}\n")
+    out.push_str("# HELP cache_lookups_total Query cache hits and misses.\n# TYPE cache_lookups_total counter\n")
+    out.push_str("cache_lookups_total{service=\"${svc}\",result=\"hit\"} ${m.cache_hits}\n")
+    out.push_str("cache_lookups_total{service=\"${svc}\",result=\"miss\"} ${m.cache_misses}\n")
+    out.push_str("# HELP active_connections Current open TCP connections.\n# TYPE active_connections gauge\n")
+    out.push_str("active_connections{service=\"${svc}\"} ${m.active_conns}\n")
+    out.push_str("# HELP http_request_duration_microseconds Request latency histogram.\n# TYPE http_request_duration_microseconds histogram\n")
+    out.push_str("http_request_duration_microseconds_bucket{service=\"${svc}\",le=\"1000\"} ${m.lat_le_1ms}\n")
+    out.push_str("http_request_duration_microseconds_bucket{service=\"${svc}\",le=\"5000\"} ${m.lat_le_5ms}\n")
+    out.push_str("http_request_duration_microseconds_bucket{service=\"${svc}\",le=\"25000\"} ${m.lat_le_25ms}\n")
+    out.push_str("http_request_duration_microseconds_bucket{service=\"${svc}\",le=\"100000\"} ${m.lat_le_100ms}\n")
+    out.push_str("http_request_duration_microseconds_bucket{service=\"${svc}\",le=\"+Inf\"} ${m.requests_total}\n")
+    out.push_str("http_request_duration_microseconds_sum{service=\"${svc}\"} ${m.lat_sum_us}\n")
+    out.push_str("http_request_duration_microseconds_count{service=\"${svc}\"} ${m.requests_total}\n")
+    out.to_str() ?? ""
+}
+
+pub fn page_envelope(items_json: str, total: i64, limit: u64, offset: u64) -> str {
+    let has_more = if total <= 0i64 {
+        false
+    } else {
+        let t = total.to_u64()
+        offset < t && limit < (t - offset)
+    }
+    "{\"items\":${items_json},\"total\":${total},\"limit\":${limit},\"offset\":${offset},\"has_more\":${if has_more { "true" } else { "false" }}}"
+}

@@ -152,7 +152,7 @@ fn run_mcp_stdio(mut db: bsqlite.Database) needs { std.sys.Fs, std.sys.Clock, st
 }
 
 fn usage() -> str {
-    "dracula ${VERSION} — agent-first batteries-included backend in Blood\n\nCommands:\n  serve [--host H] [--port P] [--db PATH] [--dev] [--tls-cert CERT --tls-key KEY]\n  migrate [--db PATH]\n  check [--db PATH]\n  createsuperuser --username U [--password P] [--role admin|user|agent] [--db PATH]\n  jobs list|run [--db PATH]\n  routes\n  mcp --stdio [--db PATH]\n  doctor\n"
+    "dracula ${VERSION} (Transfusion) — agent-first batteries-included backend in Blood\n\nCommands:\n  serve [--host H] [--port P] [--db PATH] [--dev] [--tls-cert CERT --tls-key KEY]\n  redis-serve [--host H] [--port P]\n  migrate [--db PATH]\n  check [--db PATH]\n  createsuperuser --username U [--password P] [--role admin|user|agent] [--db PATH]\n  jobs list|run [--db PATH]\n  routes\n  mcp --stdio [--db PATH]\n  doctor\n"
 }
 
 fn fail_exit(msg: str) needs { std.sys.Stdio, std.sys.Process } {
@@ -190,6 +190,37 @@ pub fn main() {
             "routes" => {
                 let _ = try std.sys.Stdio.write_out(routes_table())
             },
+            "redis-serve" => {
+                let addr = parse_ipv4(cfg.host) catch {
+                    _ => {
+                        fail_exit("invalid IPv4 host '${cfg.host}'")
+                        return
+                    },
+                }
+                let rport = if cfg.port == 8000u16 { 6379u16 } else { cfg.port }
+                let rpass = cfg.redis_password.clone()
+                if rpass.is_empty() && cfg.host != "127.0.0.1" && cfg.host != "localhost" {
+                    fail_exit("DRACULA_REDIS_PASSWORD is required when binding redis-serve to non-loopback host ${cfg.host}")
+                    return
+                }
+                if rpass.is_empty() {
+                    std.sys.Stdio.eprintln("warning: DRACULA_REDIS_PASSWORD not set; redis-serve running without AUTH on loopback")
+                }
+                let listener = match (try http.listen_on(addr, rport)) {
+                    .Ok(fd) => fd,
+                    .Err(_) => {
+                        fail_exit("failed to bind RESP2 server on ${cfg.host}:${rport}")
+                        return
+                    },
+                }
+                defer std.sys.Net.close_quiet(move listener)
+                let actual_port = std.sys.Net.local_port(listener) catch { _ => rport }
+                let store = transfusion_redis.RedisStore.new(10000u64)
+                std.sys.Stdio.eprintln("transfusion_redis ${VERSION} listening on redis://${cfg.host}:${actual_port} (auth=${if rpass.is_empty() { "off" } else { "on" }})")
+                if (try transfusion_redis.serve_redis(listener, mut store, rpass)) is .Err(_) {
+                    fail_exit("RESP2 server failed")
+                }
+            },
             "doctor" => {
                 let db_status = match (try open_db(cfg.db_path)) {
                     .Ok(db) => {
@@ -205,9 +236,9 @@ pub fn main() {
                     "not configured"
                 }
                 let redis_status = if !cfg.redis_url.is_empty() {
-                    "configured (driver compile-verified; runtime uses in-process cache)"
+                    "configured (embedded RESP2 via 'dracula redis-serve'; external driver compile-verified)"
                 } else {
-                    "not configured"
+                    "embedded RESP2 available ('dracula redis-serve')"
                 }
                 let auth_mode = if !cfg.require_auth {
                     "disabled (--dev)"
@@ -221,13 +252,17 @@ pub fn main() {
                 } else {
                     "disabled"
                 }
-                println_out("dracula:     ${VERSION}")
+                println_out("dracula:     ${VERSION} (transfusion)")
                 println_out("host:        ${cfg.host}:${cfg.port}")
                 println_out("db:          ${cfg.db_path} -> ${db_status}")
                 println_out("postgres:    ${pg_status}")
                 println_out("redis:       ${redis_status}")
                 println_out("auth:        ${auth_mode}")
+                println_out("jwt:         ${if cfg.jwt_secret.len() >= 32u64 { "enabled (HS256)" } else { "disabled" }}")
+                println_out("encryption:  ${if cfg.encryption_key.len() == 64u64 { "enabled (AES-256-GCM)" } else { "disabled" }}")
+                println_out("metrics:     ${if cfg.public_metrics { "public /metrics" } else { "auth-gated /metrics" }}")
                 println_out("tls:         ${tls_mode}")
+                println_out("libraries:   transfusion_schema, transfusion_crypto, transfusion_security, transfusion_redis, transfusion_obs")
                 println_out("query_spec:  ports/query_spec (ported via medlabib/bloodanything)")
             },
             "migrate" => {

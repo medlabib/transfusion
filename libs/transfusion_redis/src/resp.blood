@@ -1,0 +1,182 @@
+/// Bounded streaming RESP2 wire protocol codec for transfusion_redis.
+namespace transfusion_redis
+
+pub const MAX_RESP_BULK: u64 = 1_048_576u64
+pub const MAX_RESP_ARRAY: u64 = 1024u64
+pub const MAX_RESP_DEPTH: u64 = 8u64
+
+pub enum RespVal {
+    Simple { s: str }
+    Err { s: str }
+    Int { n: i64 }
+    Bulk { s: str }
+    NullBulk
+    Array { items: Vec<RespVal> }
+    NullArray
+}
+
+pub enum ParseOutcome {
+    Ok { val: RespVal, consumed: u64 }
+    NeedMore
+    Invalid { msg: str }
+}
+
+fn find_crlf(buf: [u8], from: u64) -> Option<u64> {
+    if buf.len() < 2u64 || from >= buf.len() - 1u64 { return .None }
+    let i = from
+    while i < buf.len() - 1u64 {
+        if buf[i] == '\r' && buf[i + 1u64] == '\n' { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+fn slice_str(buf: [u8], a: u64, b: u64) -> Option<str> {
+    if b > buf.len() || a > b { return .None }
+    match (try std.text.from_utf8_slice(buf[a..b])) {
+        .Ok(s) => .Some(move s),
+        .Err(_) => .None,
+    }
+}
+
+pub const MAX_RESP_TOTAL_NODES: u64 = 4096u64
+
+fn parse_resp_at(buf: [u8], off: u64, depth: u64, mut nodes_left: u64) -> ParseOutcome {
+    if depth > MAX_RESP_DEPTH { return .Invalid { msg: "ERR max RESP nesting exceeded" } }
+    if nodes_left == 0u64 { return .Invalid { msg: "ERR max RESP node count exceeded" } }
+    nodes_left -= 1u64
+    if off >= buf.len() { return .NeedMore }
+    let prefix = buf[off]
+    if prefix == '+' || prefix == '-' {
+        let .Some(end) = find_crlf(buf, off + 1u64) else { return .NeedMore }
+        let .Some(s) = slice_str(buf, off + 1u64, end) else { return .Invalid { msg: "ERR invalid utf-8" } }
+        let v = if prefix == '+' { RespVal.Simple { s: move s } } else { RespVal.Err { s: move s } }
+        return .Ok { val: move v, consumed: (end + 2u64) - off }
+    }
+    if prefix == ':' {
+        let .Some(end) = find_crlf(buf, off + 1u64) else { return .NeedMore }
+        let .Some(s) = slice_str(buf, off + 1u64, end) else { return .Invalid { msg: "ERR invalid int" } }
+        let n = std.num.parse_i64(s) catch { _ => return .Invalid { msg: "ERR invalid integer" } }
+        return .Ok { val: .Int { n: n }, consumed: (end + 2u64) - off }
+    }
+    if prefix == '$' {
+        let .Some(end) = find_crlf(buf, off + 1u64) else { return .NeedMore }
+        let .Some(len_s) = slice_str(buf, off + 1u64, end) else { return .Invalid { msg: "ERR invalid bulk len" } }
+        let n = std.num.parse_i64(len_s) catch { _ => return .Invalid { msg: "ERR invalid bulk len" } }
+        if n == -1i64 { return .Ok { val: .NullBulk, consumed: (end + 2u64) - off } }
+        if n < 0i64 || n.to_u64() > MAX_RESP_BULK { return .Invalid { msg: "ERR bulk string out of bounds" } }
+        let blen = n.to_u64()
+        let start = end + 2u64
+        if buf.len() < start + blen + 2u64 { return .NeedMore }
+        if buf[start + blen] != '\r' || buf[start + blen + 1u64] != '\n' {
+            return .Invalid { msg: "ERR missing bulk CRLF" }
+        }
+        let .Some(s) = slice_str(buf, start, start + blen) else { return .Invalid { msg: "ERR invalid bulk utf-8" } }
+        return .Ok { val: .Bulk { s: move s }, consumed: (start + blen + 2u64) - off }
+    }
+    if prefix == '*' {
+        let .Some(end) = find_crlf(buf, off + 1u64) else { return .NeedMore }
+        let .Some(len_s) = slice_str(buf, off + 1u64, end) else { return .Invalid { msg: "ERR invalid array len" } }
+        let n = std.num.parse_i64(len_s) catch { _ => return .Invalid { msg: "ERR invalid array len" } }
+        if n == -1i64 { return .Ok { val: .NullArray, consumed: (end + 2u64) - off } }
+        if n < 0i64 || n.to_u64() > MAX_RESP_ARRAY { return .Invalid { msg: "ERR array length out of bounds" } }
+        let count = n.to_u64()
+        let cur = end + 2u64
+        let items = Vec.new<RespVal>()
+        for _i: u64 in 0..count {
+            match parse_resp_at(buf, cur, depth + 1u64, mut nodes_left) {
+                .Ok { val, consumed } => {
+                    items.push(move val)
+                    cur += consumed
+                },
+                .NeedMore => return .NeedMore,
+                .Invalid { msg } => return .Invalid { msg: msg },
+            }
+        }
+        return .Ok { val: .Array { items: move items }, consumed: cur - off }
+    }
+    .Invalid { msg: "ERR unsupported RESP2 prefix" }
+}
+
+pub fn parse_resp(buf: [u8]) -> ParseOutcome {
+    let budget = MAX_RESP_TOTAL_NODES
+    parse_resp_at(buf, 0u64, 0u64, mut budget)
+}
+
+fn push_sanitized_line(mut out: std.bytes.Bytes, s: str) {
+    let b: [u8] = s
+    for i: u64 in 0..b.len() {
+        let c = b[i]
+        if c == '\r' || c == '\n' { out.push_byte(' ') } else { out.push_byte(c) }
+    }
+}
+
+pub fn encode_resp(val: RespVal, mut out: std.bytes.Bytes) {
+    match val {
+        .Simple { s } => {
+            out.push_byte('+')
+            push_sanitized_line(mut out, s)
+            out.push_str("\r\n")
+        },
+        .Err { s } => {
+            out.push_byte('-')
+            push_sanitized_line(mut out, s)
+            out.push_str("\r\n")
+        },
+        .Int { n } => {
+            out.push_byte(':')
+            out.push_i64(n)
+            out.push_str("\r\n")
+        },
+        .NullBulk => out.push_str("$-1\r\n"),
+        .NullArray => out.push_str("*-1\r\n"),
+        .Bulk { s } => {
+            let b: [u8] = s
+            out.push_byte('$')
+            out.push_u64(b.len())
+            out.push_str("\r\n")
+            out.push_bytes(b)
+            out.push_str("\r\n")
+        },
+        .Array { items } => {
+            out.push_byte('*')
+            out.push_u64(items.len())
+            out.push_str("\r\n")
+            for i: u64 in 0..items.len() {
+                encode_resp(items[i], mut out)
+            }
+        },
+    }
+}
+
+pub fn encode_command(args: [str], mut out: std.bytes.Bytes) {
+    out.push_byte('*')
+    out.push_u64(args.len())
+    out.push_str("\r\n")
+    for i: u64 in 0..args.len() {
+        let b: [u8] = args[i]
+        out.push_byte('$')
+        out.push_u64(b.len())
+        out.push_str("\r\n")
+        out.push_bytes(b)
+        out.push_str("\r\n")
+    }
+}
+
+pub fn resp_to_args(val: RespVal) -> Option<Vec<str>> {
+    match val {
+        .Array { items } => {
+            if items.is_empty() { return .None }
+            let out = Vec.new<str>()
+            for i: u64 in 0..items.len() {
+                match items[i] {
+                    .Bulk { s } => out.push(s.clone()),
+                    .Simple { s } => out.push(s.clone()),
+                    _ => return .None,
+                }
+            }
+            .Some(move out)
+        },
+        _ => .None,
+    }
+}

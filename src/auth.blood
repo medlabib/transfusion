@@ -8,6 +8,8 @@ pub struct AuthResult {
     pub is_session: bool
     pub csrf_token: str
     pub session_hash: str
+    pub jwt_jti: str = ""
+    pub jwt_exp: i64 = 0i64
 }
 
 pub fn check_bearer(cfg: DraculaConfig, auth_header: Option<str>) -> AuthResult {
@@ -40,7 +42,7 @@ pub fn check_bearer(cfg: DraculaConfig, auth_header: Option<str>) -> AuthResult 
 
 pub fn is_public_path(path: str) -> bool {
     match path {
-        "/health" | "/ready" | "/.well-known/agent.json" | "/openapi.json" | "/api/v1/auth/login" | "/admin/login" => true,
+        "/health" | "/ready" | "/.well-known/agent.json" | "/openapi.json" | "/api/v1/schemas" | "/api/v1/auth/login" | "/api/v1/auth/token" | "/admin/login" => true,
         _ => false,
     }
 }

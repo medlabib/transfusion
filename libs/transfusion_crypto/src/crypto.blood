@@ -1,0 +1,301 @@
+/// Authenticated encryption envelopes (AES-256-GCM & ChaCha20-Poly1305), keyring rotation,
+/// HKDF-SHA256 subkey derivation, blind indexing, expiring tokens, and Ed25519 helpers.
+/// All primitives come directly from Blood's std.crypto (no custom crypto algorithms).
+namespace transfusion_crypto
+
+@derive(Eq, Show)
+pub enum AeadAlg {
+    Aes256Gcm
+    ChaCha20Poly1305
+}
+
+@derive(Eq, Show)
+pub enum CryptoError {
+    BadKeyLength
+    KeyNotFound
+    BadEnvelope
+    DecryptFailed
+    SealFailed
+    Expired
+    RngFailed
+    HkdfFailed
+}
+
+pub struct KeyEntry {
+    pub kid: str
+    pub alg: AeadAlg
+    pub key: [u8; 32]
+}
+
+pub struct Keyring {
+    pub active_kid: str
+    pub alg: AeadAlg
+    pub keys: Vec<KeyEntry>
+}
+
+pub fn alg_name(a: AeadAlg) -> str {
+    match a {
+        .Aes256Gcm => "aes256gcm",
+        .ChaCha20Poly1305 => "chacha20poly1305",
+    }
+}
+
+pub fn parse_alg(s: str) -> Option<AeadAlg> {
+    match s {
+        "aes256gcm" => .Some(.Aes256Gcm),
+        "chacha20poly1305" => .Some(.ChaCha20Poly1305),
+        _ => .None,
+    }
+}
+
+fn valid_kid(kid: str) -> bool {
+    !kid.is_empty() && kid.len() <= 64u64 && !kid.contains(":")
+}
+
+pub fn copy_key32(raw: [u8]) -> [u8; 32] fails { CryptoError } {
+    if raw.len() != 32u64 { fail CryptoError.BadKeyLength }
+    let out = [0u8; 32]
+    for i: u64 in 0..32u64 { out[i] = raw[i] }
+    out
+}
+
+pub fn Keyring.from_hex(kid: str, key_hex: str, alg: AeadAlg) -> Keyring fails { CryptoError } {
+    if !valid_kid(kid) { fail CryptoError.BadEnvelope }
+    let raw = std.enc.hex_decode_vec(key_hex.trim()) catch { _ => fail CryptoError.BadKeyLength }
+    let k_res = try copy_key32(raw.view_of())
+    std.crypto.Wipe.wipe_in_place(mut raw)
+    let k = k_res?
+    let keys = Vec.new<KeyEntry>()
+    keys.push(KeyEntry { kid: kid.clone(), alg: alg.clone(), key: k })
+    Keyring { active_kid: kid.clone(), alg: alg.clone(), keys: move keys }
+}
+
+pub fn Keyring.add_key_hex(mut kr: Keyring, kid: str, key_hex: str, make_active: bool) fails { CryptoError } {
+    kr.add_key_hex_alg(kid, key_hex, kr.alg.clone(), make_active)?
+}
+
+pub fn Keyring.add_key_hex_alg(mut kr: Keyring, kid: str, key_hex: str, alg: AeadAlg, make_active: bool) fails { CryptoError } {
+    if !valid_kid(kid) { fail CryptoError.BadEnvelope }
+    for i: u64 in 0..kr.keys.len() {
+        if kr.keys[i].kid == kid { fail CryptoError.BadEnvelope }
+    }
+    let raw = std.enc.hex_decode_vec(key_hex.trim()) catch { _ => fail CryptoError.BadKeyLength }
+    let k_res = try copy_key32(raw.view_of())
+    std.crypto.Wipe.wipe_in_place(mut raw)
+    let k = k_res?
+    kr.keys.push(KeyEntry { kid: kid.clone(), alg: alg.clone(), key: k })
+    if make_active {
+        kr.active_kid = kid.clone()
+        kr.alg = alg.clone()
+    }
+}
+
+pub fn Keyring.wipe(mut kr: Keyring) {
+    for i: u64 in 0..kr.keys.len() {
+        std.mem.volatile_zero(mut kr.keys[i].key)
+    }
+}
+
+fn find_key_entry(kr: Keyring, kid: str) -> Option<(AeadAlg, [u8; 32])> {
+    for i: u64 in 0..kr.keys.len() {
+        if kr.keys[i].kid == kid { return .Some((kr.keys[i].alg.clone(), kr.keys[i].key)) }
+    }
+    .None
+}
+
+fn build_envelope_aad(kid: str, alg: AeadAlg, user_aad: [u8]) -> std.bytes.Bytes {
+    let hdr = "v1:${kid}:${alg_name(alg)}"
+    let hb: [u8] = hdr
+    let out = std.bytes.Bytes.with_capacity(hb.len() + user_aad.len() + 16u64)
+    out.push_u64(hb.len())
+    out.push_byte(':')
+    out.push_bytes(hb)
+    out.push_byte('|')
+    out.push_bytes(user_aad)
+    out
+}
+
+/// Derives a domain-separated subkey using HKDF-SHA256.
+pub fn derive_subkey(master: [u8], salt: [u8], info: [u8], out_len: u64) -> Vec<u8> fails { CryptoError } {
+    let prk = std.crypto.hkdf_sha256_extract(salt, master)
+    let okm_res = try std.crypto.hkdf_sha256_expand(prk[..], info, out_len)
+    std.mem.volatile_zero(mut prk)
+    match okm_res {
+        .Ok(v) => v,
+        .Err(_) => fail CryptoError.HkdfFailed,
+    }
+}
+
+pub fn derive_key32(master: [u8], info: str) -> [u8; 32] fails { CryptoError } {
+    let info_b: [u8] = info
+    let salt_b: [u8] = "transfusion_crypto.v1"
+    let v = derive_subkey(master, salt_b, info_b, 32u64)?
+    let out_res = try copy_key32(v.view_of())
+    std.crypto.Wipe.wipe_in_place(mut v)
+    out_res?
+}
+
+/// Computes a domain-separated HMAC-SHA256 blind index hex digest for exact-match queries.
+pub fn blind_index(key: [u8], value: str) -> str {
+    let vb: [u8] = value
+    let buf = std.bytes.Bytes.with_capacity(vb.len() + 16u64)
+    buf.push_str("blind_index.v1:")
+    buf.push_bytes(vb)
+    let mac = std.crypto.hmac_sha256(key, buf.view_of())
+    std.enc.hex_str(mac[..])
+}
+
+pub fn sign_hmac_b64(key: [u8], data: [u8]) -> str {
+    let mac = std.crypto.hmac_sha256(key, data)
+    std.enc.base64_str(mac[..], .UrlNoPad)
+}
+
+pub fn verify_hmac_b64(key: [u8], data: [u8], sig_b64: str) -> bool {
+    let sb: [u8] = sig_b64.trim()
+    let tag = std.enc.base64_decode_vec(sb, .UrlNoPad) catch { _ => return false }
+    std.crypto.hmac_sha256_verify(key, data, tag.view_of())
+}
+
+pub fn ed25519_sign_b64(seed: [u8; 32], message: [u8]) -> str {
+    let sig = std.crypto.ed25519_sign_bytes(seed, message)
+    std.enc.base64_str(sig[..], .UrlNoPad)
+}
+
+pub fn ed25519_verify_b64(pub_key: [u8; 32], message: [u8], sig_b64: str) -> bool {
+    let sb: [u8] = sig_b64.trim()
+    let sig = std.enc.base64_decode_vec(sb, .UrlNoPad) catch { _ => return false }
+    std.crypto.ed25519_verify_bytes(pub_key, message, sig.view_of()) is .Valid
+}
+
+/// Seals `plaintext` with the active keyring key and header-bound `aad`, returning:
+/// `v1:<kid>:<alg>:<nonce_b64url>:<ciphertext_and_tag_b64url>`.
+pub fn seal_envelope(kr: Keyring, aad: [u8], plaintext: [u8]) -> str needs { std.sys.Random } fails { CryptoError } {
+    let .Some((entry_alg, key)) = find_key_entry(kr, kr.active_kid) else { fail CryptoError.KeyNotFound }
+    let nonce_vec = match (try std.sys.Random.bytes(12u64)) {
+        .Ok(nv) => nv,
+        .Err(_) => { std.mem.volatile_zero(mut key); fail CryptoError.RngFailed },
+    }
+    let nonce = [0u8; 12]
+    for i: u64 in 0..12u64 { nonce[i] = nonce_vec[i] }
+    std.crypto.Wipe.wipe_in_place(mut nonce_vec)
+    let full_aad = build_envelope_aad(kr.active_kid, entry_alg, aad)
+    let sealed = std.bytes.Bytes.with_capacity(plaintext.len() + 16u64)
+    let res = match entry_alg {
+        .Aes256Gcm => match (try std.crypto.aes_gcm_seal(key[..], nonce[..], full_aad.view_of(), plaintext, mut sealed)) {
+            .Ok(_) => true,
+            .Err(_) => false,
+        },
+        .ChaCha20Poly1305 => match (try std.crypto.chacha20_poly1305_seal(key, nonce, full_aad.view_of(), plaintext, mut sealed)) {
+            .Ok(_) => true,
+            .Err(_) => false,
+        },
+    }
+    std.mem.volatile_zero(mut key)
+    if !res { fail CryptoError.SealFailed }
+    let nb64 = std.enc.base64_str(nonce[..], .UrlNoPad)
+    let cb64 = std.enc.base64_str(sealed.view_of(), .UrlNoPad)
+    "v1:${kr.active_kid}:${alg_name(entry_alg)}:${nb64}:${cb64}"
+}
+
+/// Opens a `v1:...` envelope using the key matching `kid`, requiring matching pinned algorithm and header-bound `aad`.
+pub fn open_envelope(kr: Keyring, aad: [u8], envelope: str) -> Vec<u8> fails { CryptoError } {
+    let parts = envelope.split(":")
+    if parts.len() != 5u64 || parts[0] != "v1" || !valid_kid(parts[1]) { fail CryptoError.BadEnvelope }
+    let .Some(alg) = parse_alg(parts[2]) else { fail CryptoError.BadEnvelope }
+    let .Some((entry_alg, key)) = find_key_entry(kr, parts[1]) else { fail CryptoError.KeyNotFound }
+    if entry_alg != alg {
+        std.mem.volatile_zero(mut key)
+        fail CryptoError.BadEnvelope
+    }
+    let nb: [u8] = parts[3]
+    let nonce_vec = match (try std.enc.base64_decode_vec(nb, .UrlNoPad)) {
+        .Ok(nv) => nv,
+        .Err(_) => { std.mem.volatile_zero(mut key); fail CryptoError.BadEnvelope },
+    }
+    if nonce_vec.len() != 12u64 {
+        std.mem.volatile_zero(mut key)
+        fail CryptoError.BadEnvelope
+    }
+    let nonce = [0u8; 12]
+    for i: u64 in 0..12u64 { nonce[i] = nonce_vec[i] }
+    let cb: [u8] = parts[4]
+    let ct = match (try std.enc.base64_decode_vec(cb, .UrlNoPad)) {
+        .Ok(cv) => cv,
+        .Err(_) => { std.mem.volatile_zero(mut key); fail CryptoError.BadEnvelope },
+    }
+    let full_aad = build_envelope_aad(parts[1], alg, aad)
+    let plain = std.bytes.Bytes.with_capacity(ct.len())
+    let ok = match alg {
+        .Aes256Gcm => match (try std.crypto.aes_gcm_open(key[..], nonce[..], full_aad.view_of(), ct.view_of(), mut plain)) {
+            .Ok(_) => true,
+            .Err(_) => false,
+        },
+        .ChaCha20Poly1305 => match (try std.crypto.chacha20_poly1305_open(key, nonce, full_aad.view_of(), ct.view_of(), mut plain)) {
+            .Ok(_) => true,
+            .Err(_) => false,
+        },
+    }
+    std.mem.volatile_zero(mut key)
+    if !ok {
+        std.crypto.Wipe.wipe_in_place(mut plain)
+        fail CryptoError.DecryptFailed
+    }
+    let out = plain.view_of().to_vec()
+    std.crypto.Wipe.wipe_in_place(mut plain)
+    out
+}
+
+/// Transparent DB field helper: stores `enc:v1:...` and refuses unencrypted/unknown prefixes.
+pub fn seal_field(kr: Keyring, aad_label: str, plaintext: str) -> str needs { std.sys.Random } fails { CryptoError } {
+    if plaintext.is_empty() { return "" }
+    let aad: [u8] = aad_label
+    let pb: [u8] = plaintext
+    "enc:${seal_envelope(kr, aad, pb)?}"
+}
+
+pub fn open_field(kr: Keyring, aad_label: str, stored: str) -> str fails { CryptoError } {
+    if stored.is_empty() { return "" }
+    if !stored.starts_with("enc:v1:") { fail CryptoError.BadEnvelope }
+    let aad: [u8] = aad_label
+    let raw = open_envelope(kr, aad, stored[4..stored.len()].clone())?
+    let res = try std.text.from_utf8_slice(raw.view_of())
+    std.crypto.Wipe.wipe_in_place(mut raw)
+    match res {
+        .Ok(s) => s,
+        .Err(_) => fail CryptoError.BadEnvelope,
+    }
+}
+
+/// Fernet-style expiring encrypted token binding `exp_unix_s` into the encrypted payload.
+pub fn seal_token(kr: Keyring, purpose: str, payload: str, ttl_s: i64) -> str needs { std.sys.Random, std.sys.Clock } fails { CryptoError } {
+    let now = std.sys.Clock.wall().ns / 1_000_000_000i64
+    let max_i = 9223372036854775807i64
+    let min_i = -9223372036854775807i64
+    let exp = if ttl_s > 0i64 && now > max_i - ttl_s {
+        fail CryptoError.BadEnvelope
+    } else if ttl_s < 0i64 && now < min_i - ttl_s {
+        fail CryptoError.BadEnvelope
+    } else {
+        now + ttl_s
+    }
+    let framed = "${exp}|${payload}"
+    let aad: [u8] = purpose
+    let fb: [u8] = framed
+    seal_envelope(kr, aad, fb)?
+}
+
+pub fn open_token(kr: Keyring, purpose: str, token: str) -> str needs { std.sys.Clock } fails { CryptoError } {
+    let aad: [u8] = purpose
+    let raw = open_envelope(kr, aad, token)?
+    let text_res = try std.text.from_utf8_slice(raw.view_of())
+    std.crypto.Wipe.wipe_in_place(mut raw)
+    let text = match text_res {
+        .Ok(s) => s,
+        .Err(_) => fail CryptoError.BadEnvelope,
+    }
+    let sep = text.find("|") catch { _ => fail CryptoError.BadEnvelope }
+    let exp = std.num.parse_i64(text[0..sep].clone()) catch { _ => fail CryptoError.BadEnvelope }
+    let now = std.sys.Clock.wall().ns / 1_000_000_000i64
+    if exp <= now { fail CryptoError.Expired }
+    text[sep + 1u64..text.len()].clone()
+}

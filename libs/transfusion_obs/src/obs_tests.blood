@@ -1,0 +1,29 @@
+namespace transfusion_obs
+
+test "structured JSON log redaction, Prometheus exposition, and pagination envelope" {
+    let line = format_log_json(.Info, "req_1", "login", [("user", "vlad"), ("password", "hunter2"), ("Authorization", "Bearer tok")], 1700000000i64)
+    assert line.contains("\"level\":\"info\"") && line.contains("\"user\":\"vlad\"")
+    assert !line.contains("hunter2") && !line.contains("Bearer tok") && line.contains("[REDACTED]")
+
+    let m = Metrics.new()
+    m.observe_request(200u16, 400u64)
+    m.observe_request(429u16, 200u64)
+    m.observe_request(500u16, 12000u64)
+    m.cache_hits = 5u64
+    m.cache_misses = 2u64
+    let prom = m.render_prometheus("dracula")
+    assert prom.contains("http_requests_total{service=\"dracula\"} 3")
+    assert prom.contains("rate_limited_total{service=\"dracula\"} 1")
+    assert prom.contains("http_responses_total{service=\"dracula\",class=\"5xx\"} 1")
+    assert prom.contains("cache_lookups_total{service=\"dracula\",result=\"hit\"} 5")
+
+    let page = page_envelope("[1,2]", 5i64, 2u64, 0u64)
+    assert page.contains("\"has_more\":true")
+    let ovf = page_envelope("[]", 10i64, 9223372036854775807u64, 9223372036854775807u64)
+    assert ovf.contains("\"has_more\":false")
+
+    let inj = m.render_prometheus("a\"\nb")
+    assert inj.contains("service=\"a\\\"\\nb\"")
+    assert inj.contains("# TYPE http_responses_total counter")
+    assert prom.contains("class=\"3xx\"")
+}

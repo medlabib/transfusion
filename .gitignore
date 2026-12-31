@@ -23,3 +23,10 @@ ports/query_spec/blood/*/.ba_build_cache*
 *.key
 *.crt
 *.p12
+.env.*
+*.aof
+*.rdb
+*.der
+*.pfx
+*.jks
+*.pkcs8

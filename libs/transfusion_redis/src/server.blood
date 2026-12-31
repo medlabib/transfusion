@@ -1,0 +1,208 @@
+/// Non-blocking std.sys.Poll RESP2 TCP server backed by RedisStore.
+namespace transfusion_redis
+
+const REDIS_MAX_CONNS: u64 = 64u64
+const REDIS_IDLE_NS: u64 = 60_000_000_000u64
+const REDIS_CMD_TIMEOUT_NS: u64 = 15_000_000_000u64
+const REDIS_LISTENER_TOKEN: u64 = 0u64
+const REDIS_LINUX_EINTR: i32 = 4i32
+
+linear struct RedisSlot {
+    id: u64
+    fd: std.os.Fd
+    rx: std.bytes.Bytes
+    tx: std.bytes.Bytes
+    sent: u64
+    deadline_ns: u64
+    reading_cmd: bool
+    close_after_tx: bool
+}
+
+fn is_eintr_r(e: std.sys.IoError) -> bool {
+    match e.kind {
+        .Other { code } => code == REDIS_LINUX_EINTR,
+        _ => false,
+    }
+}
+
+fn is_retryable_io(e: std.sys.IoError) -> bool {
+    (e.kind is .WouldBlock) || is_eintr_r(e)
+}
+
+fn sync_redis_listener_arm(mut poller: std.sys.Poller, lfd: std.os.BorrowedFd, active: u64, mut armed: bool) needs { std.sys.Poll } {
+    if active >= REDIS_MAX_CONNS && armed {
+        if (try std.sys.Poll.deregister_fd(mut poller, lfd)) is .Ok(_) { armed = false }
+    } else if active < REDIS_MAX_CONNS && !armed {
+        if (try std.sys.Poll.register_fd(mut poller, lfd, std.sys.Token { raw: REDIS_LISTENER_TOKEN }, std.sys.Interest.of(.Readable))) is .Ok(_) { armed = true }
+    }
+}
+
+fn close_rslot(move s: RedisSlot, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    let _ = try std.sys.Poll.deregister_fd(mut poller, s.fd.borrow())
+    let RedisSlot { id: _, fd, rx: _, tx: _, sent: _, deadline_ns: _, reading_cmd: _, close_after_tx: _ } = s
+    std.sys.Net.close_quiet(move fd)
+}
+
+fn flush_rslot(mut s: RedisSlot, now_ns: u64) -> bool needs { std.sys.Net } {
+    while s.sent < s.tx.len() {
+        match (try std.sys.Net.send_from(s.fd, s.tx, s.sent)) {
+            .Ok(0u64) => return false,
+            .Ok(n) => s.sent += n,
+            .Err(e) => if is_retryable_io(e) { return true } else { return false },
+        }
+    }
+    s.tx.clear()
+    s.sent = 0u64
+    if s.close_after_tx { return false }
+    s.reading_cmd = false
+    s.deadline_ns = now_ns + REDIS_IDLE_NS
+    true
+}
+
+pub fn serve_redis(listener: std.os.Fd, mut store: RedisStore, require_pass: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(listener, true)?
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: REDIS_LISTENER_TOKEN }, std.sys.Interest.of(.Readable))?
+    let listener_armed = true
+    let slots = Vec.new_linear<RedisSlot>()
+    let authed = Map.new<u64, bool>()
+    let events = Vec.with_capacity<std.sys.PollEvent>(64u64)
+    let next_id: u64 = 1u64
+    while true {
+        events.clear()
+        match (try std.sys.Poll.wait(mut poller, mut events, .Some(1_000_000_000u64))) {
+            .Ok(_) => {},
+            .Err(e) => if is_eintr_r(e) { continue } else {
+                Vec.drain_with(move slots) { move s => close_rslot(move s, mut poller) }
+                fail e
+            },
+        }
+        let now_ns = std.sys.Clock.now()
+        for i: u64 in 0..events.len() {
+            if events[i].token.raw == REDIS_LISTENER_TOKEN {
+                while slots.len() < REDIS_MAX_CONNS {
+                    match (try std.sys.Net.accept_nonblocking(listener)) {
+                        .Ok(conn) => {
+                            if (try std.sys.Net.set_nonblocking(conn, true)) is .Err(_) {
+                                std.sys.Net.close_quiet(move conn); continue
+                            }
+                            let id = next_id
+                            next_id += 1u64
+                            if (try std.sys.Poll.register_fd(mut poller, conn.borrow(), std.sys.Token { raw: id }, std.sys.Interest.of(.Readable))) is .Err(_) {
+                                std.sys.Net.close_quiet(move conn); continue
+                            }
+                            authed.insert(id, require_pass.is_empty())
+                            slots.push_linear(RedisSlot {
+                                id: id, fd: move conn,
+                                rx: std.bytes.Bytes.with_capacity(4096u64),
+                                tx: std.bytes.Bytes.with_capacity(4096u64),
+                                sent: 0u64, deadline_ns: now_ns + REDIS_IDLE_NS,
+                                reading_cmd: false, close_after_tx: false,
+                            })
+                        },
+                        .Err(_) => break,
+                    }
+                }
+            }
+        }
+        let kept = Vec.new_linear<RedisSlot>()
+        while !slots.is_empty() {
+            let s = slots.pop_linear() catch { _ => break }
+            let hit = false
+            let err = false
+            for i: u64 in 0..events.len() {
+                if events[i].token.raw == s.id {
+                    hit = true
+                    err = events[i].error || (events[i].hangup && !events[i].readable)
+                    break
+                }
+            }
+            if err || now_ns >= s.deadline_ns {
+                let _ = authed.remove(s.id)
+                close_rslot(move s, mut poller)
+                continue
+            }
+            let alive = true
+            let should_step = hit || (s.sent >= s.tx.len() && !s.rx.is_empty() && !s.close_after_tx)
+            if should_step {
+                if s.sent < s.tx.len() { alive = flush_rslot(mut s, now_ns) }
+                if alive && s.sent >= s.tx.len() && !s.close_after_tx {
+                    if hit {
+                        match (try std.sys.Net.recv_upto(s.fd, mut s.rx, 8192u64)) {
+                            .Ok(0u64) => { alive = false },
+                            .Ok(_) => {
+                                if !s.reading_cmd {
+                                    s.reading_cmd = true
+                                    s.deadline_ns = now_ns + REDIS_CMD_TIMEOUT_NS
+                                }
+                            },
+                            .Err(e) => if !is_retryable_io(e) { alive = false },
+                        }
+                    }
+                    if s.rx.len() > MAX_RESP_BULK + 4096u64 { alive = false }
+                    while alive && s.sent >= s.tx.len() {
+                        match parse_resp(s.rx.view_of()) {
+                            .Ok { val, consumed } => {
+                                if consumed == s.rx.len() {
+                                    s.rx.clear()
+                                } else {
+                                    let rest = s.rx.view_of()[consumed..s.rx.len()].to_vec()
+                                    s.rx.clear()
+                                    s.rx.push_bytes(rest.view_of())
+                                }
+                                let reply = match resp_to_args(val) {
+                                    .Some(args) => {
+                                        let cmd = std.text.ascii_upper_str(args[0])
+                                        if cmd == "AUTH" {
+                                            let ok = if args.len() == 2u64 && !require_pass.is_empty() {
+                                                let ab: [u8] = args[1]
+                                                let pb: [u8] = require_pass
+                                                std.crypto.ct_eq(ab, pb)
+                                            } else { false }
+                                            if ok { authed.insert(s.id, true); RespVal.Simple { s: "OK" } }
+                                            else { RespVal.Err { s: "WRONGPASS invalid password" } }
+                                        } else if cmd == "QUIT" {
+                                            s.close_after_tx = true
+                                            s.deadline_ns = now_ns + REDIS_CMD_TIMEOUT_NS
+                                            RespVal.Simple { s: "OK" }
+                                        } else if !(authed.lookup(s.id) ?? false) {
+                                            RespVal.Err { s: "NOAUTH Authentication required" }
+                                        } else {
+                                            // Disable unbounded in-memory AOF recording in the TCP server.
+                                            store.exec_at(args.view_of(), now_ms(), false)
+                                        }
+                                    },
+                                    .None => RespVal.Err { s: "ERR expected array of bulk strings" },
+                                }
+                                encode_resp(reply, mut s.tx)
+                                alive = flush_rslot(mut s, now_ns)
+                                if s.close_after_tx { break }
+                            },
+                            .NeedMore => break,
+                            .Invalid { msg } => {
+                                encode_resp(.Err { s: msg }, mut s.tx)
+                                s.close_after_tx = true
+                                s.deadline_ns = now_ns + REDIS_CMD_TIMEOUT_NS
+                                alive = flush_rslot(mut s, now_ns)
+                                break
+                            },
+                        }
+                    }
+                }
+                if alive {
+                    let interest = if s.sent < s.tx.len() { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
+                    let _ = try std.sys.Poll.modify_fd(mut poller, s.fd.borrow(), std.sys.Token { raw: s.id }, interest)
+                }
+            }
+            if alive { kept.push_linear(move s) } else {
+                let _ = authed.remove(s.id)
+                close_rslot(move s, mut poller)
+            }
+        }
+        Vec.drain_with(move slots) { move s => close_rslot(move s, mut poller) }
+        slots = move kept
+        sync_redis_listener_arm(mut poller, listener.borrow(), slots.len(), mut listener_armed)
+    }
+    Vec.drain_with(move slots) { move s => close_rslot(move s, mut poller) }
+}

@@ -106,7 +106,7 @@ fn find_header_end_from(buf: [u8], from: u64) -> Option<u64> {
 }
 
 fn is_would_block(err: std.sys.IoError) -> bool {
-    err.kind is .WouldBlock
+    (err.kind is .WouldBlock) || is_eintr(err)
 }
 
 fn step_slot_tx(mut s: ConnSlot, now_ns: u64) -> bool needs { std.sys.Net } {
@@ -141,7 +141,7 @@ fn queue_err(mut s: ConnSlot, status: u16, code: str, msg: str, hint: str, date:
     s.deadline_ns = now_ns + CONN_TIMEOUT_NS
 }
 
-fn process_slot_rx(mut s: ConnSlot, mut app: DraculaApp, max_body: u64, limits: http.ConnLimits, date: [u8], now_ns: u64) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+fn process_slot_rx(mut s: ConnSlot, mut app: DraculaApp, max_body: u64, limits: http.ConnLimits, date: [u8], now_ns: u64) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     loop {
         if s.has_tx { return true }
         let head_end = match find_header_end_from(s.rx.view_of(), s.scan_from) {
@@ -232,7 +232,7 @@ fn tick_scheduler(mut app: DraculaApp, now_ns: u64) needs { std.sys.Fs, std.sys.
 
 /// Non-blocking std.sys.Poll server supporting up to 64 concurrent keep-alive sockets,
 /// absolute per-phase deadlines, peer-IP rate limiting, listener backpressure, and job ticking.
-pub fn serve_dracula(listener: std.os.Fd, mut app: DraculaApp, max_body: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } fails { std.sys.IoError } {
+pub fn serve_dracula(listener: std.os.Fd, mut app: DraculaApp, max_body: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc } fails { std.sys.IoError } {
     let safe_max_body = if max_body > std.u32.MAX.to_u64() { std.u32.MAX.to_u64() } else { max_body }
     let limits = http.ConnLimits { max_head: MAX_HEAD_BYTES, max_headers: 64u64, max_body: safe_max_body }
     std.sys.Net.set_nonblocking(listener, true)?
@@ -334,6 +334,7 @@ pub fn serve_dracula(listener: std.os.Fd, mut app: DraculaApp, max_body: u64) ne
         }
         Vec.drain_with(move slots) { move s => close_slot(move s, mut poller) }
         slots = move kept
+        app.metrics.active_conns = slots.len()
         sync_listener_arm(mut poller, listener.borrow(), slots.len(), mut listener_armed)
     }
     Vec.drain_with(move slots) { move s => close_slot(move s, mut poller) }
@@ -451,7 +452,7 @@ fn process_tls_slot(
     date: [u8],
     now_ns: u64,
     mut poller: std.sys.Poller,
-) -> Option<TlsConnSlot> needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+) -> Option<TlsConnSlot> needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     let TlsConnSlot { id, fd, peer_key, rx_enc, tx_enc, sent, plain, tx_plain, scan_from, state, deadline_ns, reading_req, close_after_tx, has_tx } = s
     let cur_state = move state
 
@@ -763,7 +764,7 @@ fn process_tls_slot(
 
 /// Non-blocking opt-in TLS 1.3 server using std.sys.Poll and Blood's pkg/tls
 /// (unaudited; recommended for local dev/testing only).
-pub fn serve_dracula_tls(listener: std.os.Fd, mut app: DraculaApp, cert_path: str, key_path: str, max_body: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } fails { std.sys.IoError, tls.ServerConfigError } {
+pub fn serve_dracula_tls(listener: std.os.Fd, mut app: DraculaApp, cert_path: str, key_path: str, max_body: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc } fails { std.sys.IoError, tls.ServerConfigError } {
     let chain_pem = std.sys.Fs.read(cert_path)?
     let key_pem = std.sys.Fs.read(key_path)?
     let ident_res = try tls.ServerIdentity.from_pem(chain_pem.view_of(), key_pem.view_of(), [])
@@ -888,6 +889,7 @@ pub fn serve_dracula_tls(listener: std.os.Fd, mut app: DraculaApp, cert_path: st
         }
         Vec.drain_with(move slots) { move s => close_tls_slot(move s, mut poller) }
         slots = move kept
+        app.metrics.active_conns = slots.len()
         sync_listener_arm(mut poller, listener.borrow(), slots.len(), mut listener_armed)
     }
     Vec.drain_with(move slots) { move s => close_tls_slot(move s, mut poller) }

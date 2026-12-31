@@ -1,73 +1,71 @@
 # Architecture
 
-Dracula keeps runtime state linearly owned by `DraculaApp` (`db`, `cfg`, `seq`, `limiter`, `query_cache`, `last_tick_ns`). There are no global mutable singletons and no mutexes.
+Transfusion is organized as a Blood workspace (`workspace.blood`: `members = [".", "libs/*"]`) containing five reusable backend libraries and the Dracula framework binary. Dracula keeps runtime state linearly owned by `DraculaApp` (`db`, `cfg`, `seq`, `limiter`, `query_cache`, `metrics`, `last_tick_ns`) with no global mutable singletons and no mutexes.
 
 ```mermaid
 flowchart LR
-    C["HTTP/1.1, TLS 1.3, or MCP stdio"] --> H["http_app.blood (Poll) / main.blood"]
-    H --> R["router_dispatch.blood (rate limit, auth, CSRF, cache)"]
+    C["HTTP/1.1, TLS 1.3, RESP2, or MCP stdio"] --> H["http_app.blood / transfusion_redis server.blood"]
+    H --> R["router_dispatch.blood (rate limit, auth, CORS, cache, metrics)"]
+    R --> W["transfusion_wire.blood (schema, HKDF crypto, JWT, CORS)"]
+    W --> L1["transfusion_schema"]
+    W --> L2["transfusion_crypto"]
+    W --> L3["transfusion_security"]
+    R --> L4["transfusion_obs"]
+    H --> L5["transfusion_redis"]
     R --> A["admin_ui.blood (escaped HTML)"]
     R --> M["mcp_rpc.blood (11 JSON-RPC tools)"]
     R --> P["projects.blood / models.blood / jobs.blood"]
-    M --> P
-    A --> P
-    P --> O["orm.blood (ModelDef, QuerySet)"]
-    O --> Q["query_parser.blood (blood-anything port)"]
-    O --> D["db.blood (bsqlite, migrations v3, audit, idempotency)"]
-    D --> DR["db_drivers.blood (sqlite default; pg/redis adapters)"]
+    P --> O["orm.blood + query_parser.blood + db.blood (bsqlite v4)"]
 ```
 
-## Module layout
+## Workspace layout
+
+### Libraries (`libs/`)
+
+| Package | Files | Notes |
+| --- | --- | --- |
+| `transfusion_schema` | `src/schema.blood`, `src/schema_tests.blood` | Zero capabilities. Declarative validation/coercion, top-level JSON object key scanner enforcing `forbid_extra`, strict slug/email/URL/UUID checks, and Draft 2020-12 JSON Schema export. |
+| `transfusion_crypto` | `src/crypto.blood`, `src/crypto_tests.blood` | Wraps `std.crypto` AES-256-GCM, ChaCha20-Poly1305, HKDF-SHA256, HMAC-SHA256, and Ed25519. Stores `alg` per `KeyEntry`, rejects duplicate or `:`-containing `kid`, binds length-prefixed `v1:<kid>:<alg>|` into AEAD AAD, wipes keys/PRKs/plaintexts on error and return paths, and fails closed in `open_field`. |
+| `transfusion_security` | `src/security.blood`, `src/security_tests.blood` | JWT (`HS256`/`EdDSA`, strict alg allowlist, strict claim type checks, overflow-safe `exp`/`nbf`/`iat`), RFC 4226/6238 HOTP/TOTP with clamped skew and `verify_totp_step`, percent-encoded `otpauth_uri`, 80-bit recovery codes, API keys, multi-`v1` webhook verification, CORS policy (no `*` with credentials, CR/LF check), safe relative redirects, HSTS helper, and unified secret redaction. |
+| `transfusion_redis` | `src/resp.blood`, `src/store.blood`, `src/server.blood`, `src/redis_tests.blood` | Streaming RESP2 parser with depth (`8`), array (`1024`), bulk (`1 MiB`), and total node (`4096`) caps plus CRLF line sanitization on encode. Store enforces `WRONGTYPE`, safe `i64` arithmetic on `EXPIRE`/`SET EX`/`PX`/`INCR*`, value/collection/AOF caps, single-allocation `LPUSH`, and `MSET` pre-check. `serve_redis` runs on `std.sys.Poll` with `AUTH`, listener disarm/re-arm at 64 conns, `EINTR` retries, 15s command deadline, and per-command response flushing (AOF recording off in TCP server). |
+| `transfusion_obs` | `src/obs.blood`, `src/obs_tests.blood` | Redacted JSON log formatter (skips reserved key collisions), mutex-free Prometheus registry (`2xx`/`3xx`/`4xx`/`5xx`, `# HELP`/`# TYPE`, label escaping), and overflow-safe pagination envelope. |
+
+### Dracula framework (`src/`)
 
 | File | Responsibility |
 | --- | --- |
-| `src/main.blood` | CLI (`serve`, `migrate`, `check`, `createsuperuser`, `jobs list\|run`, `routes`, `mcp --stdio`, `doctor`), warnings for Postgres fallback / non-loopback `--dev` / insecure cookies, per-variant TLS config error reporting, byte-buffered UTF-8-safe stdio loop (1 MiB cap). |
-| `src/config.blood` | Loads defaults, `dracula.toml`, `.env` (including verbatim `DRACULA_*` keys), and `DRACULA_*` env vars. Fails startup on invalid ports or booleans. |
-| `src/orm.blood` | Declarative `ModelDef` / `FieldDef` DDL generator and parameterized `QuerySet` (`filter`, `exclude`, `order_by`, `limit`, `offset`, `apply_spec`, `all`, `count`, `exists`, `delete_all`) with escaped `LIKE` patterns and built-in models (`projects`, `items`, `dracula_users`, `dracula_sessions`, `dracula_jobs`). |
-| `src/db.blood` | `bsqlite` open with random `SipKey`, WAL mode, `foreign_keys=ON`, transactional `v1..v3` migrations, allowlisted `table_has_column`/`count_table`, audit log, lookup-time TTL check in `lookup_idempotency`, and pruning helpers. |
-| `src/db_drivers.blood` | URL scheme detection (`sqlite://`, `postgres://`, `postgresql://`), compile-verified `probe_postgres` (`pg`) and `probe_redis` (`redis`). |
-| `src/users.blood` | `std.crypto.argon2id` hashing (`8192 KiB`, 2 iters, 1 lane, 1024-byte cap), dummy hash verification for missing/inactive accounts, transactional `set_user_active` revoking sessions, SHA-256-hashed DB sessions joined against live `dracula_users`. |
-| `src/auth.blood` | Constant-time Bearer check (`std.crypto.ct_eq`, role `agent`), public route allowlist. |
-| `src/csrf.blood` | CSPRNG hex tokens, cookie parser, form-urlencoded decoder, lowercase fail-closed `Origin`/`Referer` vs `Host` check (stopping at `/`, `?`, `#`), `__Host-` + `Secure` cookie naming when `cookie_secure = true`, and logout clearing for both cookies. |
-| `src/errors.blood` | Fixed error envelope (`code`, `message`, `hint`, `retryable`, `request_id`), JSON quoting, HTTP response writers, security headers (`nosniff`, `DENY`, `same-origin`, CSP with `form-action 'self'; base-uri 'none'`). |
-| `src/projects.blood` | `projects` CRUD and shared atomic `run_resource_tx` helper (mutation + audit + `2xx`-only `body_hash` idempotency in `transaction_immediate()`). |
-| `src/models.blood` | `items` CRUD on `orm.blood` `QuerySet` with `project_id` foreign key and `notes` cap (16 KiB). |
-| `src/jobs.blood` | `schedule.CronSchedule` validation, transactional default job seeding, atomic job claiming in `transaction_immediate()`, bounded exponential backoff retries. |
-| `src/admin_ui.blood` | Server-rendered HTML pages (`login`, dashboard, `projects`, `items`, `jobs`, `audit`, `users` with Activate/Deactivate toggle) using `html.escape_text` and `html.escape_attr`. |
-| `src/router_dispatch.blood` | `DraculaApp` container, `Rate.per_minute` rate limiting before auth/body reads (failing closed on `KeyLimitReached`), RBAC (`admin`, `agent`, `user`), CSRF enforcement, `Content-Type` validation, LRU/TTL query cache with mutation-only MCP invalidation, REST + Admin + MCP routing. |
-| `src/http_app.blood` | Non-blocking `std.sys.Poll` reactors for HTTP/1.1 (`serve_dracula`) and opt-in TLS 1.3 (`serve_dracula_tls`) with `std.os.peer_addr` IP keying, absolute 15s request/handshake/write deadlines, 60s idle deadline after response flush, listener disarm/re-arm at `MAX_CONNS = 64`, `EINTR` handling, monotonic 5s job ticking, coalesced `rx_enc` draining, header/body caps, and PEM/seed wiping. |
-| `src/mcp_rpc.blood` | Stateless JSON-RPC 2.0 dispatcher (11 tools, 3 resources) enforcing RBAC, config-driven idempotency TTL, audit logging on job tools, and returning `(Option<str>, mutated)`. |
-| `src/manifest.blood` | `/.well-known/agent.json`, OpenAPI 3.1 (`bearerAuth` + `sessionCookie`), and CLI route table. |
-| `src/query_parser.blood` | Byte-for-byte copy of `ports/query_spec/blood/query_spec_py_parse_query_spec/port.blood`. |
-| `src/query_verify_tests.blood` | Finite-state `verify.spec` model check for `query_parser.blood` invariants. |
-| `src/dracula_tests.blood` | Unit and `MemFs` integration tests for auth, CSRF/`__Host-` cookies, Origin edge cases, ORM DDL/QuerySet/FK, LIKE escaping, XSS escaping, TTL lookup expiry, Argon2id/sessions/deactivation, jobs/pruning, and MCP RBAC. |
+| `src/main.blood` | CLI (`serve`, `redis-serve`, `migrate`, `check`, `createsuperuser`, `jobs list\|run`, `routes`, `mcp --stdio`, `doctor`), config warnings, non-loopback `redis-serve` password enforcement, TLS config error reporting, and UTF-8-safe stdio loop (1 MiB cap). |
+| `src/config.blood` | Loads defaults, `dracula.toml`, `.env`, and `DRACULA_*` env vars (including `REDIS_PASSWORD`). Fails startup on invalid ports, booleans, non-hex/wrong-length `ENCRYPTION_KEY`, or short `JWT_SECRET`. `DraculaConfig` does not derive `Show`. |
+| `src/transfusion_wire.blood` | Integration glue: aligned `Project`/`Item`/`Login` schemas (`trim: false` on password), HKDF subkey derivation (`dracula.api.crypto.v1`) for `/api/v1/crypto/*`, HS256 JWT issuance (random 16-byte `jti`) and verification against `dracula_revoked_jtis` and live `dracula_users`, and CORS header builder. |
+| `src/orm.blood` | Declarative `ModelDef` DDL generator and parameterized `QuerySet` with escaped `LIKE` patterns. |
+| `src/db.blood` | `bsqlite` open (WAL, `foreign_keys=ON`, random `SipKey`), transactional `v1..v4` migrations (`004_revoked_jtis`), audit log, idempotency store, session/JTI pruning, `revoke_jti`, and `is_jti_revoked`. |
+| `src/db_drivers.blood` | URL scheme detection and compile-verified `probe_postgres` / `probe_redis` adapters. |
+| `src/users.blood` | Argon2id hashing (`8192 KiB`, 2 iters, 1 lane, 1024-byte cap), dummy hash verification, transactional `set_user_active` revoking sessions, SHA-256-hashed sessions joined against live `dracula_users`. |
+| `src/auth.blood` | `AuthResult` (including `jwt_jti`/`jwt_exp`), constant-time Bearer API key check, public route allowlist. |
+| `src/csrf.blood` | CSPRNG hex tokens, cookie parser, form decoder, `Origin`/`Referer` vs lowercase `Host` checks, `__Host-` + `Secure` cookies, logout clearing. |
+| `src/errors.blood` | Fixed error envelope (`code`, `message`, `hint`, `retryable`, `request_id`), JSON quoting, response writers, security headers (CSP, `nosniff`, `DENY`, `same-origin`). |
+| `src/projects.blood` / `src/models.blood` | `projects` (slug delegated to `transfusion_schema.is_valid_slug`) and `items` CRUD with atomic audit + `2xx`-only `Idempotency-Key` transactions. |
+| `src/jobs.blood` | `schedule.CronSchedule` validation, transactional default seeding, atomic claiming, exponential backoff retries. |
+| `src/admin_ui.blood` | Escaped server-rendered HTML pages (`login`, dashboard, `projects`, `items`, `jobs`, `audit`, `users`). |
+| `src/router_dispatch.blood` | Rate limiting before auth/body reads, RBAC, CSRF, CORS splicing on `/api/*`, `handle_request` wrapper recording real HTTP status and latency in `h.metrics`, JWT revocation on logout, hardened `/api/v1/crypto/seal\|open` (JSON `Content-Type`, strict `aad`/UTF-8, HKDF subkey, audit rows), LRU/TTL query cache, Admin, and MCP dispatch. |
+| `src/http_app.blood` | Non-blocking `std.sys.Poll` HTTP/1.1 and opt-in TLS 1.3 reactors with `std.os.peer_addr` IP keying, 15s request/handshake/write deadlines, 60s idle deadline, listener disarm/re-arm, `EINTR` retries on poll and socket I/O, monotonic 5s job ticking, and `active_conns` tracking. |
+| `src/mcp_rpc.blood` | Stateless JSON-RPC 2.0 dispatcher (11 tools, 3 resources) with RBAC and mutation-only cache invalidation. |
+| `src/manifest.blood` | `/.well-known/agent.json`, OpenAPI 3.1, and CLI route table. |
+| `src/query_parser.blood` / `src/query_verify_tests.blood` | Byte-for-byte `blood-anything` port of `ports/query_spec/query_spec.py` and finite-state `verify.spec` check. |
+| `src/dracula_tests.blood` | Unit and `MemFs` integration tests (migrations `v4`, ORM, Argon2id, sessions, CSRF, jobs, XSS escaping, MCP RBAC). |
 
-## Why `serve_dracula` instead of `http.serve_handler`
+## Design notes
 
-Blood's `http.Handler.handle` signature has no `needs { std.sys.Fs, std.sys.Clock }` clause, and the compiler rejects providing `std.sys.SystemFs` inside a non-entry function. Calling `http.parse_head` and `http.begin_response` directly from `std.sys.Poll` keeps effects explicit and lets `DraculaApp` hold `bsqlite.Database` linearly without `Shared<Mutex<...>>`.
+- **Why `std.sys.Poll` instead of `http.serve_handler`:** Blood's `http.Handler.handle` omits `needs { std.sys.Fs, std.sys.Clock }`. Running `http.parse_head` and `http.begin_response` directly in `Poll` keeps effects explicit and lets `DraculaApp` own `bsqlite.Database` linearly without locks.
+- **Why `ffi: Ffi {}`:** `std.sys.Net.accept_nonblocking` returns only `std.os.Fd`; `std.os.peer_addr(fd)` (`needs { std.os.Libc }`) provides peer-IP rate-limit keying with zero custom C symbols.
+- **Why `blood-anything`:** `ports/query_spec/query_spec.py` passed `record` (28 cases), `gate --release --verify` (`verify.spec status = proved`), `fuzz --iterations 200 --shrink` (`0` divergences), and `bench` (`8.0 µs` -> `1.0 µs`, `8.00x` speedup). `tests/test_e2e.py` asserts SHA-256 equality with `src/query_parser.blood`.
 
-`serve_dracula_tls` models each TLS connection as a linear `TlsConnSlot` holding `linear enum TlsState { Handshaking, Open, Closing }`, moving `ServerHandshake` and `Session` cleanly across non-blocking poll steps and aborting them deterministically on disconnect, timeout, or error.
+## Audit history (`swarm-orchestrator`)
 
-## Peer-IP rate limiting and `ffi: Ffi {}`
+- **`v0.2.0-alpha` audit:** `CHANGES_REQUIRED` (7 `[HIGH]`, 12 `[MEDIUM]`, 12 `[LOW]`). Fixed peer-IP rate limiting, slowloris deadlines, non-blocking TLS 1.3, `.env` precedence, strict booleans, CSRF/Origin/`__Host-` cookies, joined session lookup, transactional deactivation, dummy Argon2id check, atomic job claiming, CSP, and `.gitignore`.
+- **`v0.3.0-alpha` audit:** `CHANGES_REQUIRED` (8 `[HIGH]`, 14 `[MEDIUM]`, plus `[LOW]` items). All `[HIGH]` and `[MEDIUM]` findings and key `[LOW]` items were fixed before publishing:
+  - **Auth and crypto:** added `dracula_revoked_jtis` migration (`v4`) + logout revocation + live user status/role check in `check_jwt_bearer`; derived HKDF subkey (`dracula.api.crypto.v1`) for `/api/v1/crypto/*` with `Content-Type`, strict `aad`/UTF-8 checks, payload bounds, and audit logs; pinned AEAD `alg` per `KeyEntry`, bound `v1:<kid>:<alg>|` into AAD, rejected duplicate/`:` `kid`, wiped buffers on all error/return paths, failed closed in `open_field`, domain-separated `blind_index`, and disabled password trimming in `login_schema`.
+  - **Security library:** strict JWT claim parsing and overflow-safe `exp`/`nbf`/`iat`; bounded TOTP skew + `verify_totp_step`; percent-encoded `otpauth_uri`; 80-bit recovery codes; empty-secret rejection, duplicate-`t=` rejection, overflow-safe replay window, and multi-`v1` webhook verification; CORS blocking `*` with credentials and CR/LF origins, plus attaching CORS headers to `/api/*` responses; unified secret redaction list in `transfusion_security` and `transfusion_obs`.
+  - **Schema, Redis, observability, and reactor:** enforced `forbid_extra` and tightened slug/email/URL checks in `transfusion_schema` (aligned with `projects.blood`/`models.blood`); sanitized RESP2 CRLF on encode and capped total nested nodes; added `WRONGTYPE`, safe `i64` arithmetic, caps, single-alloc `LPUSH`, `MSET` pre-check, `FLUSHDB` AOF clear, and `PERSIST` AOF logging in `RedisStore`; added listener disarm/re-arm, `EINTR` retries, 15s command deadline, and per-command flushing (AOF off) in `serve_redis`; loaded `DRACULA_REDIS_PASSWORD` from `config.blood` and refused non-loopback binds without it; escaped Prometheus labels, added `3xx` + `# HELP`/`# TYPE`, prevented `page_envelope` overflow, retried `EINTR` in `http_app.blood`, removed `Show` from `DraculaConfig`, validated `ENCRYPTION_KEY`/`JWT_SECRET` at startup, restricted `public_metrics` to `GET`, and expanded `.gitignore` and regression tests.
 
-Blood's `std.sys.Net.accept_nonblocking` returns `std.os.Fd` without the peer address. To prevent rate-limit bypass by reconnecting, `http_app.blood` calls Blood's built-in `std.os.peer_addr(fd)` (`needs { std.os.Libc }`), which requires `ffi: Ffi {}` in `package.blood` with no custom C symbols.
-
-## How `blood-anything` was used
-
-1. Wrote `ports/query_spec/query_spec.py` and `ports/query_spec/test_query_spec.py` (`6/6` passed).
-2. Ran `blood-anything analyze`, `record` (28 cases), and `bridge --target native --verify --refresh-tests`.
-3. Passed `blood-anything gate --release --verify` (`28/28` cases, `verify.spec status = proved`), `fuzz --iterations 200 --shrink` (`0` divergences), and `bench` (`8.00x` speedup: `8.0 µs` -> `1.0 µs`).
-4. Left `blood-anything`'s hash-locked `port_spec_tests.blood` template intact (to avoid `E_HARNESS_TAMPERED`) and placed the real `query_parser.blood` `verify.spec` model check in `src/query_verify_tests.blood`.
-5. Copied `port.blood` to `src/query_parser.blood` because Blood skips `*_spec.blood` files during `blood build`. `tests/test_e2e.py` asserts SHA-256 equality between both files.
-
-## Review and verification loop (`swarm-orchestrator`)
-
-Work followed `Plan -> Distribute -> Implement -> Review/Test -> Ship` from [`medlabib/swarm-orchestrator`](https://github.com/medlabib/swarm-orchestrator). An independent read-only Reviewer/Tester subagent audited v0.2.0-alpha and returned `CHANGES_REQUIRED` with 7 `[HIGH]`, 12 `[MEDIUM]`, and 12 `[LOW]` findings.
-
-Fixes applied before commit:
-- **Rate limiting and slowloris:** switched to `std.os.peer_addr` IP keying, exact `Rate.per_minute`, rate limiting before auth/body reads (failing closed on `KeyLimitReached`), absolute 15s request/handshake/write deadlines without partial-read reset, 60s idle deadline only after response flush, listener disarm/re-arm at `MAX_CONNS`, `EINTR` handling, and monotonic 5s scheduler ticking.
-- **TLS 1.3:** moved `serve_dracula_tls` into `std.sys.Poll`, added `rx_enc` draining after handshake and multi-record reads, capped headers before `\r\n\r\n`, rejected `chunked`/`content_length > max_body` before body buffering, handled `sess.open` errors/alerts, wiped `key_pem` and handshake seeds, and returned per-variant `ServerConfigError` messages.
-- **Config, auth, CSRF, and RBAC:** fixed `.env` `DRACULA_*` precedence and strict boolean parsing, removed static `"fallback"` CSRF token, added `Origin`/`Content-Type` checks on login and admin POSTs, added `__Host-` + `Secure` cookies and full logout cookie clearing, joined live `dracula_users` in `lookup_session`, added dummy Argon2id verification + 1024-byte cap + transactional deactivation + Admin toggle UI, enforced RBAC on API/Admin/MCP routes, tightened CSP, audited login/logout/user/MCP job actions, enforced lookup-time idempotency TTL, made migrations/default jobs/job claiming transactional, allowlisted `table_has_column`, and fixed `dry_run` cache bypass + mutation-only MCP cache invalidation.
-- **Test and hygiene updates:** added `*.pem`/`*.key`/`*.crt`/`*.p12` to `.gitignore`, isolated E2E env vars from host `DRACULA_*`, fixed `.env` precedence test, and added live tests for reconnect-proof `429`, RBAC `403`, admin user deactivation, login CSRF/`415`, `__Host-` + `Secure` TLS cookies, TLS POST + `413`, and valid admin form CSRF submission.
-
-Remaining deferred items (also noted in `README.md`): PostgreSQL/Redis live runtime wiring, multi-request TLS keep-alive, `get_project`/`update_project`/`delete_project` MCP tools, and expanding `src/query_verify_tests.blood` beyond its current small finite-state bounds.
+Deferred items are listed under **Known limits** in [README.md](../README.md).

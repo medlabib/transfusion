@@ -1,0 +1,44 @@
+namespace transfusion_redis
+
+test "RESP2 codec and embedded Redis Strings, TTL, Hashes, Lists, Sets, Sorted Sets, and AOF replay" {
+    provide { std.sys.Clock.Live } {
+        let buf = std.bytes.Bytes.new()
+        encode_command(["SET", "k", "v"], mut buf)
+        match parse_resp(buf.view_of()) {
+            .Ok { val, consumed } => {
+                assert consumed == buf.len()
+                let .Some(args) = resp_to_args(val) else { assert false; return }
+                assert args.len() == 3u64 && args[0] == "SET" && args[2] == "v"
+            },
+            _ => assert false,
+        }
+
+        let st = RedisStore.new(100u64)
+        assert st.exec_at(["PING"], 1000i64, false) is .Simple { s } && s == "PONG"
+        assert st.exec_at(["SET", "greeting", "fangs", "EX", "10"], 1000i64, true) is .Simple { s } && s == "OK"
+        assert st.exec_at(["SET", "greeting", "ignored", "NX"], 1000i64, true) is .NullBulk
+        assert st.exec_at(["GET", "greeting"], 5000i64, false) is .Bulk { s } && s == "fangs"
+        assert st.exec_at(["GET", "greeting"], 12000i64, false) is .NullBulk
+
+        assert st.exec_at(["INCR", "hits"], 1000i64, true) is .Int { n } && n == 1i64
+        assert st.exec_at(["INCRBY", "hits", "4"], 1000i64, true) is .Int { n } && n == 5i64
+        assert st.exec_at(["HSET", "user:1", "name", "vlad", "role", "admin"], 1000i64, true) is .Int { n } && n == 2i64
+        assert st.exec_at(["HGET", "user:1", "role"], 1000i64, false) is .Bulk { s } && s == "admin"
+        assert st.exec_at(["RPUSH", "q", "a", "b"], 1000i64, true) is .Int { n } && n == 2i64
+        assert st.exec_at(["LPUSH", "q", "z"], 1000i64, true) is .Int { n } && n == 3i64
+        assert st.exec_at(["LRANGE", "q", "0", "1"], 1000i64, false) is .Array { items } && items.len() == 2u64
+        assert st.exec_at(["SADD", "tags", "blood", "fast", "blood"], 1000i64, true) is .Int { n } && n == 2i64
+        assert st.exec_at(["SISMEMBER", "tags", "fast"], 1000i64, false) is .Int { n } && n == 1i64
+        assert st.exec_at(["ZADD", "lb", "50", "alice", "90", "vlad"], 1000i64, true) is .Int { n } && n == 2i64
+        assert st.exec_at(["ZRANGE", "lb", "0", "1"], 1000i64, false) is .Array { items } && items.len() == 2u64
+        assert st.exec_at(["KEYS", "user:*"], 1000i64, false) is .Array { items } && items.len() == 1u64
+
+        // AOF snapshot export/replay reconstructs state cleanly.
+        let aof = st.export_aof()
+        let st2 = RedisStore.new(100u64)
+        let replayed = st2.replay_aof(aof.view_of())
+        assert replayed >= 5u64
+        assert st2.exec_at(["GET", "hits"], 1000i64, false) is .Bulk { s } && s == "5"
+        assert st2.exec_at(["HGET", "user:1", "name"], 1000i64, false) is .Bulk { s } && s == "vlad"
+    }
+}

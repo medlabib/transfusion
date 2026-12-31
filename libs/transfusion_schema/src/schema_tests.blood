@@ -1,0 +1,49 @@
+namespace transfusion_schema
+
+test "validate_json, coercion, email/slug/url/uuid/enum, and JSON Schema export" {
+    let s = Schema {
+        title: "Signup",
+        fields: [
+            FieldRule.email_field("email", true),
+            FieldRule.slug_field("handle", true, 32u64),
+            FieldRule.int_field("age", true, 13i64, 120i64),
+            FieldRule.bool_field("active", false, true),
+            FieldRule.enum_field("role", false, ["user", "admin", "agent"], "user"),
+            FieldRule.url_field("site", false),
+            FieldRule.uuid_field("trace_id", false),
+        ],
+        forbid_extra: true,
+    }
+    let ok = validate_json(s, "{\"email\":\"  VLAD@Castle.Org \",\"handle\":\"Count_Vlad\",\"age\":42,\"site\":\"https://castle.org/hi\",\"trace_id\":\"550E8400-E29B-41D4-A716-446655440000\"}")
+    assert ok.ok()
+    assert (ok.get_str("email") ?? "") == "vlad@castle.org"
+    assert (ok.get_str("handle") ?? "") == "count_vlad"
+    assert (ok.get_i64("age") ?? 0i64) == 42i64
+    assert (ok.get_bool("active") ?? false)
+    assert (ok.get_str("role") ?? "") == "user"
+
+    let bad = validate_json(s, "{\"email\":\"nope\",\"handle\":\"-bad\",\"age\":5,\"role\":\"root\",\"site\":\"javascript:alert(1)\",\"trace_id\":\"bad\"}")
+    assert !bad.ok() && bad.issues.len() == 6u64
+    let ej = errors_json(bad.issues.view_of())
+    assert ej.contains("invalid_email") && ej.contains("invalid_enum") && ej.contains("invalid_url")
+
+    let fm = Map.new<str, str>()
+    fm.insert("email", "a@b.co")
+    fm.insert("handle", "ok-1")
+    fm.insert("age", "21")
+    fm.insert("active", "off")
+    let fv = validate_form(s, fm)
+    assert fv.ok() && (fv.get_i64("age") ?? 0i64) == 21i64 && !(fv.get_bool("active") ?? true)
+
+    let js = to_json_schema(s)
+    assert js.contains("https://json-schema.org/draft/2020-12/schema")
+    assert js.contains("\"additionalProperties\":false")
+    assert js.contains("\"format\":\"email\"")
+
+    // Audit regressions: forbid_extra, slug underscores, malformed emails, empty URL authority.
+    let extra = validate_json(s, "{\"email\":\"a@b.co\",\"handle\":\"ok-1\",\"age\":21,\"rogue\":true}")
+    assert !extra.ok() && extra.issues[0].code == "extra_field"
+    assert !is_valid_slug("_bad") && !is_valid_slug("bad_")
+    assert !is_valid_email("x\"><script>@a/b.c")
+    assert !is_valid_http_url("https://?x=1") && !is_valid_http_url("https://a\\b")
+}

@@ -1,7 +1,7 @@
 /// Agent-first JSON helpers, structured error envelopes, and hardened HTTP response writers.
 namespace dracula
 
-pub const VERSION: str = "0.2.0-alpha"
+pub const VERSION: str = "0.3.0-alpha"
 
 pub fn push_json_str(mut out: std.bytes.Bytes, s: str) {
     std.json.push_str_with(

@@ -15,14 +15,7 @@ pub struct PatchProjectInput {
 }
 
 pub fn is_valid_slug(slug: str) -> bool {
-    let n = slug.len()
-    if n == 0u64 || n > 64u64 { return false }
-    for i: u64 in 0..n {
-        let c = slug.byte(i)
-        let ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-'
-        if !ok { return false }
-    }
-    true
+    slug.len() <= 64u64 && transfusion_schema.is_valid_slug(slug)
 }
 
 fn push_project_row(mut out: std.bytes.Bytes, row: view bsqlite.OutRow) {

@@ -1,7 +1,7 @@
 /// SQLite (bsqlite) database lifecycle, ORM-driven migrations, audit log, idempotency store, and TTL pruning.
 namespace dracula
 
-pub const SCHEMA_VERSION: i64 = 3i64
+pub const SCHEMA_VERSION: i64 = 4i64
 
 pub fn open_db(path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Random } fails { bsqlite.Error } {
     let key = std.crypto.SipKey.random() catch { _ => fail bsqlite.Error.UnseededRandom }
@@ -136,6 +136,16 @@ pub fn migrate(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs, std.sys.Cloc
             )?
             applied += 1i64
         }
+        if ver < 4i64 {
+            let _ = tx.exec(
+                "CREATE TABLE IF NOT EXISTS dracula_revoked_jtis (jti TEXT PRIMARY KEY, expires_at INTEGER NOT NULL);"
+            )?
+            let _ = tx.exec_params(
+                "INSERT INTO dracula_migrations (version, name, applied_at) VALUES (?, ?, ?)",
+                [.Int(4i64), .Text(std.bytes.of_str("004_revoked_jtis")), .Int(now)],
+            )?
+            applied += 1i64
+        }
         applied
     }?
 }
@@ -236,7 +246,25 @@ pub fn prune_idempotency(mut db: bsqlite.Database, ttl_s: i64) -> i64 needs { st
 
 pub fn prune_sessions(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     let now = unix_now_s()
+    let _ = db.exec_params("DELETE FROM dracula_revoked_jtis WHERE expires_at <= ?", [.Int(now)])?
     db.exec_params("DELETE FROM dracula_sessions WHERE expires_at <= ?", [.Int(now)])?
+}
+
+pub fn revoke_jti(mut db: bsqlite.Database, jti: str, expires_at: i64) needs { std.sys.Fs } {
+    if jti.is_empty() { return }
+    let _ = try db.exec_params(
+        "INSERT OR IGNORE INTO dracula_revoked_jtis (jti, expires_at) VALUES (?, ?)",
+        [.Text(std.bytes.of_str(jti)), .Int(expires_at)],
+    )
+}
+
+pub fn is_jti_revoked(mut db: bsqlite.Database, jti: str) -> bool needs { std.sys.Fs } {
+    if jti.is_empty() { return false }
+    let rs = db.query_params(
+        "SELECT 1 FROM dracula_revoked_jtis WHERE jti = ? LIMIT 1",
+        [.Text(std.bytes.of_str(jti))],
+    ) catch { _ => return true }
+    !rs.is_empty()
 }
 
 pub fn list_audit_json(mut db: bsqlite.Database, limit: u64) -> str needs { std.sys.Fs } fails { bsqlite.Error } {

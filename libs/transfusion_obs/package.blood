@@ -1,0 +1,8 @@
+Package {
+    name: "transfusion_obs"
+    version: "0.1.0"
+    src: "src"
+    caps: [.Clock, .Stdio]
+    test_caps: [.Clock]
+    deps: []
+}

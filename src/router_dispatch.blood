@@ -11,6 +11,7 @@ pub linear struct DraculaApp {
     pub seq: u64
     pub limiter: ratelimit.KeyedLimiter<str>
     pub query_cache: cache.Cache<str, str>
+    pub metrics: transfusion_obs.Metrics
     pub last_tick_ns: u64
 }
 
@@ -42,12 +43,13 @@ pub fn DraculaApp.new(move db: bsqlite.Database, move cfg: DraculaConfig) -> Dra
         seq: 0u64,
         limiter: move limiter,
         query_cache: move qcache,
+        metrics: transfusion_obs.Metrics.new(),
         last_tick_ns: 0u64,
     }
 }
 
 pub fn DraculaApp.close(move app: DraculaApp) needs { std.sys.Fs } {
-    let DraculaApp { db, cfg: _, seq: _, limiter: _, query_cache: _, last_tick_ns: _ } = app
+    let DraculaApp { db, cfg: _, seq: _, limiter: _, query_cache: _, metrics: _, last_tick_ns: _ } = app
     bsqlite.Database.close(move db)
 }
 
@@ -178,7 +180,10 @@ fn query_param_raw(query: str, name: str) -> str {
 
 fn resolve_auth(mut h: DraculaApp, rx: [u8], head: http.RequestHead) -> AuthResult needs { std.sys.Fs, std.sys.Clock } {
     if header_opt(rx, head, "Authorization") is .Some(ah) {
-        return check_bearer(h.cfg, .Some(ah))
+        let br = check_bearer(h.cfg, .Some(ah.clone()))
+        if br.ok { return br }
+        if check_jwt_bearer(mut h.db, h.cfg, .Some(ah)) is .Some(jr) { return jr }
+        return br
     }
     let sname = session_cookie_name(h.cfg.cookie_secure)
     if cookie_value(header_opt(rx, head, "Cookie"), sname) is .Some(tok) {
@@ -262,6 +267,7 @@ fn check_rate_limit(mut h: DraculaApp, peer_key: str, request_id: str, date: [u8
     let now_ns = std.sys.Clock.now()
     let allowed = h.limiter.allow(peer_key, now_ns) catch { _ => false }
     if !allowed {
+        h.metrics.observe_request(429u16, 0u64)
         write_full_response(
             mut tx,
             429u16,
@@ -277,20 +283,25 @@ fn check_rate_limit(mut h: DraculaApp, peer_key: str, request_id: str, date: [u8
     true
 }
 
-pub fn check_request_head(mut h: DraculaApp, head: http.RequestHead, rx: [u8], peer_key: str, date: [u8], mut tx: std.bytes.Bytes) -> bool needs { std.sys.Clock } {
+pub fn check_request_head(mut h: DraculaApp, head: http.RequestHead, rx: [u8], peer_key: str, date: [u8], mut tx: std.bytes.Bytes) -> bool needs { std.sys.Fs, std.sys.Clock } {
     let (path, _) = target_path_query(rx, head)
     if head.method is .Get && path == "/health" { return true }
     if !check_rate_limit(mut h, peer_key, "req_rl", date, true, mut tx) { return false }
+    if head.method is .Options { return true }
+    if head.method is .Get && path == "/metrics" && h.cfg.public_metrics { return true }
     if is_public_path(path) || is_admin_path(path) { return true }
     if !h.cfg.require_auth { return true }
     if header_opt(rx, head, "Authorization") is .Some(ah) {
-        if check_bearer(h.cfg, .Some(ah)).ok { return true }
-        write_json_response(mut tx, 401u16, error_envelope("unauthorized", "invalid Bearer token", "Send 'Authorization: Bearer <DRACULA_API_KEY>'.", false, "req_auth"), "req_auth", false, date, true)
+        if check_bearer(h.cfg, .Some(ah.clone())).ok { return true }
+        if check_jwt_bearer(mut h.db, h.cfg, .Some(ah)) is .Some(_) { return true }
+        h.metrics.observe_request(401u16, 0u64)
+        write_json_response(mut tx, 401u16, error_envelope("unauthorized", "invalid Bearer or JWT token", "Send 'Authorization: Bearer <DRACULA_API_KEY|JWT>'.", false, "req_auth"), "req_auth", false, date, true)
         return false
     }
     if cookie_value(header_opt(rx, head, "Cookie"), session_cookie_name(h.cfg.cookie_secure)) is .Some(_) {
         return true
     }
+    h.metrics.observe_request(401u16, 0u64)
     write_json_response(mut tx, 401u16, error_envelope("unauthorized", "missing Bearer token or session cookie", "Send Authorization header or POST /api/v1/auth/login.", false, "req_auth"), "req_auth", false, date, true)
     false
 }
@@ -554,7 +565,66 @@ fn handle_admin_route(
     write_html_response(mut tx, 404u16, "<h1>404 Not Found</h1>", request_id, [], date, close)
 }
 
+fn parse_response_status(tx: [u8]) -> u16 {
+    if tx.len() < 12u64 { return 500u16 }
+    let d0 = tx[9u64]
+    let d1 = tx[10u64]
+    let d2 = tx[11u64]
+    if d0 < 48u8 || d0 > 57u8 || d1 < 48u8 || d1 > 57u8 || d2 < 48u8 || d2 > 57u8 { return 500u16 }
+    ((d0 - 48u8).to_u16() * 100u16) + ((d1 - 48u8).to_u16() * 10u16) + (d2 - 48u8).to_u16()
+}
+
+fn splice_cors_headers(mut tx: std.bytes.Bytes, headers: [(str, str)]) {
+    if headers.len() == 0u64 { return }
+    let b = tx.view_of()
+    let split_at: Option<u64> = .None
+    if b.len() >= 4u64 {
+        let lim = b.len() - 3u64
+        let i: u64 = 0u64
+        while i < lim {
+            if b[i] == '\r' && b[i + 1u64] == '\n' && b[i + 2u64] == '\r' && b[i + 3u64] == '\n' {
+                split_at = .Some(i + 2u64)
+                break
+            }
+            i += 1u64
+        }
+    }
+    let .Some(pos) = split_at else { return }
+    let head_part = b[0..pos].to_vec()
+    let rest_part = b[pos..b.len()].to_vec()
+    tx.clear()
+    tx.push_bytes(head_part.view_of())
+    for i: u64 in 0..headers.len() {
+        tx.push_str(headers[i].0)
+        tx.push_str(": ")
+        tx.push_str(headers[i].1)
+        tx.push_str("\r\n")
+    }
+    tx.push_bytes(rest_part.view_of())
+}
+
 pub fn handle_request(
+    mut h: DraculaApp,
+    head: http.RequestHead,
+    rx: [u8],
+    body_span: std.bytes.Span,
+    peer_key: str,
+    date: [u8],
+    close: bool,
+    mut tx: std.bytes.Bytes,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let start_ns = std.sys.Clock.now()
+    let (path, _q) = target_path_query(rx, head)
+    dispatch_request(mut h, head, rx, body_span, peer_key, date, close, mut tx)
+    if !(head.method is .Options) && path.starts_with("/api/") {
+        let ch = cors_headers_for(h.cfg, header_opt(rx, head, "Origin"))
+        splice_cors_headers(mut tx, ch.view_of())
+    }
+    let st = parse_response_status(tx.view_of())
+    h.metrics.observe_request(st, (std.sys.Clock.now() - start_ns) / 1000u64)
+}
+
+fn dispatch_request(
     mut h: DraculaApp,
     head: http.RequestHead,
     rx: [u8],
@@ -563,7 +633,7 @@ pub fn handle_request(
     date: [u8],
     close: bool,
     mut tx: std.bytes.Bytes,
-) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     h.seq += 1u64
     let request_id = make_request_id(h.seq)
     let (path, query) = target_path_query(rx, head)
@@ -571,6 +641,11 @@ pub fn handle_request(
     let m_str = method_name(m)
     let body_str = span_str(rx, body_span)
 
+    if m is .Options {
+        let ch = cors_headers_for(h.cfg, header_opt(rx, head, "Origin"))
+        write_full_response(mut tx, 204u16, "", "", request_id, ch.view_of(), date, close)
+        return
+    }
     if m is .Get && path == "/health" {
         write_json_response(mut tx, 200u16, "{\"status\":\"ok\",\"service\":\"dracula\",\"version\":\"${VERSION}\"}", request_id, false, date, close)
         return
@@ -595,16 +670,30 @@ pub fn handle_request(
         write_json_response(mut tx, 200u16, openapi_json(), request_id, false, date, close)
         return
     }
+    if m is .Get && path == "/api/v1/schemas" {
+        write_json_response(mut tx, 200u16, schemas_catalog_json(), request_id, false, date, close)
+        return
+    }
 
     let auth = resolve_auth(mut h, rx, head)
+
+    if m is .Get && path == "/metrics" {
+        if !h.cfg.public_metrics && (!auth.ok || (auth.role != "admin" && auth.role != "agent")) {
+            write_json_response(mut tx, 403u16, error_envelope("forbidden", "metrics require admin or agent auth", "Set DRACULA_PUBLIC_METRICS=true or send Bearer token.", false, request_id), request_id, false, date, close)
+            return
+        }
+        let body = h.metrics.render_prometheus("dracula")
+        write_full_response(mut tx, 200u16, "text/plain; version=0.0.4; charset=utf-8", body, request_id, [], date, close)
+        return
+    }
 
     if is_admin_path(path) {
         handle_admin_route(mut h, m, path, query, body_str, rx, head, auth, request_id, date, close, mut tx)
         return
     }
 
-    // JSON Login endpoint issues HttpOnly session cookie + CSRF cookie + JSON token.
-    if m is .Post && path == "/api/v1/auth/login" {
+    // JSON Login & JWT Token endpoints validated via transfusion_schema.
+    if m is .Post && (path == "/api/v1/auth/login" || path == "/api/v1/auth/token") {
         if !same_origin_ok(header_opt(rx, head, "Host"), header_opt(rx, head, "Origin"), header_opt(rx, head, "Referer")) {
             write_json_response(mut tx, 403u16, error_envelope("csrf_failed", "cross-origin login rejected", "Send same-origin request with valid Host/Origin headers.", false, request_id), request_id, false, date, close)
             return
@@ -613,20 +702,32 @@ pub fn handle_request(
             write_json_response(mut tx, 415u16, error_envelope("unsupported_media_type", "Content-Type must be application/json", "Send 'Content-Type: application/json'.", false, request_id), request_id, false, date, close)
             return
         }
-        let bytes: [u8] = body_str
-        let cur = std.json.Cursor.new(bytes)
-        let uname = cur.opt_str("username") catch { _ => .None }
-        let pw = cur.opt_str("password") catch { _ => .None }
-        let (u_s, p_s) = match (uname, pw) {
-            (.Some(a), .Some(b)) => (a, b),
-            _ => {
-                write_json_response(mut tx, 400u16, error_envelope("invalid_json", "username and password strings required", "Send {\"username\":\"...\",\"password\":\"...\"}.", false, request_id), request_id, false, date, close)
-                return
-            },
+        let vd = transfusion_schema.validate_json(login_schema(), body_str)
+        if !vd.ok() {
+            write_json_response(mut tx, 400u16, "{\"error\":{\"code\":\"validation_error\",\"message\":\"invalid login payload\",\"hint\":\"Provide username (2..64 chars) and password (1..1024 bytes).\",\"retryable\":false,\"issues\":${transfusion_schema.errors_json(vd.issues.view_of())},\"request_id\":${json_quote(request_id)}}}", request_id, false, date, close)
+            return
         }
+        let u_s = vd.get_str("username") ?? ""
+        let p_s = vd.get_str("password") ?? ""
         let .Some(u) = authenticate_user(mut h.db, u_s, p_s) else {
             let _ = try record_audit(mut h.db, request_id, u_s, "auth.login_failed", "dracula_sessions", "", false, 401u16)
+            if h.cfg.json_logs {
+                transfusion_obs.log_event(.Warn, request_id, "auth.login_failed", [("username", u_s)])
+            }
             write_json_response(mut tx, 401u16, error_envelope("invalid_credentials", "invalid username or password", "Check username/password or run 'dracula createsuperuser'.", false, request_id), request_id, false, date, close)
+            return
+        }
+        if path == "/api/v1/auth/token" {
+            let .Some(jwt_tok) = issue_jwt_for_user(h.cfg, u.1, u.2) else {
+                write_json_response(mut tx, 503u16, error_envelope("jwt_disabled", "DRACULA_JWT_SECRET (>=32 bytes) is not configured", "Set DRACULA_JWT_SECRET to enable HS256 JWT issuance.", false, request_id), request_id, false, date, close)
+                return
+            }
+            let _ = try record_audit(mut h.db, request_id, u.1, "auth.jwt_issued", "jwt", "${u.0}", false, 200u16)
+            if h.cfg.json_logs {
+                transfusion_obs.log_event(.Info, request_id, "auth.jwt_issued", [("username", u.1.clone()), ("role", u.2.clone())])
+            }
+            let body = "{\"access_token\":${json_quote(jwt_tok)},\"token_type\":\"Bearer\",\"expires_in\":${h.cfg.session_ttl_s},\"user\":{\"id\":${u.0},\"username\":${json_quote(u.1)},\"role\":${json_quote(u.2)}}}"
+            write_json_response(mut tx, 200u16, body, request_id, false, date, close)
             return
         }
         let .Some((raw_s, csrf_s)) = create_session(mut h.db, u.0, u.1, u.2, h.cfg.session_ttl_s) else {
@@ -634,6 +735,9 @@ pub fn handle_request(
             return
         }
         let _ = try record_audit(mut h.db, request_id, u.1, "auth.login", "dracula_sessions", "${u.0}", false, 200u16)
+        if h.cfg.json_logs {
+            transfusion_obs.log_event(.Info, request_id, "auth.login", [("username", u.1.clone()), ("role", u.2.clone())])
+        }
         let body = "{\"user\":{\"id\":${u.0},\"username\":${json_quote(u.1)},\"role\":${json_quote(u.2)}},\"csrf_token\":${json_quote(csrf_s)}}"
         write_full_response(
             mut tx,
@@ -649,7 +753,7 @@ pub fn handle_request(
     }
 
     if !auth.ok {
-        write_json_response(mut tx, 401u16, error_envelope("unauthorized", "missing or invalid credentials", "Send 'Authorization: Bearer <DRACULA_API_KEY>' or sign in via /api/v1/auth/login.", false, request_id), request_id, false, date, close)
+        write_json_response(mut tx, 401u16, error_envelope("unauthorized", "missing or invalid credentials", "Send 'Authorization: Bearer <DRACULA_API_KEY|JWT>' or sign in via /api/v1/auth/login.", false, request_id), request_id, false, date, close)
         return
     }
 
@@ -664,14 +768,15 @@ pub fn handle_request(
     let privileged = auth.role == "admin" || auth.role == "agent"
 
     if m is .Get && path == "/api/v1/auth/me" {
-        let auth_type = if auth.is_session { "session" } else if !h.cfg.require_auth && auth.actor == "dev" { "dev" } else { "bearer" }
+        let auth_type = if auth.is_session { "session" } else if !auth.jwt_jti.is_empty() { "jwt" } else if !h.cfg.require_auth && auth.actor == "dev" { "dev" } else { "bearer" }
         let body = "{\"actor\":${json_quote(auth.actor)},\"role\":${json_quote(auth.role)},\"auth_type\":${json_quote(auth_type)},\"csrf_token\":${json_quote(auth.csrf_token)}}"
         write_json_response(mut tx, 200u16, body, request_id, false, date, close)
         return
     }
     if m is .Post && path == "/api/v1/auth/logout" {
         if auth.is_session { delete_session(mut h.db, auth.session_hash) }
-        let _ = try record_audit(mut h.db, request_id, auth.actor, "auth.logout", "dracula_sessions", "", false, 200u16)
+        if !auth.jwt_jti.is_empty() { revoke_jti(mut h.db, auth.jwt_jti, auth.jwt_exp) }
+        let _ = try record_audit(mut h.db, request_id, auth.actor, "auth.logout", if !auth.jwt_jti.is_empty() { "jwt" } else { "dracula_sessions" }, "", false, 200u16)
         write_full_response(mut tx, 200u16, "application/json; charset=utf-8", "{\"logged_out\":true}", request_id, [("Set-Cookie", clear_session_cookie(h.cfg.cookie_secure)), ("Set-Cookie", clear_csrf_cookie(h.cfg.cookie_secure))], date, close)
         return
     }
@@ -723,6 +828,104 @@ pub fn handle_request(
         write_json_response(mut tx, 200u16, job_summary_json(sum), request_id, false, date, close)
         return
     }
+    if m is .Post && (path == "/api/v1/crypto/seal" || path == "/api/v1/crypto/open") {
+        if !privileged {
+            write_json_response(mut tx, 403u16, error_envelope("forbidden", "admin or agent role required", "Sign in as an admin or agent account.", false, request_id), request_id, false, date, close)
+            return
+        }
+        if !media_type_is(rx, head, "application/json") {
+            write_json_response(mut tx, 415u16, error_envelope("unsupported_media_type", "Content-Type must be application/json", "Send 'Content-Type: application/json'.", false, request_id), request_id, false, date, close)
+            return
+        }
+        if h.cfg.encryption_key.len() != 64u64 {
+            write_json_response(mut tx, 503u16, error_envelope("encryption_disabled", "DRACULA_ENCRYPTION_KEY (64 hex chars) not configured", "Set a 32-byte hex DRACULA_ENCRYPTION_KEY.", false, request_id), request_id, false, date, close)
+            return
+        }
+        let cb: [u8] = body_str
+        let cur = std.json.Cursor.new(cb)
+        let rk = cur.kind() catch {
+            _ => {
+                write_json_response(mut tx, 400u16, error_envelope("invalid_json", "request body must be valid JSON object", "Send a JSON object.", false, request_id), request_id, false, date, close)
+                return
+            },
+        }
+        if !(rk is .Object) {
+            write_json_response(mut tx, 400u16, error_envelope("invalid_json", "request body must be a JSON object", "Send a JSON object.", false, request_id), request_id, false, date, close)
+            return
+        }
+        let aad_opt = cur.opt_str("aad") catch {
+            _ => {
+                write_json_response(mut tx, 400u16, error_envelope("invalid_json", "aad must be a string", "Pass aad as a JSON string or omit it.", false, request_id), request_id, false, date, close)
+                return
+            },
+        }
+        let aad = aad_opt ?? "dracula.api"
+        if aad.len() > 1024u64 {
+            write_json_response(mut tx, 400u16, error_envelope("invalid_json", "aad exceeds 1024 bytes", "Shorten aad.", false, request_id), request_id, false, date, close)
+            return
+        }
+        if path == "/api/v1/crypto/seal" {
+            let .Some(plain) = (cur.opt_str("plaintext") catch { _ => .None }) else {
+                write_json_response(mut tx, 400u16, error_envelope("invalid_json", "plaintext string required", "Send {\"plaintext\":\"...\",\"aad\":\"...\"}.", false, request_id), request_id, false, date, close)
+                return
+            }
+            if plain.len() > 65536u64 {
+                write_json_response(mut tx, 413u16, error_envelope("payload_too_large", "plaintext exceeds 65536 bytes", "Split large payloads.", false, request_id), request_id, false, date, close)
+                return
+            }
+            let .Some(kr) = derive_api_crypto_keyring(h.cfg) else {
+                write_json_response(mut tx, 500u16, error_envelope("crypto_error", "invalid keyring configuration", "Check DRACULA_ENCRYPTION_KEY hex.", false, request_id), request_id, false, date, close)
+                return
+            }
+            let aad_b: [u8] = aad
+            let pb: [u8] = plain
+            let env = transfusion_crypto.seal_envelope(kr, aad_b, pb) catch {
+                _ => {
+                    kr.wipe()
+                    write_json_response(mut tx, 500u16, error_envelope("crypto_error", "encryption failed", "Retry.", false, request_id), request_id, false, date, close)
+                    return
+                },
+            }
+            kr.wipe()
+            let _ = try record_audit(mut h.db, request_id, auth.actor, "crypto.seal", "api_crypto", "api-k1", false, 200u16)
+            write_json_response(mut tx, 200u16, "{\"envelope\":${json_quote(env)},\"alg\":\"aes256gcm\",\"kid\":\"api-k1\"}", request_id, false, date, close)
+            return
+        }
+        let .Some(env_in) = (cur.opt_str("envelope") catch { _ => .None }) else {
+            write_json_response(mut tx, 400u16, error_envelope("invalid_json", "envelope string required", "Send {\"envelope\":\"v1:...\",\"aad\":\"...\"}.", false, request_id), request_id, false, date, close)
+            return
+        }
+        if env_in.len() > 131072u64 {
+            write_json_response(mut tx, 413u16, error_envelope("payload_too_large", "envelope exceeds 131072 bytes", "Provide a valid bounded envelope.", false, request_id), request_id, false, date, close)
+            return
+        }
+        let .Some(kr) = derive_api_crypto_keyring(h.cfg) else {
+            write_json_response(mut tx, 500u16, error_envelope("crypto_error", "invalid keyring configuration", "Check DRACULA_ENCRYPTION_KEY hex.", false, request_id), request_id, false, date, close)
+            return
+        }
+        let aad_b: [u8] = aad
+        let raw_pt = transfusion_crypto.open_envelope(kr, aad_b, env_in) catch {
+            _ => {
+                kr.wipe()
+                let _ = try record_audit(mut h.db, request_id, auth.actor, "crypto.open_failed", "api_crypto", "api-k1", false, 400u16)
+                write_json_response(mut tx, 400u16, error_envelope("decrypt_failed", "envelope verification or decryption failed", "Check key, envelope, and matching AAD.", false, request_id), request_id, false, date, close)
+                return
+            },
+        }
+        kr.wipe()
+        let pt_res = try std.text.from_utf8_slice(raw_pt.view_of())
+        std.crypto.Wipe.wipe_in_place(mut raw_pt)
+        let pt_s = match pt_res {
+            .Ok(s) => s,
+            .Err(_) => {
+                write_json_response(mut tx, 400u16, error_envelope("invalid_utf8", "decrypted payload is not valid UTF-8", "Encrypt UTF-8 text payloads for JSON response.", false, request_id), request_id, false, date, close)
+                return
+            },
+        }
+        let _ = try record_audit(mut h.db, request_id, auth.actor, "crypto.open", "api_crypto", "api-k1", false, 200u16)
+        write_json_response(mut tx, 200u16, "{\"plaintext\":${json_quote(pt_s)}}", request_id, false, date, close)
+        return
+    }
     if m is .Get && path == "/api/v1/projects" {
         let .Some(header_dry) = dry_run_header_flag(rx, head) else {
             write_json_response(mut tx, 400u16, error_envelope("invalid_dry_run", "invalid X-Dracula-Dry-Run header", "Use 1, true, 0, or false.", false, request_id), request_id, false, date, close)
@@ -732,10 +935,12 @@ pub fn handle_request(
         let ck = "projects:${query}"
         if !is_dry {
             if h.query_cache.get_at(ck, now_ns) is .Some(cached_body) {
+                h.metrics.cache_hits += 1u64
                 write_full_response(mut tx, 200u16, "application/json; charset=utf-8", cached_body, request_id, [("X-Cache", "HIT")], date, close)
                 return
             }
         }
+        h.metrics.cache_misses += 1u64
         let r = projects_list(mut h.db, query, header_dry, request_id)
         if r.status == 200u16 && !is_dry {
             let _ = h.query_cache.put_at(ck, r.body.clone(), now_ns)
@@ -777,10 +982,12 @@ pub fn handle_request(
         let ck = "items:${query}"
         if !is_dry {
             if h.query_cache.get_at(ck, now_ns) is .Some(cached_body) {
+                h.metrics.cache_hits += 1u64
                 write_full_response(mut tx, 200u16, "application/json; charset=utf-8", cached_body, request_id, [("X-Cache", "HIT")], date, close)
                 return
             }
         }
+        h.metrics.cache_misses += 1u64
         let r = items_list(mut h.db, query, header_dry, request_id)
         if r.status == 200u16 && !is_dry {
             let _ = h.query_cache.put_at(ck, r.body.clone(), now_ns)

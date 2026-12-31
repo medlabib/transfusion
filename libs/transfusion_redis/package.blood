@@ -1,0 +1,8 @@
+Package {
+    name: "transfusion_redis"
+    version: "0.1.0"
+    src: "src"
+    caps: [.Net, .Clock]
+    test_caps: [.Clock]
+    deps: []
+}

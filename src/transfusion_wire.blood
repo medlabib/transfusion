@@ -1,0 +1,119 @@
+/// Integration glue wiring transfusion_schema, transfusion_crypto, transfusion_security,
+/// and transfusion_obs into Dracula's HTTP, auth, and model paths.
+namespace dracula
+
+pub fn project_schema() -> transfusion_schema.Schema {
+    transfusion_schema.Schema {
+        title: "CreateProject",
+        fields: [
+            transfusion_schema.FieldRule.str_field("name", true, 1u64, 120u64),
+            transfusion_schema.FieldRule.slug_field("slug", true, 64u64),
+            transfusion_schema.FieldRule.str_field("description", false, 0u64, 4096u64),
+        ],
+        forbid_extra: false,
+    }
+}
+
+pub fn item_schema() -> transfusion_schema.Schema {
+    transfusion_schema.Schema {
+        title: "CreateItem",
+        fields: [
+            transfusion_schema.FieldRule.str_field("title", true, 1u64, 200u64),
+            transfusion_schema.FieldRule.enum_field("status", false, ["open", "in_progress", "done"], "open"),
+            transfusion_schema.FieldRule.int_field("priority", false, 1i64, 5i64),
+            transfusion_schema.FieldRule.str_field("notes", false, 0u64, 16384u64),
+            transfusion_schema.FieldRule.int_field("project_id", false, 1i64, 9223372036854775807i64),
+        ],
+        forbid_extra: false,
+    }
+}
+
+pub fn login_schema() -> transfusion_schema.Schema {
+    transfusion_schema.Schema {
+        title: "Login",
+        fields: [
+            transfusion_schema.FieldRule.str_field("username", true, 2u64, 64u64),
+            transfusion_schema.FieldRule { name: "password", kind: .Str, required: true, min_len: 1u64, max_len: 1024u64, trim: false },
+        ],
+        forbid_extra: false,
+    }
+}
+
+pub fn schemas_catalog_json() -> str {
+    "{\"schemas\":{\"Project\":${transfusion_schema.to_json_schema(project_schema())},\"Item\":${transfusion_schema.to_json_schema(item_schema())},\"Login\":${transfusion_schema.to_json_schema(login_schema())}}}"
+}
+
+/// Derives a dedicated HKDF-SHA256 subkey for the HTTP `/api/v1/crypto/*` endpoints
+/// so they never reuse the raw master `DRACULA_ENCRYPTION_KEY` directly.
+pub fn derive_api_crypto_keyring(cfg: DraculaConfig) -> Option<transfusion_crypto.Keyring> {
+    if cfg.encryption_key.len() != 64u64 { return .None }
+    let master = std.enc.hex_decode_vec(cfg.encryption_key.trim()) catch { _ => return .None }
+    let sub_res = try transfusion_crypto.derive_key32(master.view_of(), "dracula.api.crypto.v1")
+    std.crypto.Wipe.wipe_in_place(mut master)
+    let sub = match sub_res {
+        .Ok(k) => k,
+        .Err(_) => return .None,
+    }
+    let sub_hex = std.enc.hex_str(sub[..])
+    std.mem.volatile_zero(mut sub)
+    match (try transfusion_crypto.Keyring.from_hex("api-k1", sub_hex, .Aes256Gcm)) {
+        .Ok(kr) => .Some(move kr),
+        .Err(_) => .None,
+    }
+}
+
+pub fn issue_jwt_for_user(cfg: DraculaConfig, username: str, role: str) -> Option<str> needs { std.sys.Clock, std.sys.Random } {
+    if cfg.jwt_secret.len() < 32u64 { return .None }
+    let jti = random_token_hex(16u64) catch { _ => return .None }
+    let now = unix_now_s()
+    let claims = transfusion_security.JwtClaims {
+        sub: username.clone(),
+        role: role.clone(),
+        iss: "dracula",
+        aud: "dracula-api",
+        jti: move jti,
+        iat: now,
+        nbf: now,
+        exp: now + cfg.session_ttl_s,
+    }
+    let sb: [u8] = cfg.jwt_secret
+    match (try transfusion_security.jwt_sign_hs256(sb, claims)) {
+        .Ok(tok) => .Some(move tok),
+        .Err(_) => .None,
+    }
+}
+
+pub fn check_jwt_bearer(mut db: bsqlite.Database, cfg: DraculaConfig, auth_header: Option<str>) -> Option<AuthResult> needs { std.sys.Fs, std.sys.Clock } {
+    if cfg.jwt_secret.len() < 32u64 { return .None }
+    let .Some(h) = auth_header else { return .None }
+    if h.len() < 7u64 { return .None }
+    let scheme = std.text.ascii_lower_str(h[0..7u64].clone())
+    if scheme != "bearer " { return .None }
+    let tok = h[7u64..h.len()].trim()
+    if !tok.contains(".") { return .None }
+    let sb: [u8] = cfg.jwt_secret
+    let pol = transfusion_security.JwtPolicy { allowed_algs: [.Hs256], issuer: "dracula", audience: "dracula-api", leeway_s: 30i64 }
+    let now = unix_now_s()
+    let claims = transfusion_security.jwt_verify_hs256(tok, sb, pol, now) catch { _ => return .None }
+    if !claims.jti.is_empty() && is_jti_revoked(mut db, claims.jti) { return .None }
+    let rs = db.query_params(
+        "SELECT role, is_active FROM dracula_users WHERE username = ?",
+        [.Text(std.bytes.of_str(claims.sub))],
+    ) catch { _ => return .None }
+    let .Some(row) = rs.get(0u64) else { return .None }
+    if cell_i64(row, 1u64) == 0i64 { return .None }
+    let live_role = cell_str(row, 0u64)
+    .Some(AuthResult { ok: true, actor: claims.sub, role: move live_role, is_session: false, csrf_token: "", session_hash: "", jwt_jti: claims.jti, jwt_exp: claims.exp })
+}
+
+pub fn cors_headers_for(cfg: DraculaConfig, origin_hdr: Option<str>) -> Vec<(str, str)> {
+    if cfg.cors_origins.is_empty() { return Vec.new<(str, str)>() }
+    let allowed = Vec.new<str>()
+    let parts = cfg.cors_origins.split(",")
+    for i: u64 in 0..parts.len() {
+        let p = parts[i].trim()
+        if !p.is_empty() { allowed.push(move p) }
+    }
+    let pol = transfusion_security.CorsPolicy { allowed_origins: move allowed, allow_credentials: true }
+    transfusion_security.cors_headers(pol, origin_hdr)
+}

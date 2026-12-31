@@ -1,0 +1,419 @@
+/// Modern backend security library in pure Blood std:
+/// JWT (HS256 & EdDSA with strict alg allowlist), RFC 4226/6238 HOTP/TOTP MFA,
+/// recovery codes, API keys, webhook signatures, CORS policy, safe redirects, and redaction.
+namespace transfusion_security
+
+@derive(Eq, Show)
+pub enum JwtAlg {
+    Hs256
+    EdDsa
+}
+
+@derive(Eq, Show)
+pub enum SecurityError {
+    MalformedToken
+    AlgNotAllowed
+    BadSignature
+    Expired
+    NotYetValid
+    BadIssuer
+    BadAudience
+    WeakSecret
+    RngFailed
+    ReplayOutOfWindow
+}
+
+pub struct JwtClaims {
+    pub sub: str
+    pub role: str = "user"
+    pub iss: str = ""
+    pub aud: str = ""
+    pub jti: str = ""
+    pub iat: i64 = 0i64
+    pub nbf: i64 = 0i64
+    pub exp: i64 = 0i64
+}
+
+pub struct JwtPolicy {
+    pub allowed_algs: Vec<JwtAlg>
+    pub issuer: str = ""
+    pub audience: str = ""
+    pub leeway_s: i64 = 30i64
+}
+
+fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    std.json.push_str_with(mut out, s, std.json.PutStrOptions { escape_del: false, escape_non_ascii: false })
+}
+
+fn ct_eq_s(a: str, b: str) -> bool {
+    if a.is_empty() || b.is_empty() { return false }
+    let ab: [u8] = a
+    let bb: [u8] = b
+    std.crypto.ct_eq(ab, bb)
+}
+
+fn parse_jwt_alg(s: str) -> Option<JwtAlg> {
+    match s {
+        "HS256" => .Some(.Hs256),
+        "EdDSA" => .Some(.EdDsa),
+        _ => .None,
+    }
+}
+
+fn alg_allowed(policy: JwtPolicy, alg: JwtAlg) -> bool {
+    for i: u64 in 0..policy.allowed_algs.len() {
+        if policy.allowed_algs[i] == alg { return true }
+    }
+    false
+}
+
+fn claims_json(c: JwtClaims) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"sub\":")
+    push_json_str(mut out, c.sub)
+    out.push_str(",\"role\":")
+    push_json_str(mut out, c.role)
+    if !c.iss.is_empty() {
+        out.push_str(",\"iss\":")
+        push_json_str(mut out, c.iss)
+    }
+    if !c.aud.is_empty() {
+        out.push_str(",\"aud\":")
+        push_json_str(mut out, c.aud)
+    }
+    if !c.jti.is_empty() {
+        out.push_str(",\"jti\":")
+        push_json_str(mut out, c.jti)
+    }
+    out.push_str(",\"iat\":")
+    out.push_i64(c.iat)
+    if c.nbf > 0i64 {
+        out.push_str(",\"nbf\":")
+        out.push_i64(c.nbf)
+    }
+    out.push_str(",\"exp\":")
+    out.push_i64(c.exp)
+    out.push_str("}")
+    out.to_str() ?? "{}"
+}
+
+pub fn jwt_sign_hs256(secret: [u8], claims: JwtClaims) -> str fails { SecurityError } {
+    if secret.len() < 32u64 { fail SecurityError.WeakSecret }
+    let hdr_b: [u8] = "{\"alg\":\"HS256\",\"typ\":\"JWT\"}"
+    let pay_s = claims_json(claims)
+    let pay_b: [u8] = pay_s
+    let input = "${std.enc.base64_str(hdr_b, .UrlNoPad)}.${std.enc.base64_str(pay_b, .UrlNoPad)}"
+    let ib: [u8] = input
+    let mac = std.crypto.hmac_sha256(secret, ib)
+    "${input}.${std.enc.base64_str(mac[..], .UrlNoPad)}"
+}
+
+pub fn jwt_sign_eddsa(seed: [u8; 32], claims: JwtClaims) -> str {
+    let hdr_b: [u8] = "{\"alg\":\"EdDSA\",\"typ\":\"JWT\"}"
+    let pay_s = claims_json(claims)
+    let pay_b: [u8] = pay_s
+    let input = "${std.enc.base64_str(hdr_b, .UrlNoPad)}.${std.enc.base64_str(pay_b, .UrlNoPad)}"
+    let ib: [u8] = input
+    let sig = std.crypto.ed25519_sign_bytes(seed, ib)
+    "${input}.${std.enc.base64_str(sig[..], .UrlNoPad)}"
+}
+
+fn verify_jwt_common(token: str, hmac_secret: [u8], ed_pub: [u8; 32], use_ed: bool, policy: JwtPolicy, now_s: i64) -> JwtClaims fails { SecurityError } {
+    if policy.leeway_s < 0i64 || now_s < 0i64 { fail SecurityError.MalformedToken }
+    let lw = policy.leeway_s
+    let parts = token.trim().split(".")
+    if parts.len() != 3u64 { fail SecurityError.MalformedToken }
+    let h_b: [u8] = parts[0]
+    let p_b: [u8] = parts[1]
+    let s_b: [u8] = parts[2]
+    let hdr_raw = std.enc.base64_decode_vec(h_b, .UrlNoPad) catch { _ => fail SecurityError.MalformedToken }
+    let hcur = std.json.Cursor.new(hdr_raw.view_of())
+    let alg_opt = hcur.opt_str("alg") catch { _ => fail SecurityError.MalformedToken }
+    let .Some(alg_s) = alg_opt else { fail SecurityError.AlgNotAllowed }
+    let .Some(alg) = parse_jwt_alg(alg_s) else { fail SecurityError.AlgNotAllowed }
+    if !alg_allowed(policy, alg) { fail SecurityError.AlgNotAllowed }
+    let signing_input = "${parts[0]}.${parts[1]}"
+    let si_b: [u8] = signing_input
+    let sig_raw = std.enc.base64_decode_vec(s_b, .UrlNoPad) catch { _ => fail SecurityError.MalformedToken }
+    match alg {
+        .Hs256 => {
+            if use_ed { fail SecurityError.AlgNotAllowed }
+            if hmac_secret.len() < 32u64 { fail SecurityError.WeakSecret }
+            if !std.crypto.hmac_sha256_verify(hmac_secret, si_b, sig_raw.view_of()) {
+                fail SecurityError.BadSignature
+            }
+        },
+        .EdDsa => {
+            if !use_ed { fail SecurityError.AlgNotAllowed }
+            if !(std.crypto.ed25519_verify_bytes(ed_pub, si_b, sig_raw.view_of()) is .Valid) {
+                fail SecurityError.BadSignature
+            }
+        },
+    }
+    let pay_raw = std.enc.base64_decode_vec(p_b, .UrlNoPad) catch { _ => fail SecurityError.MalformedToken }
+    let pcur = std.json.Cursor.new(pay_raw.view_of())
+    let sub = (pcur.opt_str("sub") catch { _ => fail SecurityError.MalformedToken }) ?? ""
+    if sub.is_empty() { fail SecurityError.MalformedToken }
+    let role = (pcur.opt_str("role") catch { _ => fail SecurityError.MalformedToken }) ?? "user"
+    let iss = (pcur.opt_str("iss") catch { _ => fail SecurityError.MalformedToken }) ?? ""
+    let aud = (pcur.opt_str("aud") catch { _ => fail SecurityError.MalformedToken }) ?? ""
+    let jti = (pcur.opt_str("jti") catch { _ => fail SecurityError.MalformedToken }) ?? ""
+    let iat = (pcur.opt_i64("iat") catch { _ => fail SecurityError.MalformedToken }) ?? 0i64
+    let nbf = (pcur.opt_i64("nbf") catch { _ => fail SecurityError.MalformedToken }) ?? 0i64
+    let exp = (pcur.opt_i64("exp") catch { _ => fail SecurityError.MalformedToken }) ?? 0i64
+    if exp <= 0i64 || (now_s > exp && (now_s - exp) > lw) { fail SecurityError.Expired }
+    if nbf < 0i64 || (nbf > 0i64 && now_s < nbf && (nbf - now_s) > lw) { fail SecurityError.NotYetValid }
+    if iat < 0i64 || (iat > 0i64 && now_s < iat && (iat - now_s) > lw) { fail SecurityError.NotYetValid }
+    if !policy.issuer.is_empty() && iss != policy.issuer { fail SecurityError.BadIssuer }
+    if !policy.audience.is_empty() && aud != policy.audience { fail SecurityError.BadAudience }
+    JwtClaims { sub: move sub, role: move role, iss: move iss, aud: move aud, jti: move jti, iat: iat, nbf: nbf, exp: exp }
+}
+
+pub fn jwt_verify_hs256(token: str, secret: [u8], policy: JwtPolicy, now_s: i64) -> JwtClaims fails { SecurityError } {
+    let dummy = [0u8; 32]
+    verify_jwt_common(token, secret, dummy, false, policy, now_s)?
+}
+
+pub fn jwt_verify_eddsa(token: str, pub_key: [u8; 32], policy: JwtPolicy, now_s: i64) -> JwtClaims fails { SecurityError } {
+    let empty: [u8] = []
+    verify_jwt_common(token, empty, pub_key, true, policy, now_s)?
+}
+
+/// RFC 4226 HOTP code (6 or 8 digits) using HMAC-SHA1.
+pub fn hotp_code(secret: [u8], counter: u64, digits: u32) -> str {
+    let ctr = [0u8; 8]
+    for i: u64 in 0..8u64 {
+        ctr[7u64 - i] = ((counter >> (i * 8u64)) & 0xffu64).to_u8()
+    }
+    let mac = std.crypto.hmac_sha1(secret, ctr[..])
+    let off = (mac[19] & 0x0fu8).to_u64()
+    let bin: u32 = ((mac[off] & 0x7fu8).to_u32() << 24u32)
+        | (mac[off + 1u64].to_u32() << 16u32)
+        | (mac[off + 2u64].to_u32() << 8u32)
+        | mac[off + 3u64].to_u32()
+    let d: u32 = if digits == 8u32 { 8u32 } else { 6u32 }
+    let mod_v: u32 = if d == 8u32 { 100000000u32 } else { 1000000u32 }
+    let code = "${bin % mod_v}"
+    let out = std.bytes.Bytes.new()
+    while out.len() + code.len() < d.to_u64() { out.push_byte('0') }
+    out.push_str(code)
+    out.to_str() ?? code
+}
+
+/// RFC 6238 TOTP code at `unix_s` (typically `step_s = 30`, `digits = 6`).
+pub fn totp_code(secret: [u8], unix_s: i64, step_s: i64, digits: u32) -> str {
+    let step = if step_s <= 0i64 { 30i64 } else { step_s }
+    let ctr = if unix_s < 0i64 { 0u64 } else { (unix_s / step).to_u64() }
+    hotp_code(secret, ctr, digits)
+}
+
+/// Verifies a TOTP code across `[-skew_steps, +skew_steps]` (clamped to `0..=10`),
+/// returning the matched time-step counter for caller replay prevention.
+pub fn verify_totp_step(secret: [u8], submitted: str, unix_s: i64, step_s: i64, skew_steps: i64, digits: u32) -> Option<u64> {
+    if step_s <= 0i64 || (digits != 6u32 && digits != 8u32) { return .None }
+    let skew = if skew_steps < 0i64 { 0i64 } else if skew_steps > 10i64 { 10i64 } else { skew_steps }
+    let cur = if unix_s < 0i64 { 0i64 } else { unix_s / step_s }
+    let s = submitted.trim()
+    let matched_ctr: Option<u64> = .None
+    let k = -skew
+    while k <= skew {
+        let valid_ctr = if k < 0i64 { cur >= -k } else { cur <= 9223372036854775807i64 - k }
+        if valid_ctr {
+            let ctr = (cur + k).to_u64()
+            let expected = hotp_code(secret, ctr, digits)
+            if ct_eq_s(expected, s) { matched_ctr = .Some(ctr) }
+        }
+        k += 1i64
+    }
+    matched_ctr
+}
+
+/// Verifies a TOTP code across `[-skew_steps, +skew_steps]` using constant-time comparison.
+pub fn verify_totp(secret: [u8], submitted: str, unix_s: i64, step_s: i64, skew_steps: i64, digits: u32) -> bool {
+    verify_totp_step(secret, submitted, unix_s, step_s, skew_steps, digits) is .Some(_)
+}
+
+fn pct_encode(s: str) -> str {
+    let hex_chars: [u8] = "0123456789ABCDEF"
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    for i: u64 in 0..b.len() {
+        let c = b[i]
+        let unreserved = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+            || c == '-' || c == '_' || c == '.' || c == '~'
+        if unreserved {
+            out.push_byte(c)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex_chars[((c >> 4u8) & 0x0fu8).to_u64()])
+            out.push_byte(hex_chars[(c & 0x0fu8).to_u64()])
+        }
+    }
+    out.to_str() ?? ""
+}
+
+pub fn otpauth_uri(issuer: str, account: str, secret: [u8]) -> str {
+    let b32 = std.enc.base32_str(secret, .StandardNoPad)
+    let iss_e = pct_encode(issuer)
+    let acc_e = pct_encode(account)
+    "otpauth://totp/${iss_e}:${acc_e}?secret=${b32}&issuer=${iss_e}&digits=6&period=30"
+}
+
+pub fn hash_secret_sha256(secret: str) -> str {
+    let b: [u8] = secret
+    let d = std.crypto.sha256(b)
+    std.enc.hex_str(d[..])
+}
+
+/// Generates a prefixed API key `(raw_key, sha256_hash)` so only the hash needs DB storage.
+pub fn generate_api_key(prefix: str) -> (str, str) needs { std.sys.Random } fails { SecurityError } {
+    let id_b = std.sys.Random.bytes(6u64) catch { _ => fail SecurityError.RngFailed }
+    let sec_b = std.sys.Random.bytes(24u64) catch { _ => fail SecurityError.RngFailed }
+    let raw = "${prefix}_${std.enc.hex_str(id_b.view_of())}_${std.enc.base64_str(sec_b.view_of(), .UrlNoPad)}"
+    let digest = hash_secret_sha256(raw)
+    (move raw, move digest)
+}
+
+pub fn verify_api_key(raw_key: str, stored_sha256_hex: str) -> bool {
+    ct_eq_s(hash_secret_sha256(raw_key.trim()), stored_sha256_hex.trim())
+}
+
+pub fn generate_recovery_codes(count: u64) -> Vec<(str, str)> needs { std.sys.Random } fails { SecurityError } {
+    let out = Vec.new<(str, str)>()
+    for _i: u64 in 0..count {
+        let r = std.sys.Random.bytes(10u64) catch { _ => fail SecurityError.RngFailed }
+        let hx = std.enc.hex_str(r.view_of())
+        let code = "${hx[0..5].clone()}-${hx[5..10].clone()}-${hx[10..15].clone()}-${hx[15..20].clone()}"
+        let h = hash_secret_sha256(code)
+        out.push((move code, move h))
+    }
+    out
+}
+
+/// Stripe-style webhook signature header: `t=<unix_s>,v1=<hmac_sha256_hex>`.
+pub fn sign_webhook(secret: [u8], timestamp_s: i64, payload: [u8]) -> str {
+    let msg = std.bytes.Bytes.new()
+    msg.push_i64(timestamp_s)
+    msg.push_byte('.')
+    msg.push_bytes(payload)
+    let mac = std.crypto.hmac_sha256(secret, msg.view_of())
+    "t=${timestamp_s},v1=${std.enc.hex_str(mac[..])}"
+}
+
+pub fn verify_webhook(secret: [u8], header_val: str, payload: [u8], now_s: i64, tolerance_s: i64) -> bool {
+    if secret.len() == 0u64 || tolerance_s < 0i64 { return false }
+    let ts_s = ""
+    let sigs = Vec.new<str>()
+    let parts = header_val.split(",")
+    for i: u64 in 0..parts.len() {
+        let p = parts[i].trim()
+        if p.starts_with("t=") {
+            if !ts_s.is_empty() { return false }
+            ts_s = p[2..p.len()].trim()
+        } else if p.starts_with("v1=") {
+            let sig = p[3..p.len()].trim()
+            if !sig.is_empty() { sigs.push(move sig) }
+        }
+    }
+    if ts_s.is_empty() || sigs.is_empty() { return false }
+    let ts = std.num.parse_i64(ts_s) catch { _ => return false }
+    let min_i = -9223372036854775807i64
+    let max_i = 9223372036854775807i64
+    let lo = if now_s > min_i + tolerance_s { now_s - tolerance_s } else { min_i }
+    let hi = if now_s < max_i - tolerance_s { now_s + tolerance_s } else { max_i }
+    if ts < lo || ts > hi { return false }
+    let msg = std.bytes.Bytes.new()
+    msg.push_i64(ts)
+    msg.push_byte('.')
+    msg.push_bytes(payload)
+    let matched = false
+    for i: u64 in 0..sigs.len() {
+        match (try std.enc.hex_decode_vec(sigs[i])) {
+            .Ok(tag) => {
+                if std.crypto.hmac_sha256_verify(secret, msg.view_of(), tag.view_of()) { matched = true }
+            },
+            .Err(_) => {},
+        }
+    }
+    matched
+}
+
+pub struct CorsPolicy {
+    pub allowed_origins: Vec<str>
+    pub allowed_methods: str = "GET, POST, PATCH, DELETE, OPTIONS"
+    pub allowed_headers: str = "Authorization, Content-Type, X-CSRF-Token, Idempotency-Key"
+    pub allow_credentials: bool = false
+    pub max_age_s: u64 = 600u64
+}
+
+fn has_ctl(s: str) -> bool {
+    let b: [u8] = s
+    for i: u64 in 0..b.len() {
+        if b[i] <= 0x1fu8 || b[i] == 0x7fu8 { return true }
+    }
+    false
+}
+
+pub fn cors_headers(policy: CorsPolicy, origin_hdr: Option<str>) -> Vec<(str, str)> {
+    let out = Vec.new<(str, str)>()
+    let .Some(orig_raw) = origin_hdr else { return out }
+    let orig = orig_raw.trim()
+    if orig.is_empty() || has_ctl(orig) { return out }
+    let matched = false
+    let wildcard = false
+    for i: u64 in 0..policy.allowed_origins.len() {
+        let a = policy.allowed_origins[i]
+        if a == "*" {
+            if !policy.allow_credentials { matched = true; wildcard = true; break }
+            continue
+        }
+        if a == orig { matched = true; break }
+    }
+    if !matched { return out }
+    out.push(("Access-Control-Allow-Origin", if wildcard { "*" } else { orig }))
+    out.push(("Vary", "Origin"))
+    out.push(("Access-Control-Allow-Methods", policy.allowed_methods.clone()))
+    out.push(("Access-Control-Allow-Headers", policy.allowed_headers.clone()))
+    out.push(("Access-Control-Max-Age", "${policy.max_age_s}"))
+    if policy.allow_credentials && !wildcard {
+        out.push(("Access-Control-Allow-Credentials", "true"))
+    }
+    out
+}
+
+/// Validates relative redirect targets only (rejects //evil.com, schemes, backslashes, CRLF).
+pub fn is_safe_redirect(target: str) -> bool {
+    if target.is_empty() || !target.starts_with("/") || target.starts_with("//") { return false }
+    let b: [u8] = target
+    for i: u64 in 0..b.len() {
+        if b[i] <= 0x1fu8 || b[i] == 0x7fu8 || b[i] == '\\' { return false }
+    }
+    true
+}
+
+pub fn is_sensitive_key(key: str) -> bool {
+    let k = std.text.ascii_lower_str(key.trim())
+    if k == "password" || k == "passwd" || k == "secret" || k == "token" || k == "csrf_token"
+        || k == "authorization" || k == "cookie" || k == "set-cookie" || k == "api_key"
+        || k == "x-api-key" || k == "x-csrf-token" || k == "private_key" || k == "encryption_key"
+        || k == "jwt_secret" || k == "access_token" || k == "refresh_token" || k == "id_token"
+        || k == "dracula_api_key" || k == "dracula_jwt_secret" || k == "dracula_encryption_key"
+        || k == "dracula_redis_password" || k == "dracula_session" || k == "password_hash"
+        || k == "database_url" || k == "redis_url" || k == "client_secret"
+        || k == "totp_secret" || k == "recovery_code" {
+        return true
+    }
+    k.ends_with("_secret") || k.ends_with("_token") || k.ends_with("_password") || k.ends_with("_key")
+}
+
+pub fn redact_value(key: str, val: str) -> str {
+    if is_sensitive_key(key) { "[REDACTED]" } else { val.clone() }
+}
+
+pub fn hsts_header(max_age_s: u64, include_subdomains: bool) -> (str, str) {
+    if include_subdomains {
+        ("Strict-Transport-Security", "max-age=${max_age_s}; includeSubDomains")
+    } else {
+        ("Strict-Transport-Security", "max-age=${max_age_s}")
+    }
+}

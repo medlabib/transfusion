@@ -1,4 +1,4 @@
-/// Unit and MemFs integration tests for Dracula v0.2.0-alpha batteries.
+/// Unit and MemFs integration tests for Dracula v0.3.0-alpha batteries.
 namespace dracula
 
 fn test_cfg(api_key: str, require_auth: bool) -> DraculaConfig {
@@ -8,6 +8,7 @@ fn test_cfg(api_key: str, require_auth: bool) -> DraculaConfig {
         db_path: "/db",
         database_url: "",
         redis_url: "",
+        redis_password: "",
         api_key: api_key.clone(),
         require_auth: require_auth,
         session_ttl_s: 3600i64,
@@ -17,6 +18,11 @@ fn test_cfg(api_key: str, require_auth: bool) -> DraculaConfig {
         cookie_secure: false,
         tls_cert: "",
         tls_key: "",
+        encryption_key: "",
+        jwt_secret: "",
+        cors_origins: "",
+        public_metrics: false,
+        json_logs: false,
     }
 }
 
@@ -66,14 +72,14 @@ test "parse_ipv4 and driver detection" {
     assert sqlite_path_from_url("sqlite:///tmp/a.db", "x.db") == "/tmp/a.db"
 }
 
-test "ORM DDL, QuerySet, migrations v3, Argon2id users, sessions, jobs, TTL prune, Admin XSS escape, and MCP on MemFs" {
+test "ORM DDL, QuerySet, migrations v4, Argon2id users, sessions, jobs, TTL prune, Admin XSS escape, and MCP on MemFs" {
     provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
         let db = bsqlite.Database.open_writer("/dracula_v2_test.db", "")?
         defer bsqlite.Database.close(move db)
         let _ = db.exec("PRAGMA foreign_keys=ON;")?
 
-        // Schema migrations v1 -> v3 are idempotent.
-        assert migrate(mut db)? == 3i64
+        // Schema migrations v1 -> v4 are idempotent.
+        assert migrate(mut db)? == 4i64
         assert migrate(mut db)? == 0i64
         assert current_schema_version(mut db)? == SCHEMA_VERSION
 

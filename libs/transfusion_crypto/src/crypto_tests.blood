@@ -1,0 +1,58 @@
+namespace transfusion_crypto
+
+test "AES-256-GCM and ChaCha20-Poly1305 envelopes, rotation, AAD binding, HKDF, blind index, tokens, and Ed25519" {
+    provide { std.sys.Random.Live, std.sys.Clock.Live } {
+        let k1 = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+        let k2 = "ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100"
+        let kr = Keyring.from_hex("k1", k1, .Aes256Gcm)?
+        let env1 = seal_field(kr, "items.notes", "secret fangs")?
+        assert env1.starts_with("enc:v1:k1:aes256gcm:")
+        assert open_field(kr, "items.notes", env1)? == "secret fangs"
+        // Wrong AAD must fail authentication.
+        assert (try open_field(kr, "other.table", env1)) is .Err
+        // Unencrypted or unknown prefixes must fail closed.
+        assert (try open_field(kr, "items.notes", "legacy plain")) is .Err
+        assert (try open_field(kr, "items.notes", "enc:v2:k1:aes256gcm:a:b")) is .Err
+        assert open_field(kr, "items.notes", "")? == ""
+
+        // Rotate active key to k2 with ChaCha20-Poly1305; old k1 AES-256-GCM envelopes remain readable
+        // and cross-algorithm header tampering is rejected.
+        kr.add_key_hex_alg("k2", k2, .ChaCha20Poly1305, true)?
+        let env2 = seal_field(kr, "items.notes", "rotated secret")?
+        assert env2.starts_with("enc:v1:k2:chacha20poly1305:")
+        assert open_field(kr, "items.notes", env1)? == "secret fangs"
+        assert open_field(kr, "items.notes", env2)? == "rotated secret"
+        assert (try kr.add_key_hex("k1", k2, false)) is .Err
+
+        // Expiring token round-trip and expiry failure.
+        let tok = seal_token(kr, "invite", "user:42", 60i64)?
+        assert open_token(kr, "invite", tok)? == "user:42"
+        assert (try open_token(kr, "reset", tok)) is .Err
+        let expired = seal_token(kr, "invite", "old", -5i64)?
+        assert (try open_token(kr, "invite", expired)) is .Err
+
+        // HKDF subkey & blind index determinism + domain separation.
+        let m_bytes = std.enc.hex_decode_vec(k1)?
+        let dk1 = derive_key32(m_bytes.view_of(), "enc")?
+        let dk2 = derive_key32(m_bytes.view_of(), "idx")?
+        assert dk1 != dk2
+        let bi1 = blind_index(dk2[..], "vlad@castle.org")
+        let bi2 = blind_index(dk2[..], "vlad@castle.org")
+        assert bi1 == bi2 && bi1.len() == 64u64
+
+        // HMAC & Ed25519 sign/verify.
+        let msg: [u8] = "transfusion"
+        let mac = sign_hmac_b64(dk1[..], msg)
+        assert verify_hmac_b64(dk1[..], msg, mac)
+        assert !verify_hmac_b64(dk2[..], msg, mac)
+
+        let seed = std.crypto.ed25519_keygen()?
+        let pub_k = std.crypto.ed25519_public(seed)
+        let sig = ed25519_sign_b64(seed, msg)
+        assert ed25519_verify_b64(pub_k, msg, sig)
+        let bad_msg: [u8] = "tampered"
+        assert !ed25519_verify_b64(pub_k, bad_msg, sig)
+
+        kr.wipe()
+    }
+}

@@ -1,0 +1,65 @@
+namespace transfusion_security
+
+test "JWT HS256/EdDSA strict alg policy, RFC 6238 TOTP, API keys, webhooks, CORS, redirects, redaction" {
+    provide { std.sys.Random.Live, std.sys.Clock.Live } {
+        let secret: [u8] = "0123456789abcdef0123456789abcdef"
+        let claims = JwtClaims { sub: "user_1", role: "admin", iss: "dracula", aud: "api", jti: "j1", iat: 1000i64, nbf: 1000i64, exp: 2000i64 }
+        let tok = jwt_sign_hs256(secret, claims)?
+        let pol = JwtPolicy { allowed_algs: [.Hs256], issuer: "dracula", audience: "api", leeway_s: 10i64 }
+        let verified = jwt_verify_hs256(tok, secret, pol, 1500i64)?
+        assert verified.sub == "user_1" && verified.role == "admin"
+        assert (try jwt_verify_hs256(tok, secret, pol, 2500i64)) is .Err
+        let wrong_pol = JwtPolicy { allowed_algs: [.EdDsa], issuer: "dracula", audience: "api", leeway_s: 10i64 }
+        assert (try jwt_verify_hs256(tok, secret, wrong_pol, 1500i64)) is .Err
+        // Reject alg:none token unconditionally.
+        let none_tok = "eyJhbGciOiJub25lIn0.eyJzdWIiOiJhZG1pbiIsImV4cCI6OTk5OTk5OTk5OX0."
+        assert (try jwt_verify_hs256(none_tok, secret, pol, 1500i64)) is .Err
+
+        let seed = std.crypto.ed25519_keygen()?
+        let pub_k = std.crypto.ed25519_public(seed)
+        let ed_tok = jwt_sign_eddsa(seed, claims)
+        let ed_pol = JwtPolicy { allowed_algs: [.EdDsa], issuer: "dracula", audience: "api", leeway_s: 10i64 }
+        assert jwt_verify_eddsa(ed_tok, pub_k, ed_pol, 1500i64)?.sub == "user_1"
+
+        // RFC 4226 test vector: secret = "12345678901234567890", counter = 0 -> 755224
+        let totp_sec: [u8] = "12345678901234567890"
+        assert hotp_code(totp_sec, 0u64, 6u32) == "755224"
+        assert hotp_code(totp_sec, 1u64, 6u32) == "287082"
+        let code = totp_code(totp_sec, 1700000000i64, 30i64, 6u32)
+        assert verify_totp(totp_sec, code, 1700000025i64, 30i64, 1i64, 6u32)
+        assert !verify_totp(totp_sec, "000000", 1700000000i64, 30i64, 1i64, 6u32)
+        assert otpauth_uri("Dracula", "vlad", totp_sec).starts_with("otpauth://totp/Dracula:vlad?secret=")
+
+        let (ak, ah) = generate_api_key("drac")?
+        assert ak.starts_with("drac_") && verify_api_key(ak, ah) && !verify_api_key("wrong", ah)
+        let rc = generate_recovery_codes(3u64)?
+        assert rc.len() == 3u64 && verify_api_key(rc[0].0, rc[0].1)
+
+        let body: [u8] = "{\"event\":\"paid\"}"
+        let wh = sign_webhook(secret, 1700000000i64, body)
+        assert verify_webhook(secret, wh, body, 1700000030i64, 300i64)
+        assert !verify_webhook(secret, wh, body, 1700001000i64, 300i64)
+
+        let cp = CorsPolicy { allowed_origins: ["https://app.example"], allow_credentials: true }
+        assert cors_headers(cp, .Some("https://app.example")).len() == 6u64
+        assert cors_headers(cp, .Some("https://evil.example")).is_empty()
+        let bad_cp = CorsPolicy { allowed_origins: ["*"], allow_credentials: true }
+        assert cors_headers(bad_cp, .Some("https://evil.example")).is_empty()
+
+        assert is_safe_redirect("/admin/items")
+        assert !is_safe_redirect("//evil.com")
+        assert !is_safe_redirect("https://evil.com")
+        assert !is_safe_redirect("/ok\r\nSet-Cookie: x=1")
+        assert redact_value("Authorization", "Bearer abc") == "[REDACTED]"
+        assert redact_value("path", "/health") == "/health"
+        assert redact_value("access_token", "tok") == "[REDACTED]"
+
+        // Audit regressions: webhook overflow & rotation, Origin: * w/ creds, otpauth encoding, TOTP replay step.
+        assert !verify_webhook(secret, "t=-9223372036854775808,v1=00", body, 1700000030i64, 300i64)
+        let wh_rot = "${wh},v1=deadbeef"
+        assert verify_webhook(secret, wh_rot, body, 1700000030i64, 300i64)
+        assert cors_headers(bad_cp, .Some("*")).is_empty()
+        assert otpauth_uri("Dracula & Co", "a b", totp_sec).contains("Dracula%20%26%20Co:a%20b")
+        assert verify_totp_step(totp_sec, code, 1700000025i64, 30i64, 1i64, 6u32) is .Some(_)
+    }
+}

@@ -1,0 +1,519 @@
+/// Pydantic-style declarative schema validation, coercion, and JSON Schema Draft 2020-12 export.
+namespace transfusion_schema
+
+@derive(Eq, Show)
+pub enum FieldKind {
+    Str
+    Int
+    Bool
+    Email
+    Slug
+    Url
+    Uuid
+    Enum
+}
+
+@derive(Eq, Show)
+pub struct FieldRule {
+    pub name: str
+    pub kind: FieldKind
+    pub required: bool = true
+    pub has_default: bool = false
+    pub default_str: str = ""
+    pub default_i64: i64 = 0i64
+    pub default_bool: bool = false
+    pub min_len: u64 = 0u64
+    pub max_len: u64 = 4096u64
+    pub min_i64: i64 = -9223372036854775807i64
+    pub max_i64: i64 = 9223372036854775807i64
+    pub trim: bool = false
+    pub lower: bool = false
+    pub enum_values: Vec<str> = []
+    pub description: str = ""
+}
+
+pub struct Schema {
+    pub title: str
+    pub fields: Vec<FieldRule>
+    pub forbid_extra: bool = false
+}
+
+@derive(Eq, Show)
+pub struct ValidationIssue {
+    pub field: str
+    pub code: str
+    pub message: str
+}
+
+pub struct ValidatedData {
+    pub strs: Map<str, str>
+    pub ints: Map<str, i64>
+    pub bools: Map<str, bool>
+    pub issues: Vec<ValidationIssue>
+}
+
+pub fn ValidatedData.ok(v: ValidatedData) -> bool {
+    v.issues.is_empty()
+}
+
+pub fn ValidatedData.get_str(v: ValidatedData, name: str) -> Option<str> {
+    v.strs.lookup(name)
+}
+
+pub fn ValidatedData.get_i64(v: ValidatedData, name: str) -> Option<i64> {
+    v.ints.lookup(name)
+}
+
+pub fn ValidatedData.get_bool(v: ValidatedData, name: str) -> Option<bool> {
+    v.bools.lookup(name)
+}
+
+pub fn FieldRule.str_field(name: str, required: bool, min_len: u64, max_len: u64) -> FieldRule {
+    FieldRule { name: name.clone(), kind: .Str, required: required, min_len: min_len, max_len: max_len, trim: true }
+}
+
+pub fn FieldRule.int_field(name: str, required: bool, min_v: i64, max_v: i64) -> FieldRule {
+    FieldRule { name: name.clone(), kind: .Int, required: required, min_i64: min_v, max_i64: max_v }
+}
+
+pub fn FieldRule.bool_field(name: str, required: bool, default_v: bool) -> FieldRule {
+    FieldRule { name: name.clone(), kind: .Bool, required: required, has_default: !required, default_bool: default_v }
+}
+
+pub fn FieldRule.email_field(name: str, required: bool) -> FieldRule {
+    FieldRule { name: name.clone(), kind: .Email, required: required, min_len: 3u64, max_len: 254u64, trim: true, lower: true }
+}
+
+pub fn FieldRule.slug_field(name: str, required: bool, max_len: u64) -> FieldRule {
+    FieldRule { name: name.clone(), kind: .Slug, required: required, min_len: 1u64, max_len: max_len, trim: true, lower: true }
+}
+
+pub fn FieldRule.url_field(name: str, required: bool) -> FieldRule {
+    FieldRule { name: name.clone(), kind: .Url, required: required, min_len: 8u64, max_len: 2048u64, trim: true }
+}
+
+pub fn FieldRule.uuid_field(name: str, required: bool) -> FieldRule {
+    FieldRule { name: name.clone(), kind: .Uuid, required: required, min_len: 36u64, max_len: 36u64, trim: true, lower: true }
+}
+
+pub fn FieldRule.enum_field(name: str, required: bool, move values: Vec<str>, default_v: str) -> FieldRule {
+    FieldRule { name: name.clone(), kind: .Enum, required: required, has_default: !required && !default_v.is_empty(), default_str: default_v.clone(), trim: true, enum_values: move values }
+}
+
+fn is_hex(c: u8) -> bool {
+    (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+pub fn is_valid_slug(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() == 0u64 { return false }
+    let first = b[0]
+    let last = b[b.len() - 1u64]
+    if first == '-' || first == '_' || last == '-' || last == '_' { return false }
+    for i: u64 in 0..b.len() {
+        let c = b[i]
+        let ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn is_valid_email(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() < 3u64 || b.len() > 254u64 { return false }
+    let at_count: u64 = 0u64
+    let at_pos: u64 = 0u64
+    for i: u64 in 0..b.len() {
+        let c = b[i]
+        if c <= 0x20u8 || c == 0x7fu8 || c == '"' || c == '\'' || c == '<' || c == '>' || c == '/' || c == '\\' || c == ',' || c == ';' {
+            return false
+        }
+        if c == '@' { at_count += 1u64; at_pos = i }
+    }
+    if at_count != 1u64 || at_pos == 0u64 || at_pos + 2u64 >= b.len() { return false }
+    let domain = s[at_pos + 1u64..b.len()].clone()
+    if !domain.contains(".") || domain.starts_with(".") || domain.ends_with(".") { return false }
+    if domain.contains("..") { return false }
+    true
+}
+
+pub fn is_valid_http_url(s: str) -> bool {
+    let rest = if s.starts_with("https://") { s[8..s.len()].clone() }
+        else if s.starts_with("http://") { s[7..s.len()].clone() }
+        else { return false }
+    let b: [u8] = rest
+    if b.len() == 0u64 { return false }
+    let auth_end = b.len()
+    for i: u64 in 0..b.len() {
+        let c = b[i]
+        if c <= 0x20u8 || c == 0x7fu8 || c == '\\' { return false }
+        if auth_end == b.len() && (c == '/' || c == '?' || c == '#') {
+            auth_end = i
+        }
+    }
+    auth_end > 0u64
+}
+
+pub fn is_valid_uuid(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() != 36u64 { return false }
+    for i: u64 in 0..36u64 {
+        if i == 8u64 || i == 13u64 || i == 18u64 || i == 23u64 {
+            if b[i] != '-' { return false }
+        } else if !is_hex(b[i]) {
+            return false
+        }
+    }
+    true
+}
+
+fn push_json_escaped(mut out: std.bytes.Bytes, s: str) {
+    std.json.push_str_with(mut out, s, std.json.PutStrOptions { escape_del: false, escape_non_ascii: false })
+}
+
+fn has_field(schema: Schema, name: str) -> bool {
+    for i: u64 in 0..schema.fields.len() {
+        if schema.fields[i].name == name { return true }
+    }
+    false
+}
+
+fn skip_ws(b: [u8], mut i: u64) {
+    while i < b.len() && (b[i] == ' ' || b[i] == '\t' || b[i] == '\r' || b[i] == '\n') { i += 1u64 }
+}
+
+fn read_json_key(b: [u8], mut i: u64) -> Option<str> {
+    if i >= b.len() || b[i] != '"' { return .None }
+    i += 1u64
+    let out = std.bytes.Bytes.new()
+    while i < b.len() {
+        let c = b[i]
+        if c == '\\' && i + 1u64 < b.len() {
+            let esc = b[i + 1u64]
+            if esc == '"' || esc == '\\' || esc == '/' { out.push_byte(esc) }
+            else if esc == 'n' { out.push_byte('\n') }
+            else if esc == 'r' { out.push_byte('\r') }
+            else if esc == 't' { out.push_byte('\t') }
+            else { out.push_byte(esc) }
+            i += 2u64
+        } else if c == '"' {
+            i += 1u64
+            return match (try out.to_str()) {
+                .Ok(s) => .Some(move s),
+                .Err(_) => .None,
+            }
+        } else {
+            out.push_byte(c)
+            i += 1u64
+        }
+    }
+    .None
+}
+
+fn top_level_object_keys(raw_json: str) -> Vec<str> {
+    let keys = Vec.new<str>()
+    let b: [u8] = raw_json
+    let i: u64 = 0u64
+    skip_ws(b, mut i)
+    if i >= b.len() || b[i] != '{' { return keys }
+    i += 1u64
+    let depth: u64 = 1u64
+    let expect_key = true
+    let in_str = false
+    while i < b.len() && depth >= 1u64 {
+        skip_ws(b, mut i)
+        if i >= b.len() { break }
+        if depth == 1u64 && expect_key && !in_str {
+            if b[i] == '}' { break }
+            if read_json_key(b, mut i) is .Some(k) {
+                keys.push(move k)
+                expect_key = false
+                continue
+            }
+            break
+        }
+        let c = b[i]
+        if in_str {
+            if c == '\\' && i + 1u64 < b.len() { i += 2u64; continue }
+            if c == '"' { in_str = false }
+            i += 1u64
+            continue
+        }
+        if c == '"' { in_str = true }
+        else if c == '{' || c == '[' { depth += 1u64 }
+        else if c == '}' || c == ']' {
+            depth -= 1u64
+            if depth == 0u64 { break }
+        } else if c == ',' && depth == 1u64 {
+            expect_key = true
+        }
+        i += 1u64
+    }
+    keys
+}
+
+fn apply_str_transforms(rule: FieldRule, raw: str) -> str {
+    let v = if rule.trim { raw.trim() } else { raw }
+    if rule.lower { std.text.ascii_lower_str(v) } else { v }
+}
+
+fn check_str_rule(rule: FieldRule, raw: str, mut issues: Vec<ValidationIssue>) -> Option<str> {
+    let v = apply_str_transforms(rule, raw)
+    if v.len() < rule.min_len {
+        issues.push(ValidationIssue { field: rule.name.clone(), code: "min_length", message: "must be at least ${rule.min_len} bytes" })
+        return .None
+    }
+    if v.len() > rule.max_len {
+        issues.push(ValidationIssue { field: rule.name.clone(), code: "max_length", message: "must be at most ${rule.max_len} bytes" })
+        return .None
+    }
+    match rule.kind {
+        .Email => if !is_valid_email(v) {
+            issues.push(ValidationIssue { field: rule.name.clone(), code: "invalid_email", message: "must be a valid email address" })
+            return .None
+        },
+        .Slug => if !is_valid_slug(v) {
+            issues.push(ValidationIssue { field: rule.name.clone(), code: "invalid_slug", message: "must match [a-z0-9_-] without leading/trailing '-' or '_'" })
+            return .None
+        },
+        .Url => if !is_valid_http_url(v) {
+            issues.push(ValidationIssue { field: rule.name.clone(), code: "invalid_url", message: "must be an http:// or https:// URL" })
+            return .None
+        },
+        .Uuid => if !is_valid_uuid(v) {
+            issues.push(ValidationIssue { field: rule.name.clone(), code: "invalid_uuid", message: "must be a canonical UUID" })
+            return .None
+        },
+        .Enum => {
+            let found = false
+            for j: u64 in 0..rule.enum_values.len() {
+                if rule.enum_values[j] == v { found = true; break }
+            }
+            if !found {
+                issues.push(ValidationIssue { field: rule.name.clone(), code: "invalid_enum", message: "value not in allowed enum set" })
+                return .None
+            }
+        },
+        _ => {},
+    }
+    .Some(move v)
+}
+
+fn check_int_rule(rule: FieldRule, val: i64, mut issues: Vec<ValidationIssue>) -> Option<i64> {
+    if val < rule.min_i64 {
+        issues.push(ValidationIssue { field: rule.name.clone(), code: "min_value", message: "must be >= ${rule.min_i64}" })
+        return .None
+    }
+    if val > rule.max_i64 {
+        issues.push(ValidationIssue { field: rule.name.clone(), code: "max_value", message: "must be <= ${rule.max_i64}" })
+        return .None
+    }
+    .Some(val)
+}
+
+fn apply_default(rule: FieldRule, mut out: ValidatedData) {
+    match rule.kind {
+        .Int => out.ints.insert(rule.name.clone(), rule.default_i64),
+        .Bool => out.bools.insert(rule.name.clone(), rule.default_bool),
+        _ => out.strs.insert(rule.name.clone(), rule.default_str.clone()),
+    }
+}
+
+/// Validates a JSON object string against `schema` and returns typed values + field-level issues.
+pub fn validate_json(schema: Schema, raw_json: str) -> ValidatedData {
+    let out = ValidatedData { strs: Map.new<str, str>(), ints: Map.new<str, i64>(), bools: Map.new<str, bool>(), issues: Vec.new<ValidationIssue>() }
+    let bytes: [u8] = raw_json
+    let cur = std.json.Cursor.new(bytes)
+    let rk = cur.kind() catch {
+        _ => {
+            out.issues.push(ValidationIssue { field: "$", code: "invalid_json", message: "could not parse JSON input" })
+            return move out
+        },
+    }
+    if !(rk is .Object) {
+        out.issues.push(ValidationIssue { field: "$", code: "invalid_type", message: "expected JSON object" })
+        return move out
+    }
+    if schema.forbid_extra {
+        let keys = top_level_object_keys(raw_json)
+        for i: u64 in 0..keys.len() {
+            if !has_field(schema, keys[i]) {
+                out.issues.push(ValidationIssue { field: keys[i].clone(), code: "extra_field", message: "unknown field not allowed" })
+            }
+        }
+    }
+    for i: u64 in 0..schema.fields.len() {
+        let rule = schema.fields[i]
+        let f_opt = match (try cur.get_field(rule.name)) {
+            .Ok(opt) => opt,
+            .Err(_) => {
+                out.issues.push(ValidationIssue { field: rule.name.clone(), code: "invalid_json", message: "field parse error" })
+                continue
+            },
+        }
+        let .Some(fc) = f_opt else {
+            if rule.required {
+                out.issues.push(ValidationIssue { field: rule.name.clone(), code: "required", message: "field is required" })
+            } else if rule.has_default {
+                apply_default(rule, mut out)
+            }
+            continue
+        }
+        let fk = fc.kind() catch {
+            _ => {
+                out.issues.push(ValidationIssue { field: rule.name.clone(), code: "invalid_json", message: "malformed field value" })
+                continue
+            },
+        }
+        if fk is .Null {
+            if rule.required {
+                out.issues.push(ValidationIssue { field: rule.name.clone(), code: "required", message: "field cannot be null" })
+            } else if rule.has_default {
+                apply_default(rule, mut out)
+            }
+            continue
+        }
+        match rule.kind {
+            .Int => {
+                match (try cur.opt_i64(rule.name)) {
+                    .Ok(.Some(n)) => if check_int_rule(rule, n, mut out.issues) is .Some(v) { out.ints.insert(rule.name.clone(), v) },
+                    _ => out.issues.push(ValidationIssue { field: rule.name.clone(), code: "invalid_type", message: "expected integer" }),
+                }
+            },
+            .Bool => {
+                match (try cur.opt_bool(rule.name)) {
+                    .Ok(.Some(b)) => out.bools.insert(rule.name.clone(), b),
+                    _ => out.issues.push(ValidationIssue { field: rule.name.clone(), code: "invalid_type", message: "expected boolean" }),
+                }
+            },
+            _ => {
+                match (try cur.opt_str(rule.name)) {
+                    .Ok(.Some(s)) => if check_str_rule(rule, s, mut out.issues) is .Some(v) { out.strs.insert(rule.name.clone(), move v) },
+                    _ => out.issues.push(ValidationIssue { field: rule.name.clone(), code: "invalid_type", message: "expected string" }),
+                }
+            },
+        }
+    }
+    move out
+}
+
+/// Validates a string key/value form map (with integer/bool coercion).
+pub fn validate_form(schema: Schema, form: Map<str, str>) -> ValidatedData {
+    let out = ValidatedData { strs: Map.new<str, str>(), ints: Map.new<str, i64>(), bools: Map.new<str, bool>(), issues: Vec.new<ValidationIssue>() }
+    if schema.forbid_extra {
+        let fkeys = form.keys()
+        for i: u64 in 0..fkeys.len() {
+            if !has_field(schema, fkeys[i]) {
+                out.issues.push(ValidationIssue { field: fkeys[i].clone(), code: "extra_field", message: "unknown field not allowed" })
+            }
+        }
+    }
+    for i: u64 in 0..schema.fields.len() {
+        let rule = schema.fields[i]
+        let .Some(raw) = form.lookup(rule.name) else {
+            if rule.required {
+                out.issues.push(ValidationIssue { field: rule.name.clone(), code: "required", message: "field is required" })
+            } else if rule.has_default {
+                apply_default(rule, mut out)
+            }
+            continue
+        }
+        match rule.kind {
+            .Int => {
+                let n = std.num.parse_i64(raw.trim()) catch {
+                    _ => {
+                        out.issues.push(ValidationIssue { field: rule.name.clone(), code: "invalid_type", message: "expected integer" })
+                        continue
+                    },
+                }
+                if check_int_rule(rule, n, mut out.issues) is .Some(v) { out.ints.insert(rule.name.clone(), v) }
+            },
+            .Bool => {
+                let low = std.text.ascii_lower_str(raw.trim())
+                if low == "true" || low == "1" || low == "on" || low == "yes" {
+                    out.bools.insert(rule.name.clone(), true)
+                } else if low == "false" || low == "0" || low == "off" || low == "no" {
+                    out.bools.insert(rule.name.clone(), false)
+                } else {
+                    out.issues.push(ValidationIssue { field: rule.name.clone(), code: "invalid_type", message: "expected boolean" })
+                }
+            },
+            _ => if check_str_rule(rule, raw, mut out.issues) is .Some(v) { out.strs.insert(rule.name.clone(), move v) },
+        }
+    }
+    move out
+}
+
+pub fn errors_json(issues: [ValidationIssue]) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("[")
+    for i: u64 in 0..issues.len() {
+        if i > 0u64 { out.push_str(",") }
+        out.push_str("{\"field\":")
+        push_json_escaped(mut out, issues[i].field)
+        out.push_str(",\"code\":")
+        push_json_escaped(mut out, issues[i].code)
+        out.push_str(",\"message\":")
+        push_json_escaped(mut out, issues[i].message)
+        out.push_str("}")
+    }
+    out.push_str("]")
+    out.to_str() ?? "[]"
+}
+
+/// Generates a JSON Schema Draft 2020-12 object directly from a runtime Schema definition.
+pub fn to_json_schema(schema: Schema) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"$$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"title\":")
+    push_json_escaped(mut out, schema.title)
+    out.push_str(",\"type\":\"object\",\"properties\":{")
+    let req = Vec.new<str>()
+    for i: u64 in 0..schema.fields.len() {
+        let f = schema.fields[i]
+        if i > 0u64 { out.push_str(",") }
+        push_json_escaped(mut out, f.name)
+        out.push_str(":{")
+        match f.kind {
+            .Int => {
+                out.push_str("\"type\":\"integer\",\"minimum\":")
+                out.push_i64(f.min_i64)
+                out.push_str(",\"maximum\":")
+                out.push_i64(f.max_i64)
+            },
+            .Bool => out.push_str("\"type\":\"boolean\""),
+            .Email => out.push_str("\"type\":\"string\",\"format\":\"email\",\"minLength\":${f.min_len},\"maxLength\":${f.max_len}"),
+            .Url => out.push_str("\"type\":\"string\",\"format\":\"uri\",\"minLength\":${f.min_len},\"maxLength\":${f.max_len}"),
+            .Uuid => out.push_str("\"type\":\"string\",\"format\":\"uuid\""),
+            .Slug => out.push_str("\"type\":\"string\",\"pattern\":\"^[a-z0-9][a-z0-9_-]*[a-z0-9]$|^[a-z0-9]$\",\"minLength\":${f.min_len},\"maxLength\":${f.max_len}"),
+            .Enum => {
+                out.push_str("\"type\":\"string\",\"enum\":[")
+                for j: u64 in 0..f.enum_values.len() {
+                    if j > 0u64 { out.push_str(",") }
+                    push_json_escaped(mut out, f.enum_values[j])
+                }
+                out.push_str("]")
+            },
+            .Str => out.push_str("\"type\":\"string\",\"minLength\":${f.min_len},\"maxLength\":${f.max_len}"),
+        }
+        if !f.description.is_empty() {
+            out.push_str(",\"description\":")
+            push_json_escaped(mut out, f.description)
+        }
+        out.push_str("}")
+        if f.required { req.push(f.name.clone()) }
+    }
+    out.push_str("}")
+    if !req.is_empty() {
+        out.push_str(",\"required\":[")
+        for i: u64 in 0..req.len() {
+            if i > 0u64 { out.push_str(",") }
+            push_json_escaped(mut out, req[i])
+        }
+        out.push_str("]")
+    }
+    if schema.forbid_extra {
+        out.push_str(",\"additionalProperties\":false")
+    }
+    out.push_str("}")
+    out.to_str() ?? "{}"
+}
