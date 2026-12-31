@@ -15,12 +15,12 @@
   <a href="https://github.com/medlabib/bloodanything"><img src="https://img.shields.io/badge/ported%20with-bloodanything%20(8.00x)-b91c1c.svg" alt="Ported with bloodanything (8.00x)" /></a>
   <img src="https://img.shields.io/badge/libs-5%20standalone-6b1414.svg" alt="5 standalone libraries" />
   <img src="https://img.shields.io/badge/MCP-JSON--RPC%202.0-450a0a.svg" alt="MCP JSON-RPC 2.0" />
-  <a href="https://transfusion-docs-nsbfaundda-nw.a.run.app/docs"><img src="https://img.shields.io/badge/docs-live-181715.svg" alt="Live documentation" /></a>
+  <a href="https://medlabib.github.io/transfusion/docs/"><img src="https://img.shields.io/badge/docs-live-181715.svg" alt="Live documentation" /></a>
 </p>
 
 <p align="center">
-  <a href="https://transfusion-docs-nsbfaundda-nw.a.run.app/">Live site</a> ·
-  <a href="https://transfusion-docs-nsbfaundda-nw.a.run.app/docs">Docs</a> ·
+  <a href="https://medlabib.github.io/transfusion/">Live site</a> ·
+  <a href="https://medlabib.github.io/transfusion/docs/">Docs</a> ·
   <a href="https://github.com/medlabib/transfusion/releases">Releases</a> ·
   <a href="https://github.com/medlabib/transfusion/tags">Tags</a> ·
   <a href="#libraries">Libraries</a> ·
@@ -219,7 +219,7 @@ The reactor is single-process and single-threaded with `MAX_CONNS = 64`. Request
 
 ## Further reading
 
-- [Live documentation site](https://transfusion-docs-nsbfaundda-nw.a.run.app/docs)
+- [Live documentation site](https://medlabib.github.io/transfusion/docs/)
 - [Architecture and audit history](docs/architecture.md)
 - [medlabib/bloodanything](https://github.com/medlabib/bloodanything)
 - [anomalyco/blood](https://github.com/anomalyco/blood)

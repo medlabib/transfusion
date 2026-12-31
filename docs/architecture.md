@@ -1,6 +1,6 @@
 # Architecture
 
-[README](../README.md) | [Live docs](https://transfusion-docs-nsbfaundda-nw.a.run.app/docs) | [Releases](https://github.com/medlabib/transfusion/releases) | [bloodanything](https://github.com/medlabib/bloodanything) | [Blood](https://github.com/anomalyco/blood)
+[README](../README.md) | [Live docs](https://medlabib.github.io/transfusion/docs/) | [Releases](https://github.com/medlabib/transfusion/releases) | [bloodanything](https://github.com/medlabib/bloodanything) | [Blood](https://github.com/anomalyco/blood)
 
 > Pre-alpha: Transfusion is not for production use.
 
