@@ -698,7 +698,8 @@ def test_graphql_read_only_schema_projection_and_security():
             assert jreq(base, "POST", "/graphql", {"query": "{ projects { id } }"})[0] == 401
             assert req(base, "GET", "/graphql/schema")[0] == 401
             st, _, sdl = req(base, "GET", "/graphql/schema", headers=auth)
-            assert st == 200 and "type Query" in sdl and "type Item" in sdl
+            assert st == 200 and "type Query" in sdl and "type Mutation" in sdl and "type Item" in sdl
+            assert "schema { query: Query mutation: Mutation }" in sdl
             assert "projects(limit: Int! = 20, offset: Int! = 0): [Project!]!" in sdl and "scalar Long" in sdl
             offline = subprocess.run([str(BIN), "schema", "graphql"], cwd=tmp, env=env,
                                      check=True, capture_output=True, text=True)
@@ -721,25 +722,53 @@ def test_graphql_read_only_schema_projection_and_security():
             from graphql import build_schema, graphql_sync
 
             reference_schema = build_schema(sdl)
-            def reference_items(_info, limit=20, offset=0, filter=None):
-                matches = [item]
-                if filter:
-                    for key, value in filter.items():
+            def filter_items(rows, flt):
+                matches = list(rows)
+                if flt:
+                    for key, value in flt.items():
                         if value is None:
                             continue
                         if key == "status":
                             value = value.lower()
                         matches = [row for row in matches if row[key] == value]
+                return matches
+
+            def make_item_ref():
+                return {**item, "project": proj_ref}
+
+            def resolve_proj_items(_info, limit=20, offset=0, filter=None):
+                matches = filter_items([make_item_ref()], filter)
+                matches = [row for row in matches if row["project_id"] == proj["id"]]
                 return matches[offset:offset + limit]
 
+            proj_ref = {**proj, "items": resolve_proj_items}
+            item_ref = make_item_ref()
+
+            def reference_items(_info, limit=20, offset=0, filter=None):
+                return filter_items([item_ref], filter)[offset:offset + limit]
+
+            def reference_projects_page(_info, limit=20, offset=0):
+                rows = [proj_ref]
+                return {"items": rows[offset:offset + limit], "total": len(rows), "limit": limit, "offset": offset, "has_more": offset < len(rows) and limit < (len(rows) - offset)}
+
+            def reference_items_page(_info, limit=20, offset=0, filter=None):
+                rows = filter_items([item_ref], filter)
+                return {"items": rows[offset:offset + limit], "total": len(rows), "limit": limit, "offset": offset, "has_more": offset < len(rows) and limit < (len(rows) - offset)}
+
             reference_root = {
-                "projects": lambda _info, limit=20, offset=0: [proj][offset:offset + limit],
+                "projects": lambda _info, limit=20, offset=0: [proj_ref][offset:offset + limit],
                 "items": reference_items,
-                "project": lambda _info, id: proj if id == proj["id"] else None,
-                "item": lambda _info, id: item if id == item["id"] else None,
+                "project": lambda _info, id: proj_ref if id == proj["id"] else None,
+                "item": lambda _info, id: item_ref if id == item["id"] else None,
+                "projectsPage": reference_projects_page,
+                "itemsPage": reference_items_page,
             }
             reference_cases = [
                 ("{ __typename projects { __typename id name } items { title project_id } }", None),
+                ("{ projects { id name items(limit: 5) { id title project { slug } } } }", None),
+                ("{ items { id title project { id name slug } } }", None),
+                ("{ projectsPage(limit: 1, offset: 0) { total limit offset has_more items { id items { title } } } }", None),
+                ("{ itemsPage(limit: 1, offset: 0, filter: {status: OPEN}) { total limit offset has_more items { title } } }", None),
                 ("{ items(filter: {status: OPEN}) { id title } }", None),
                 ("{ items(filter: {status: DONE}) { id } }", None),
                 ("query Filter($f: ItemFilter) { items(filter: $f) { title } }", {"f": {"status": "OPEN", "project_id": proj["id"]}}),
@@ -841,7 +870,10 @@ def test_graphql_read_only_schema_projection_and_security():
                 "{ items @include(if: 1) { id } }",
                 "query Q($v: Boolean) { items @include(if: $v) { id } }",
                 "query Q($v: Int = 1) { items @skip(if: $v) { id } }",
-                "mutation { deleteItem(id: 1) { id } }", "{ a: items { id } a: projects { id } }",
+                "subscription { items { id } }",
+                "mutation { __schema { queryType { name } } }",
+                "mutation { createProject(input: {name: \"MissingSlug\"}) { id } }",
+                "{ a: items { id } a: projects { id } }",
                 "{ a: items { id } b: items { id } c: items { id } d: items { id } e: items { id } }",
             ):
                 st, _, data = jreq(base, "POST", "/graphql", {"query": query}, auth)
@@ -1027,6 +1059,108 @@ def test_graphql_read_only_schema_projection_and_security():
             ):
                 st, _, data = jreq(base, "POST", "/graphql", payload, auth)
                 assert st == 400 and "errors" in data, (payload, st, data)
+
+        finally:
+            proc.terminate()
+            proc.wait(timeout=5)
+
+
+def test_graphql_mutations_rbac_idempotency_and_cache():
+    assert BIN.exists(), f"missing binary at {BIN}"
+    with tempfile.TemporaryDirectory() as tmp:
+        db = str(Path(tmp) / "graphql_p2.db")
+        env = clean_env(
+            TRANSFUSION_API_KEY=API_KEY,
+            TRANSFUSION_JWT_SECRET="transfusion-test-jwt-secret-key-32b!",
+        )
+        subprocess.run(
+            [str(BIN), "createsuperuser", "--db", db, "--username", "reader",
+             "--password", "reader-pass-99", "--role", "user"],
+            cwd=tmp, env=env, check=True, capture_output=True,
+        )
+        proc = subprocess.Popen(
+            [str(BIN), "serve", "--host", "127.0.0.1", "--port", "0", "--db", db],
+            cwd=tmp, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            base = f"http://127.0.0.1:{wait_port(proc)}"
+            auth = {"Authorization": f"Bearer {API_KEY}"}
+            cj = http.cookiejar.CookieJar()
+            opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj))
+            st, _, login = jreq(base, "POST", "/api/v1/auth/login",
+                                {"username": "reader", "password": "reader-pass-99"}, opener=opener)
+            assert st == 200
+            user_hdr = {"X-CSRF-Token": login["csrf_token"]}
+
+            st, _, proj = jreq(base, "POST", "/api/v1/projects", {"name": "Castle", "slug": "castle"}, auth)
+            assert st == 201
+            st, _, item = jreq(base, "POST", "/api/v1/items", {"title": "Guard", "project_id": proj["id"]}, auth)
+            assert st == 201
+
+            # RBAC parity with REST: user cannot read auditEvents or delete projects/items.
+            assert jreq(base, "POST", "/graphql", {"query": "{ auditEvents { id } }"}, user_hdr, opener=opener)[0] == 403
+            assert jreq(base, "POST", "/graphql", {"query": f"mutation {{ deleteItem(id: {item['id']}) {{ deleted }} }}"}, user_hdr, opener=opener)[0] == 403
+            assert jreq(base, "POST", "/graphql", {"query": f"mutation {{ deleteProject(id: {proj['id']}) {{ deleted }} }}"}, user_hdr, opener=opener)[0] == 403
+            # Mixed query + mutation lets user run the read operation.
+            mixed = "query Read { projects { slug } } mutation Del($id: Int!) { deleteItem(id: $id) { deleted } }"
+            st, _, data = jreq(base, "POST", "/graphql", {"query": mixed, "operationName": "Read"}, user_hdr, opener=opener)
+            assert st == 200 and data == {"data": {"projects": [{"slug": "castle"}]}}
+            # Session mutation without CSRF token returns 403.
+            create_proj_doc = {"query": 'mutation { createProject(input: {name: "Tower", slug: "tower"}) { id name slug } }'}
+            assert jreq(base, "POST", "/graphql", create_proj_doc, opener=opener)[0] == 403
+
+            # Warm REST items cache (MISS -> HIT).
+            st, hdr, _ = jreq(base, "GET", "/api/v1/items", headers=auth)
+            assert st == 200 and hdr["x-cache"] == "MISS"
+            st, hdr, _ = jreq(base, "GET", "/api/v1/items", headers=auth)
+            assert st == 200 and hdr["x-cache"] == "HIT"
+
+            # Idempotent GraphQL createProject via header key + replay + conflict.
+            idem_hdr = {**auth, "Idempotency-Key": "e2e-gql-proj-1"}
+            st, _, cp1 = jreq(base, "POST", "/graphql", create_proj_doc, idem_hdr)
+            assert st == 200 and cp1["data"]["createProject"]["slug"] == "tower"
+            new_pid = cp1["data"]["createProject"]["id"]
+            st, _, cp2 = jreq(base, "POST", "/graphql", create_proj_doc, idem_hdr)
+            assert st == 200 and cp2 == cp1
+            conflict_doc = {"query": 'mutation { createProject(input: {name: "Keep", slug: "keep"}) { id } }'}
+            assert jreq(base, "POST", "/graphql", conflict_doc, idem_hdr)[0] == 409
+            # Different actor using the same Idempotency-Key does not replay or conflict.
+            other_actor_doc = {"query": 'mutation { createProject(input: {name: "ReaderProj", slug: "reader-proj"}) { id slug } }'}
+            st, _, rp = jreq(base, "POST", "/graphql", other_actor_doc, {**user_hdr, "Idempotency-Key": "e2e-gql-proj-1"}, opener=opener)
+            assert st == 200 and rp["data"]["createProject"]["slug"] == "reader-proj"
+            # Explicit empty or whitespace Idempotency-Key header returns 400.
+            assert jreq(base, "POST", "/graphql", conflict_doc, {**auth, "Idempotency-Key": "   "})[0] == 400
+            assert jreq(base, "POST", "/graphql", conflict_doc, {**auth, "Idempotency-Key": ""})[0] == 400
+
+            # GraphQL mutation invalidates REST query cache.
+            create_item_doc = {"query": f'mutation {{ createItem(input: {{title: "Watch", status: IN_PROGRESS, priority: 2, project_id: {new_pid}}}) {{ id status project {{ slug }} }} }}'}
+            st, _, ci = jreq(base, "POST", "/graphql", create_item_doc, {**auth, "Idempotency-Key": "e2e-gql-item-1"})
+            assert st == 200 and ci["data"]["createItem"]["status"] == "in_progress"
+            assert ci["data"]["createItem"]["project"] == {"slug": "tower"}
+            new_iid = ci["data"]["createItem"]["id"]
+            st, hdr, rest_items = jreq(base, "GET", "/api/v1/items", headers=auth)
+            assert st == 200 and hdr["x-cache"] == "MISS"
+            assert any(r["id"] == new_iid for r in rest_items["items"])
+
+            # Update and privileged deletes.
+            upd_doc = {"query": f'mutation {{ updateItem(id: {new_iid}, input: {{status: DONE}}) {{ id status }} }}'}
+            st, _, ui = jreq(base, "POST", "/graphql", upd_doc, auth)
+            assert st == 200 and ui["data"]["updateItem"]["status"] == "done"
+            st, _, di = jreq(base, "POST", "/graphql", {"query": f"mutation {{ deleteItem(id: {new_iid}) {{ deleted id }} }}"}, auth)
+            assert st == 200 and di == {"data": {"deleteItem": {"deleted": True, "id": new_iid}}}
+            st, _, dp = jreq(base, "POST", "/graphql", {"query": f"mutation {{ deleteProject(id: {new_pid}) {{ deleted id }} }}"}, auth)
+            assert st == 200 and dp == {"data": {"deleteProject": {"deleted": True, "id": new_pid}}}
+
+            # Verify transactional audit records via REST /api/v1/audit and GraphQL auditEvents.
+            st, _, audit_rest = jreq(base, "GET", "/api/v1/audit?limit=50", headers=auth)
+            assert st == 200
+            actions = [ev["action"] for ev in audit_rest["events"]]
+            assert actions.count("graphql.createProject") == 2, actions
+            assert any(ev["actor"] == "reader" and ev["action"] == "graphql.createProject" for ev in audit_rest["events"]), audit_rest["events"]
+            for expected_act in ("graphql.createItem", "graphql.updateItem", "graphql.deleteItem", "graphql.deleteProject"):
+                assert actions.count(expected_act) == 1, (expected_act, actions)
+            st, _, audit_gql = jreq(base, "POST", "/graphql", {"query": "{ auditEvents(limit: 10) { action } }"}, auth)
+            assert st == 200 and len(audit_gql["data"]["auditEvents"]) >= 5
         finally:
             proc.terminate()
             proc.wait(timeout=5)

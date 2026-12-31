@@ -1,30 +1,110 @@
-/// Authenticated, read-only GraphQL API backed by the existing model repositories.
+/// Authenticated GraphQL execution API backed by the existing model repositories.
 namespace transfusion
 
 const GQL_DEFAULT_LIMIT: i64 = 20i64
 const GQL_DEFAULT_OFFSET: i64 = 0i64
+const MAX_BATCH_IDS: u64 = 64u64
+const MAX_BATCH_LOADED_ROWS: u64 = 400u64
+const MAX_GQL_SQL_QUERIES: u64 = 12u64
+const MAX_GQL_AUDIT_LIMIT: i64 = 200i64
 
 pub struct GraphqlReply {
     pub status: u16
     pub body: str
 }
 
+struct ProjectRec {
+    id: i64
+    name: str
+    slug: str
+    description: str
+    created_at: i64
+    updated_at: i64
+}
+
+struct ItemRec {
+    id: i64
+    title: str
+    status: str
+    priority: i64
+    notes: str
+    project_id: Option<i64>
+    created_at: i64
+    updated_at: i64
+}
+
 fn gql_error(status: u16, message: str) -> GraphqlReply {
     GraphqlReply { status: status, body: transfusion_graphql.error_json(message) }
+}
+
+fn gql_extract_error_message(body: str) -> str {
+    let b: [u8] = body
+    let cur = std.json.Cursor.new(b)
+    if (cur.get_field("error") catch { _ => .None }) is .Some(err_cur) {
+        if (err_cur.opt_str("message") catch { _ => .None }) is .Some(msg) {
+            if !msg.is_empty() { return msg }
+        }
+    }
+    "mutation failed"
 }
 
 fn item_filter_rule() -> transfusion_graphql.ArgumentRule {
     transfusion_graphql.ArgumentRule { name: "filter", scalar_type: "ItemFilter" }
 }
 
+fn idempotency_key_rule() -> transfusion_graphql.ArgumentRule {
+    transfusion_graphql.ArgumentRule { name: "idempotencyKey", scalar_type: "String" }
+}
+
+fn create_project_input_rule() -> transfusion_graphql.ArgumentRule {
+    transfusion_graphql.ArgumentRule { name: "input", scalar_type: "CreateProjectInput", required: true }
+}
+
+fn update_project_input_rule() -> transfusion_graphql.ArgumentRule {
+    transfusion_graphql.ArgumentRule { name: "input", scalar_type: "UpdateProjectInput", required: true }
+}
+
+fn create_item_input_rule() -> transfusion_graphql.ArgumentRule {
+    transfusion_graphql.ArgumentRule { name: "input", scalar_type: "CreateItemInput", required: true }
+}
+
+fn update_item_input_rule() -> transfusion_graphql.ArgumentRule {
+    transfusion_graphql.ArgumentRule { name: "input", scalar_type: "UpdateItemInput", required: true }
+}
+
 pub fn graphql_input_schema() -> transfusion_graphql.InputSchema {
     transfusion_graphql.InputSchema {
         enums: [transfusion_graphql.EnumRule { name: "ItemStatus", values: ["OPEN", "IN_PROGRESS", "DONE"] }],
-        objects: [transfusion_graphql.InputObjectRule { name: "ItemFilter", fields: [
-            transfusion_graphql.ArgumentRule { name: "status", scalar_type: "ItemStatus" },
-            transfusion_graphql.ArgumentRule { name: "project_id", min: 1i64, max: 2147483647i64 },
-            transfusion_graphql.ArgumentRule { name: "priority", min: 1i64, max: 5i64 },
-        ] }],
+        objects: [
+            transfusion_graphql.InputObjectRule { name: "ItemFilter", fields: [
+                transfusion_graphql.ArgumentRule { name: "status", scalar_type: "ItemStatus" },
+                transfusion_graphql.ArgumentRule { name: "project_id", min: 1i64, max: 2147483647i64 },
+                transfusion_graphql.ArgumentRule { name: "priority", min: 1i64, max: 5i64 },
+            ] },
+            transfusion_graphql.InputObjectRule { name: "CreateProjectInput", fields: [
+                transfusion_graphql.ArgumentRule { name: "name", scalar_type: "String", required: true },
+                transfusion_graphql.ArgumentRule { name: "slug", scalar_type: "String", required: true },
+                transfusion_graphql.ArgumentRule { name: "description", scalar_type: "String" },
+            ] },
+            transfusion_graphql.InputObjectRule { name: "UpdateProjectInput", fields: [
+                transfusion_graphql.ArgumentRule { name: "name", scalar_type: "String" },
+                transfusion_graphql.ArgumentRule { name: "description", scalar_type: "String" },
+            ] },
+            transfusion_graphql.InputObjectRule { name: "CreateItemInput", fields: [
+                transfusion_graphql.ArgumentRule { name: "title", scalar_type: "String", required: true },
+                transfusion_graphql.ArgumentRule { name: "status", scalar_type: "ItemStatus" },
+                transfusion_graphql.ArgumentRule { name: "priority", min: 1i64, max: 5i64 },
+                transfusion_graphql.ArgumentRule { name: "notes", scalar_type: "String" },
+                transfusion_graphql.ArgumentRule { name: "project_id", min: 1i64, max: 2147483647i64 },
+            ] },
+            transfusion_graphql.InputObjectRule { name: "UpdateItemInput", fields: [
+                transfusion_graphql.ArgumentRule { name: "title", scalar_type: "String" },
+                transfusion_graphql.ArgumentRule { name: "status", scalar_type: "ItemStatus" },
+                transfusion_graphql.ArgumentRule { name: "priority", min: 1i64, max: 5i64 },
+                transfusion_graphql.ArgumentRule { name: "notes", scalar_type: "String" },
+                transfusion_graphql.ArgumentRule { name: "project_id", min: 1i64, max: 2147483647i64 },
+            ] },
+        ],
     }
 }
 
@@ -35,20 +115,36 @@ pub fn graphql_rules() -> Vec<transfusion_graphql.FieldRule> {
     ]
     let item_args = paging.clone()
     item_args.push(item_filter_rule())
-    let id: Vec<transfusion_graphql.ArgumentRule> = [
-        transfusion_graphql.ArgumentRule { name: "id", min: 1i64, max: 2147483647i64, required: true },
+    let id_arg = transfusion_graphql.ArgumentRule { name: "id", min: 1i64, max: 2147483647i64, required: true }
+    let id: Vec<transfusion_graphql.ArgumentRule> = [id_arg.clone()]
+    let audit_args: Vec<transfusion_graphql.ArgumentRule> = [
+        transfusion_graphql.ArgumentRule { name: "limit", min: 1i64, max: MAX_GQL_AUDIT_LIMIT, required: true, default_value: .Some(GQL_DEFAULT_LIMIT) },
     ]
+    let idem = idempotency_key_rule()
     [
         transfusion_graphql.FieldRule { parent_type: "Query", name: "projects", child_type: "Project", output_type: "[Project!]!", arguments: paging.clone() },
-        transfusion_graphql.FieldRule { parent_type: "Query", name: "items", child_type: "Item", output_type: "[Item!]!", arguments: item_args },
+        transfusion_graphql.FieldRule { parent_type: "Query", name: "items", child_type: "Item", output_type: "[Item!]!", arguments: item_args.clone() },
         transfusion_graphql.FieldRule { parent_type: "Query", name: "project", child_type: "Project", output_type: "Project", arguments: id.clone() },
-        transfusion_graphql.FieldRule { parent_type: "Query", name: "item", child_type: "Item", output_type: "Item", arguments: id },
+        transfusion_graphql.FieldRule { parent_type: "Query", name: "item", child_type: "Item", output_type: "Item", arguments: id.clone() },
+        transfusion_graphql.FieldRule { parent_type: "Query", name: "projectsPage", child_type: "ProjectPage", output_type: "ProjectPage!", arguments: paging.clone() },
+        transfusion_graphql.FieldRule { parent_type: "Query", name: "itemsPage", child_type: "ItemPage", output_type: "ItemPage!", arguments: item_args.clone() },
+        transfusion_graphql.FieldRule { parent_type: "Query", name: "auditEvents", child_type: "AuditEvent", output_type: "[AuditEvent!]!", arguments: audit_args, required_role: "privileged" },
+
+        transfusion_graphql.FieldRule { parent_type: "Mutation", name: "createProject", child_type: "Project", output_type: "Project!", arguments: [create_project_input_rule(), idem.clone()] },
+        transfusion_graphql.FieldRule { parent_type: "Mutation", name: "updateProject", child_type: "Project", output_type: "Project!", arguments: [id_arg.clone(), update_project_input_rule(), idem.clone()] },
+        transfusion_graphql.FieldRule { parent_type: "Mutation", name: "deleteProject", child_type: "DeleteResult", output_type: "DeleteResult!", arguments: [id_arg.clone(), idem.clone()], required_role: "privileged" },
+        transfusion_graphql.FieldRule { parent_type: "Mutation", name: "createItem", child_type: "Item", output_type: "Item!", arguments: [create_item_input_rule(), idem.clone()] },
+        transfusion_graphql.FieldRule { parent_type: "Mutation", name: "updateItem", child_type: "Item", output_type: "Item!", arguments: [id_arg.clone(), update_item_input_rule(), idem.clone()] },
+        transfusion_graphql.FieldRule { parent_type: "Mutation", name: "deleteItem", child_type: "DeleteResult", output_type: "DeleteResult!", arguments: [id_arg, idem], required_role: "privileged" },
+
         transfusion_graphql.FieldRule { parent_type: "Project", name: "id", output_type: "Long!" },
         transfusion_graphql.FieldRule { parent_type: "Project", name: "name", output_type: "String!" },
         transfusion_graphql.FieldRule { parent_type: "Project", name: "slug", output_type: "String!" },
         transfusion_graphql.FieldRule { parent_type: "Project", name: "description", output_type: "String!" },
         transfusion_graphql.FieldRule { parent_type: "Project", name: "created_at", output_type: "Long!" },
         transfusion_graphql.FieldRule { parent_type: "Project", name: "updated_at", output_type: "Long!" },
+        transfusion_graphql.FieldRule { parent_type: "Project", name: "items", child_type: "Item", output_type: "[Item!]!", arguments: item_args },
+
         transfusion_graphql.FieldRule { parent_type: "Item", name: "id", output_type: "Long!" },
         transfusion_graphql.FieldRule { parent_type: "Item", name: "title", output_type: "String!" },
         transfusion_graphql.FieldRule { parent_type: "Item", name: "status", output_type: "String!" },
@@ -57,14 +153,91 @@ pub fn graphql_rules() -> Vec<transfusion_graphql.FieldRule> {
         transfusion_graphql.FieldRule { parent_type: "Item", name: "project_id", output_type: "Long" },
         transfusion_graphql.FieldRule { parent_type: "Item", name: "created_at", output_type: "Long!" },
         transfusion_graphql.FieldRule { parent_type: "Item", name: "updated_at", output_type: "Long!" },
+        transfusion_graphql.FieldRule { parent_type: "Item", name: "project", child_type: "Project", output_type: "Project" },
+
+        transfusion_graphql.FieldRule { parent_type: "ProjectPage", name: "items", child_type: "Project", output_type: "[Project!]!" },
+        transfusion_graphql.FieldRule { parent_type: "ProjectPage", name: "total", output_type: "Int!" },
+        transfusion_graphql.FieldRule { parent_type: "ProjectPage", name: "limit", output_type: "Int!" },
+        transfusion_graphql.FieldRule { parent_type: "ProjectPage", name: "offset", output_type: "Int!" },
+        transfusion_graphql.FieldRule { parent_type: "ProjectPage", name: "has_more", output_type: "Boolean!" },
+
+        transfusion_graphql.FieldRule { parent_type: "ItemPage", name: "items", child_type: "Item", output_type: "[Item!]!" },
+        transfusion_graphql.FieldRule { parent_type: "ItemPage", name: "total", output_type: "Int!" },
+        transfusion_graphql.FieldRule { parent_type: "ItemPage", name: "limit", output_type: "Int!" },
+        transfusion_graphql.FieldRule { parent_type: "ItemPage", name: "offset", output_type: "Int!" },
+        transfusion_graphql.FieldRule { parent_type: "ItemPage", name: "has_more", output_type: "Boolean!" },
+
+        transfusion_graphql.FieldRule { parent_type: "AuditEvent", name: "id", output_type: "Long!" },
+        transfusion_graphql.FieldRule { parent_type: "AuditEvent", name: "request_id", output_type: "String!" },
+        transfusion_graphql.FieldRule { parent_type: "AuditEvent", name: "actor", output_type: "String!" },
+        transfusion_graphql.FieldRule { parent_type: "AuditEvent", name: "action", output_type: "String!" },
+        transfusion_graphql.FieldRule { parent_type: "AuditEvent", name: "resource", output_type: "String!" },
+        transfusion_graphql.FieldRule { parent_type: "AuditEvent", name: "target_id", output_type: "String!" },
+        transfusion_graphql.FieldRule { parent_type: "AuditEvent", name: "dry_run", output_type: "Boolean!" },
+        transfusion_graphql.FieldRule { parent_type: "AuditEvent", name: "status", output_type: "Int!" },
+        transfusion_graphql.FieldRule { parent_type: "AuditEvent", name: "created_at", output_type: "Long!" },
+
+        transfusion_graphql.FieldRule { parent_type: "DeleteResult", name: "deleted", output_type: "Boolean!" },
+        transfusion_graphql.FieldRule { parent_type: "DeleteResult", name: "id", output_type: "Long!" },
     ]
 }
 
 pub fn graphql_schema() -> str {
-    match transfusion_graphql.schema_sdl_with_inputs(graphql_rules(), "Query", ["Long"], graphql_input_schema()) {
+    match transfusion_graphql.schema_sdl_with_schema_roots(
+        graphql_rules(),
+        "Query",
+        "Mutation",
+        ["Long"],
+        graphql_input_schema(),
+        transfusion_graphql.AbstractSchema {},
+    ) {
         .Ok(s) => move s,
         .Err(_) => "# Invalid GraphQL schema declaration\n",
     }
+}
+
+fn gql_take_sql(mut sql_queries: u64) -> Option<str> {
+    if sql_queries >= MAX_GQL_SQL_QUERIES {
+        return .Some("query complexity limit exceeded")
+    }
+    sql_queries += 1u64
+    .None
+}
+
+fn gql_take_node(mut node_budget: u64) -> Option<str> {
+    if node_budget == 0u64 {
+        return .Some("projection budget exceeded")
+    }
+    node_budget -= 1u64
+    .None
+}
+
+fn gql_take_bytes(mut byte_budget: u64, n: u64) -> Option<str> {
+    if n > byte_budget {
+        return .Some("projection byte budget exceeded")
+    }
+    byte_budget -= n
+    .None
+}
+
+fn gql_push_str(mut out: std.bytes.Bytes, s: str, mut byte_budget: u64) -> Option<str> {
+    if gql_take_bytes(mut byte_budget, s.len()) is .Some(e) { return .Some(move e) }
+    out.push_str(s)
+    .None
+}
+
+fn gql_push_json_str(mut out: std.bytes.Bytes, s: str, mut byte_budget: u64) -> Option<str> {
+    let tmp = std.bytes.Bytes.new()
+    push_json_str(mut tmp, s)
+    let len = tmp.len()
+    if gql_take_bytes(mut byte_budget, len) is .Some(e) { return .Some(move e) }
+    out.push_bytes(tmp.view_of())
+    .None
+}
+
+fn gql_push_i64(mut out: std.bytes.Bytes, v: i64, mut byte_budget: u64) -> Option<str> {
+    let s = "${v}"
+    gql_push_str(mut out, s, mut byte_budget)
 }
 
 fn gql_list_values(raw: str, name: str) -> Result<str, str> {
@@ -76,112 +249,1095 @@ fn gql_list_values(raw: str, name: str) -> Result<str, str> {
     .Ok(std.text.from_utf8_slice(bytes) catch { _ => return .Err("invalid model response") })
 }
 
-// Filter names and enum values are fixed by the schema. Only validated numeric
-// values and fixed status constants are sent to the existing query-spec path.
-fn gql_items_filter(field: transfusion_graphql.Field, paging: str, inputs: transfusion_graphql.InputSchema) -> Result<str, str> {
-    let out = paging.clone()
+fn gql_map_status(enum_name: str) -> Result<str, str> {
+    match enum_name {
+        "OPEN" => .Ok("open"),
+        "IN_PROGRESS" => .Ok("in_progress"),
+        "DONE" => .Ok("done"),
+        _ => .Err("invalid item status"),
+    }
+}
+
+fn gql_filter_parts(field: transfusion_graphql.Field, inputs: transfusion_graphql.InputSchema) -> Result<(Option<str>, Option<i64>, Option<i64>), str> {
+    let status: Option<str> = .None
+    let priority: Option<i64> = .None
+    let project_id: Option<i64> = .None
     let value = match transfusion_graphql.argument_value_with_inputs(field, item_filter_rule(), inputs) {
         .Ok(v) => move v,
         .Err(e) => return .Err(move e),
     }
     if value is .Some(filter) {
-        if filter.kind == "Null" { return .Ok(move out) }
+        if filter.kind == "Null" { return .Ok((status, priority, project_id)) }
         for i: u64 in 0..filter.children.len() {
             let v = filter.children[i]
             if v.kind == "Null" { continue }
             if v.member == "status" {
-                let status = match v.text {
-                    "OPEN" => "open",
-                    "IN_PROGRESS" => "in_progress",
-                    "DONE" => "done",
-                    _ => return .Err("invalid item status"),
-                }
-                out = "${out}&status=${status}"
+                status = .Some(gql_map_status(v.text)?)
             } else if v.member == "project_id" {
-                out = "${out}&project_id=${v.integer}"
+                project_id = .Some(v.integer)
             } else if v.member == "priority" {
-                out = "${out}&priority=${v.integer}"
+                priority = .Some(v.integer)
             }
         }
+    }
+    .Ok((status, priority, project_id))
+}
+
+// Filter names and enum values are fixed by the schema. Only validated numeric
+// values and fixed status constants are sent to the existing query-spec path.
+fn gql_items_filter(field: transfusion_graphql.Field, paging: str, inputs: transfusion_graphql.InputSchema) -> Result<str, str> {
+    let (status, priority, project_id) = gql_filter_parts(field, inputs)?
+    let out = paging.clone()
+    if status is .Some(s) { out = "${out}&status=${s}" }
+    if project_id is .Some(pid) { out = "${out}&project_id=${pid}" }
+    if priority is .Some(prio) { out = "${out}&priority=${prio}" }
+    .Ok(move out)
+}
+
+fn gql_input_to_json(field: transfusion_graphql.Field, rule: transfusion_graphql.ArgumentRule, inputs: transfusion_graphql.InputSchema, is_item: bool) -> Result<str, str> {
+    let value = match transfusion_graphql.argument_value_with_inputs(field, rule, inputs) {
+        .Ok(v) => move v,
+        .Err(e) => return .Err(move e),
+    }
+    let .Some(obj) = value else { return .Err("missing input argument") }
+    if obj.kind != "Object" { return .Err("input argument must be an object") }
+    // children are ordered by InputObjectRule.fields, giving a canonical hash input.
+    let out = std.bytes.Bytes.new()
+    out.push_str("{")
+    let first = true
+    for i: u64 in 0..obj.children.len() {
+        let m = obj.children[i]
+        if m.kind == "Null" { continue }
+        if !first { out.push_str(",") }
+        first = false
+        push_json_str(mut out, m.member)
+        out.push_str(":")
+        if is_item && m.member == "status" {
+            push_json_str(mut out, gql_map_status(m.text)?)
+        } else if m.kind == "String" || m.kind == "Enum" || m.kind == "ID" {
+            push_json_str(mut out, m.text)
+        } else if m.kind == "Int" {
+            out.push_i64(m.integer)
+        } else if m.kind == "Boolean" {
+            out.push_str(if m.integer != 0i64 { "true" } else { "false" })
+        } else {
+            return .Err("unsupported input member type: ${m.member}")
+        }
+    }
+    out.push_str("}")
+    .Ok(out.to_str() ?? "{}")
+}
+
+fn project_rec_from_row(row: view bsqlite.OutRow) -> ProjectRec {
+    ProjectRec {
+        id: cell_i64(row, 0u64),
+        name: cell_str(row, 1u64),
+        slug: cell_str(row, 2u64),
+        description: cell_str(row, 3u64),
+        created_at: cell_i64(row, 4u64),
+        updated_at: cell_i64(row, 5u64),
+    }
+}
+
+fn item_rec_from_row(row: view bsqlite.OutRow) -> ItemRec {
+    ItemRec {
+        id: cell_i64(row, 0u64),
+        title: cell_str(row, 1u64),
+        status: cell_str(row, 2u64),
+        priority: cell_i64(row, 3u64),
+        notes: cell_str(row, 4u64),
+        project_id: cell_opt_i64(row, 5u64),
+        created_at: cell_i64(row, 6u64),
+        updated_at: cell_i64(row, 7u64),
+    }
+}
+
+fn project_rec_from_cursor(cur: std.json.Cursor) -> Result<ProjectRec, str> {
+    let id = (cur.opt_i64("id") catch { _ => return .Err("invalid project id") }) ?? return .Err("missing project id")
+    let name = (cur.opt_str("name") catch { _ => return .Err("invalid project name") }) ?? return .Err("missing project name")
+    let slug = (cur.opt_str("slug") catch { _ => return .Err("invalid project slug") }) ?? return .Err("missing project slug")
+    let description = (cur.opt_str("description") catch { _ => return .Err("invalid project description") }) ?? ""
+    let created_at = (cur.opt_i64("created_at") catch { _ => return .Err("invalid project created_at") }) ?? 0i64
+    let updated_at = (cur.opt_i64("updated_at") catch { _ => return .Err("invalid project updated_at") }) ?? 0i64
+    .Ok(ProjectRec { id: id, name: move name, slug: move slug, description: move description, created_at: created_at, updated_at: updated_at })
+}
+
+fn item_rec_from_cursor(cur: std.json.Cursor) -> Result<ItemRec, str> {
+    let id = (cur.opt_i64("id") catch { _ => return .Err("invalid item id") }) ?? return .Err("missing item id")
+    let title = (cur.opt_str("title") catch { _ => return .Err("invalid item title") }) ?? return .Err("missing item title")
+    let status = (cur.opt_str("status") catch { _ => return .Err("invalid item status") }) ?? return .Err("missing item status")
+    let priority = (cur.opt_i64("priority") catch { _ => return .Err("invalid item priority") }) ?? 0i64
+    let notes = (cur.opt_str("notes") catch { _ => return .Err("invalid item notes") }) ?? ""
+    let project_id = cur.opt_i64("project_id") catch { _ => return .Err("invalid item project_id") }
+    let created_at = (cur.opt_i64("created_at") catch { _ => return .Err("invalid item created_at") }) ?? 0i64
+    let updated_at = (cur.opt_i64("updated_at") catch { _ => return .Err("invalid item updated_at") }) ?? 0i64
+    .Ok(ItemRec { id: id, title: move title, status: move status, priority: priority, notes: move notes, project_id: project_id, created_at: created_at, updated_at: updated_at })
+}
+
+fn project_rec_from_json(raw: str) -> Result<ProjectRec, str> {
+    let b: [u8] = raw
+    project_rec_from_cursor(std.json.Cursor.new(b))
+}
+
+fn item_rec_from_json(raw: str) -> Result<ItemRec, str> {
+    let b: [u8] = raw
+    item_rec_from_cursor(std.json.Cursor.new(b))
+}
+
+fn project_recs_from_array(raw: str) -> Result<Vec<ProjectRec>, str> {
+    let b: [u8] = raw
+    let arr = std.json.Cursor.new(b)
+    let out = Vec.new<ProjectRec>()
+    while true {
+        let .Some(el) = (arr.next_elem() catch { _ => return .Err("invalid projects array") }) else { break }
+        out.push(project_rec_from_cursor(el)?)
     }
     .Ok(move out)
 }
 
-pub fn execute_graphql(mut db: bsqlite.Database, raw: str, request_id: str) -> GraphqlReply needs { std.sys.Fs } {
-    let inputs = graphql_input_schema()
-    let q = match transfusion_graphql.parse_request_with_inputs(raw, inputs) {
-        .Ok(v) => move v,
-        .Err(e) => return gql_error(400u16, e),
+fn item_recs_from_array(raw: str) -> Result<Vec<ItemRec>, str> {
+    let b: [u8] = raw
+    let arr = std.json.Cursor.new(b)
+    let out = Vec.new<ItemRec>()
+    while true {
+        let .Some(el) = (arr.next_elem() catch { _ => return .Err("invalid items array") }) else { break }
+        out.push(item_rec_from_cursor(el)?)
     }
-    let abstracts = transfusion_graphql.AbstractSchema {}
-    let types = match transfusion_graphql.validated_types_with_schema(q, graphql_rules(), "Query", ["Long"], inputs, abstracts) {
+    .Ok(move out)
+}
+
+fn push_unique_i64(mut ids: Vec<i64>, v: i64) {
+    for i: u64 in 0..ids.len() {
+        if ids[i] == v { return }
+    }
+    ids.push(v)
+}
+
+fn contains_i64(ids: Vec<i64>, v: i64) -> bool {
+    for i: u64 in 0..ids.len() {
+        if ids[i] == v { return true }
+    }
+    false
+}
+
+fn push_unique_str(mut items: Vec<str>, s: str) {
+    for i: u64 in 0..items.len() {
+        if items[i] == s { return }
+    }
+    items.push(s.clone())
+}
+
+fn contains_u64_id(ids: Vec<u64>, target: u64) -> bool {
+    for i: u64 in 0..ids.len() {
+        if ids[i] == target { return true }
+    }
+    false
+}
+
+fn path_matches_concrete(path: Vec<str>, concrete: str) -> bool {
+    for i: u64 in 0..path.len() {
+        if path[i] != concrete { return false }
+    }
+    true
+}
+
+fn field_matches_concrete(field: transfusion_graphql.Field, concrete: str) -> bool {
+    if !field.active_condition_paths.is_empty() {
+        for i: u64 in 0..field.active_condition_paths.len() {
+            if path_matches_concrete(field.active_condition_paths[i], concrete) { return true }
+        }
+        return false
+    }
+    path_matches_concrete(field.type_conditions, concrete)
+}
+
+fn collect_keys_for(q: transfusion_graphql.Query, parent_ids: Vec<u64>, concrete: str) -> Vec<str> {
+    let keys = Vec.new<str>()
+    for i: u64 in 0..q.fields.len() {
+        let f = q.fields[i]
+        if !contains_u64_id(parent_ids, f.parent) || !f.included { continue }
+        if !field_matches_concrete(f, concrete) { continue }
+        push_unique_str(mut keys, f.response_key)
+    }
+    keys
+}
+
+fn matching_field_ids(q: transfusion_graphql.Query, parent_ids: Vec<u64>, concrete: str, key: str) -> Vec<u64> {
+    let ids = Vec.new<u64>()
+    for i: u64 in 0..q.fields.len() {
+        let f = q.fields[i]
+        if !contains_u64_id(parent_ids, f.parent) || !f.included || f.response_key != key { continue }
+        if !field_matches_concrete(f, concrete) { continue }
+        ids.push(i)
+    }
+    ids
+}
+
+fn batch_load_projects(mut db: bsqlite.Database, raw_ids: Vec<i64>, mut sql_queries: u64) -> Result<Vec<ProjectRec>, GraphqlReply> needs { std.sys.Fs } {
+    let unique = Vec.new<i64>()
+    for i: u64 in 0..raw_ids.len() {
+        push_unique_i64(mut unique, raw_ids[i])
+    }
+    let out = Vec.new<ProjectRec>()
+    let off = 0u64
+    while off < unique.len() {
+        if gql_take_sql(mut sql_queries) is .Some(e) { return .Err(gql_error(400u16, e)) }
+        let end = if off + MAX_BATCH_IDS < unique.len() { off + MAX_BATCH_IDS } else { unique.len() }
+        let sql = std.bytes.Bytes.new()
+        let params = Vec.new<bsqlite.OwnedVal>()
+        sql.push_str("SELECT id, name, slug, description, created_at, updated_at FROM projects WHERE id IN (")
+        for i: u64 in off..end {
+            if i > off { sql.push_str(",") }
+            sql.push_str("?")
+            params.push(.Int(unique[i]))
+        }
+        sql.push_str(")")
+        let qstr = sql.to_str() ?? ""
+        let rs = db.query_params(qstr, params.view_of()) catch {
+            _ => return .Err(gql_error(500u16, "resolver failed")),
+        }
+        for r: u64 in 0..rs.len() {
+            if rs.get(r) is .Some(row) {
+                out.push(project_rec_from_row(row))
+            }
+        }
+        off = end
+    }
+    .Ok(move out)
+}
+
+fn batch_load_items_by_projects(
+    mut db: bsqlite.Database,
+    raw_ids: Vec<i64>,
+    limit: i64,
+    offset: i64,
+    filter_status: Option<str>,
+    filter_priority: Option<i64>,
+    filter_project_id: Option<i64>,
+    mut sql_queries: u64,
+) -> Result<Vec<ItemRec>, GraphqlReply> needs { std.sys.Fs } {
+    let unique = Vec.new<i64>()
+    for i: u64 in 0..raw_ids.len() {
+        push_unique_i64(mut unique, raw_ids[i])
+    }
+    if filter_project_id is .Some(fpid) {
+        if contains_i64(unique, fpid) {
+            unique = [fpid]
+        } else {
+            return .Ok([])
+        }
+    }
+    let out = Vec.new<ItemRec>()
+    let off = 0u64
+    while off < unique.len() {
+        if gql_take_sql(mut sql_queries) is .Some(e) { return .Err(gql_error(400u16, e)) }
+        let end = if off + MAX_BATCH_IDS < unique.len() { off + MAX_BATCH_IDS } else { unique.len() }
+        let sql = std.bytes.Bytes.new()
+        let params = Vec.new<bsqlite.OwnedVal>()
+        sql.push_str("SELECT id, title, status, priority, notes, project_id, created_at, updated_at FROM (SELECT id, title, status, priority, notes, project_id, created_at, updated_at, ROW_NUMBER() OVER (PARTITION BY project_id ORDER BY id DESC) AS rn FROM items WHERE project_id IN (")
+        for i: u64 in off..end {
+            if i > off { sql.push_str(",") }
+            sql.push_str("?")
+            params.push(.Int(unique[i]))
+        }
+        sql.push_str(")")
+        if filter_status is .Some(st) {
+            sql.push_str(" AND status = ?")
+            params.push(.Text(std.bytes.of_str(st)))
+        }
+        if filter_priority is .Some(prio) {
+            sql.push_str(" AND priority = ?")
+            params.push(.Int(prio))
+        }
+        sql.push_str(") WHERE rn > ? AND rn <= ? ORDER BY id DESC LIMIT ?")
+        let remaining = if out.len() <= MAX_BATCH_LOADED_ROWS { MAX_BATCH_LOADED_ROWS - out.len() } else { 0u64 }
+        params.push(.Int(offset))
+        params.push(.Int(offset + limit))
+        params.push(.Int((remaining + 1u64).to_i64()))
+        let qstr = sql.to_str() ?? ""
+        let rs = db.query_params(qstr, params.view_of()) catch {
+            _ => return .Err(gql_error(500u16, "resolver failed")),
+        }
+        if out.len() + rs.len() > MAX_BATCH_LOADED_ROWS {
+            return .Err(gql_error(400u16, "query complexity limit exceeded: too many related rows"))
+        }
+        for r: u64 in 0..rs.len() {
+            if rs.get(r) is .Some(row) {
+                out.push(item_rec_from_row(row))
+            }
+        }
+        off = end
+    }
+    .Ok(move out)
+}
+
+fn find_rendered_project(ids: Vec<i64>, rendered: Vec<str>, target: i64) -> str {
+    for i: u64 in 0..ids.len() {
+        if ids[i] == target { return rendered[i].clone() }
+    }
+    "null"
+}
+
+fn render_items_vec(
+    mut db: bsqlite.Database,
+    q: transfusion_graphql.Query,
+    parent_ids: Vec<u64>,
+    items: Vec<ItemRec>,
+    inputs: transfusion_graphql.InputSchema,
+    mut sql_queries: u64,
+    depth: u64,
+    mut node_budget: u64,
+    mut byte_budget: u64,
+) -> Result<Vec<str>, GraphqlReply> needs { std.sys.Fs } {
+    if depth > transfusion_graphql.MAX_DEPTH { return .Err(gql_error(400u16, "selection depth exceeded")) }
+    if items.is_empty() { return .Ok([]) }
+    let keys = collect_keys_for(q, parent_ids, "Item")
+    let rel_keys = Vec.new<str>()
+    let rel_proj_ids = Vec.new<Vec<i64>>()
+    let rel_proj_json = Vec.new<Vec<str>>()
+    for k: u64 in 0..keys.len() {
+        let key = keys[k]
+        let matching = matching_field_ids(q, parent_ids, "Item", key)
+        let field = q.fields[matching[0]]
+        if field.name != "project" { continue }
+        let wanted = Vec.new<i64>()
+        for i: u64 in 0..items.len() {
+            if items[i].project_id is .Some(pid) { wanted.push(pid) }
+        }
+        let loaded = batch_load_projects(mut db, wanted, mut sql_queries)?
+        let child_ids = Vec.new<u64>()
+        for m: u64 in 0..matching.len() { child_ids.push(matching[m] + 1u64) }
+        if gql_take_node(mut node_budget) is .Some(e) { return .Err(gql_error(500u16, e)) }
+        let rendered = render_projects_vec(mut db, q, child_ids, loaded, inputs, mut sql_queries, depth + 1u64, mut node_budget, mut byte_budget)?
+        let pids = Vec.new<i64>()
+        for p: u64 in 0..loaded.len() { pids.push(loaded[p].id) }
+        rel_keys.push(key.clone())
+        rel_proj_ids.push(move pids)
+        rel_proj_json.push(move rendered)
+    }
+    let out = Vec.new<str>()
+    for i: u64 in 0..items.len() {
+        if gql_take_node(mut node_budget) is .Some(e) { return .Err(gql_error(500u16, e)) }
+        let item = items[i]
+        let obj = std.bytes.Bytes.new()
+        if gql_push_str(mut obj, "{", mut byte_budget) is .Some(e) { return .Err(gql_error(500u16, e)) }
+        for k: u64 in 0..keys.len() {
+            if gql_take_node(mut node_budget) is .Some(e) { return .Err(gql_error(500u16, e)) }
+            let key = keys[k]
+            let matching = matching_field_ids(q, parent_ids, "Item", key)
+            let field = q.fields[matching[0]]
+            if k > 0u64 {
+                if gql_push_str(mut obj, ",", mut byte_budget) is .Some(e) { return .Err(gql_error(500u16, e)) }
+            }
+            if gql_push_json_str(mut obj, key, mut byte_budget) is .Some(e) { return .Err(gql_error(500u16, e)) }
+            if gql_push_str(mut obj, ":", mut byte_budget) is .Some(e) { return .Err(gql_error(500u16, e)) }
+            let err_opt: Option<str> = match field.name {
+                "__typename" => gql_push_json_str(mut obj, "Item", mut byte_budget),
+                "id" => gql_push_i64(mut obj, item.id, mut byte_budget),
+                "title" => gql_push_json_str(mut obj, item.title, mut byte_budget),
+                "status" => gql_push_json_str(mut obj, item.status, mut byte_budget),
+                "priority" => gql_push_i64(mut obj, item.priority, mut byte_budget),
+                "notes" => gql_push_json_str(mut obj, item.notes, mut byte_budget),
+                "project_id" => match item.project_id {
+                    .Some(pid) => gql_push_i64(mut obj, pid, mut byte_budget),
+                    .None => gql_push_str(mut obj, "null", mut byte_budget),
+                },
+                "created_at" => gql_push_i64(mut obj, item.created_at, mut byte_budget),
+                "updated_at" => gql_push_i64(mut obj, item.updated_at, mut byte_budget),
+                "project" => {
+                    let val = "null"
+                    if item.project_id is .Some(pid) {
+                        for r: u64 in 0..rel_keys.len() {
+                            if rel_keys[r] == key {
+                                val = find_rendered_project(rel_proj_ids[r], rel_proj_json[r], pid)
+                                break
+                            }
+                        }
+                    }
+                    gql_push_str(mut obj, val, mut byte_budget)
+                },
+                _ => return .Err(gql_error(500u16, "unknown Item field")),
+            }
+            if err_opt is .Some(e) { return .Err(gql_error(500u16, e)) }
+        }
+        if gql_push_str(mut obj, "}", mut byte_budget) is .Some(e) { return .Err(gql_error(500u16, e)) }
+        out.push(obj.to_str() ?? "{}")
+    }
+    .Ok(move out)
+}
+
+fn render_projects_vec(
+    mut db: bsqlite.Database,
+    q: transfusion_graphql.Query,
+    parent_ids: Vec<u64>,
+    projects: Vec<ProjectRec>,
+    inputs: transfusion_graphql.InputSchema,
+    mut sql_queries: u64,
+    depth: u64,
+    mut node_budget: u64,
+    mut byte_budget: u64,
+) -> Result<Vec<str>, GraphqlReply> needs { std.sys.Fs } {
+    if depth > transfusion_graphql.MAX_DEPTH { return .Err(gql_error(400u16, "selection depth exceeded")) }
+    if projects.is_empty() { return .Ok([]) }
+    let keys = collect_keys_for(q, parent_ids, "Project")
+    let rel_keys = Vec.new<str>()
+    let rel_item_pids = Vec.new<Vec<i64>>()
+    let rel_item_json = Vec.new<Vec<str>>()
+    for k: u64 in 0..keys.len() {
+        let key = keys[k]
+        let matching = matching_field_ids(q, parent_ids, "Project", key)
+        let field = q.fields[matching[0]]
+        if field.name != "items" { continue }
+        let limit = transfusion_graphql.argument(field, "limit") ?? GQL_DEFAULT_LIMIT
+        let offset = transfusion_graphql.argument(field, "offset") ?? GQL_DEFAULT_OFFSET
+        let (st, prio, fpid) = match gql_filter_parts(field, inputs) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(gql_error(400u16, e)),
+        }
+        let pids = Vec.new<i64>()
+        for i: u64 in 0..projects.len() { pids.push(projects[i].id) }
+        let loaded = batch_load_items_by_projects(mut db, pids, limit, offset, st, prio, fpid, mut sql_queries)?
+        let child_ids = Vec.new<u64>()
+        for m: u64 in 0..matching.len() { child_ids.push(matching[m] + 1u64) }
+        if gql_take_node(mut node_budget) is .Some(e) { return .Err(gql_error(500u16, e)) }
+        let rendered = render_items_vec(mut db, q, child_ids, loaded, inputs, mut sql_queries, depth + 1u64, mut node_budget, mut byte_budget)?
+        let item_pids = Vec.new<i64>()
+        for j: u64 in 0..loaded.len() { item_pids.push(loaded[j].project_id ?? 0i64) }
+        rel_keys.push(key.clone())
+        rel_item_pids.push(move item_pids)
+        rel_item_json.push(move rendered)
+    }
+    let out = Vec.new<str>()
+    for i: u64 in 0..projects.len() {
+        if gql_take_node(mut node_budget) is .Some(e) { return .Err(gql_error(500u16, e)) }
+        let proj = projects[i]
+        let obj = std.bytes.Bytes.new()
+        if gql_push_str(mut obj, "{", mut byte_budget) is .Some(e) { return .Err(gql_error(500u16, e)) }
+        for k: u64 in 0..keys.len() {
+            if gql_take_node(mut node_budget) is .Some(e) { return .Err(gql_error(500u16, e)) }
+            let key = keys[k]
+            let matching = matching_field_ids(q, parent_ids, "Project", key)
+            let field = q.fields[matching[0]]
+            if k > 0u64 {
+                if gql_push_str(mut obj, ",", mut byte_budget) is .Some(e) { return .Err(gql_error(500u16, e)) }
+            }
+            if gql_push_json_str(mut obj, key, mut byte_budget) is .Some(e) { return .Err(gql_error(500u16, e)) }
+            if gql_push_str(mut obj, ":", mut byte_budget) is .Some(e) { return .Err(gql_error(500u16, e)) }
+            let err_opt: Option<str> = match field.name {
+                "__typename" => gql_push_json_str(mut obj, "Project", mut byte_budget),
+                "id" => gql_push_i64(mut obj, proj.id, mut byte_budget),
+                "name" => gql_push_json_str(mut obj, proj.name, mut byte_budget),
+                "slug" => gql_push_json_str(mut obj, proj.slug, mut byte_budget),
+                "description" => gql_push_json_str(mut obj, proj.description, mut byte_budget),
+                "created_at" => gql_push_i64(mut obj, proj.created_at, mut byte_budget),
+                "updated_at" => gql_push_i64(mut obj, proj.updated_at, mut byte_budget),
+                "items" => {
+                    let e_opt = gql_push_str(mut obj, "[", mut byte_budget)
+                    if e_opt is .None {
+                        for r: u64 in 0..rel_keys.len() {
+                            if rel_keys[r] != key { continue }
+                            let first = true
+                            for j: u64 in 0..rel_item_pids[r].len() {
+                                if rel_item_pids[r][j] != proj.id { continue }
+                                if !first {
+                                    e_opt = gql_push_str(mut obj, ",", mut byte_budget)
+                                    if e_opt is .Some(_) { break }
+                                }
+                                first = false
+                                e_opt = gql_push_str(mut obj, rel_item_json[r][j], mut byte_budget)
+                                if e_opt is .Some(_) { break }
+                            }
+                            break
+                        }
+                    }
+                    if e_opt is .None { e_opt = gql_push_str(mut obj, "]", mut byte_budget) }
+                    e_opt
+                },
+                _ => return .Err(gql_error(500u16, "unknown Project field")),
+            }
+            if err_opt is .Some(e) { return .Err(gql_error(500u16, e)) }
+        }
+        if gql_push_str(mut obj, "}", mut byte_budget) is .Some(e) { return .Err(gql_error(500u16, e)) }
+        out.push(obj.to_str() ?? "{}")
+    }
+    .Ok(move out)
+}
+
+fn join_json_array(items: Vec<str>, mut byte_budget: u64) -> Result<str, GraphqlReply> {
+    let out = std.bytes.Bytes.new()
+    if gql_push_str(mut out, "[", mut byte_budget) is .Some(e) { return .Err(gql_error(500u16, e)) }
+    for i: u64 in 0..items.len() {
+        if i > 0u64 {
+            if gql_push_str(mut out, ",", mut byte_budget) is .Some(e) { return .Err(gql_error(500u16, e)) }
+        }
+        if gql_push_str(mut out, items[i], mut byte_budget) is .Some(e) {
+            return .Err(gql_error(500u16, e))
+        }
+    }
+    if gql_push_str(mut out, "]", mut byte_budget) is .Some(e) { return .Err(gql_error(500u16, e)) }
+    .Ok(out.to_str() ?? "[]")
+}
+
+fn render_page_object(
+    q: transfusion_graphql.Query,
+    parent_id: u64,
+    concrete: str,
+    rel_keys: Vec<str>,
+    rel_vals: Vec<str>,
+    total: i64,
+    limit: i64,
+    offset: i64,
+    mut node_budget: u64,
+    mut byte_budget: u64,
+) -> Result<str, GraphqlReply> {
+    let env = transfusion_obs.page_envelope("[]", total, limit.to_u64(), offset.to_u64())
+    let has_more = env.contains("\"has_more\":true")
+    let keys = collect_keys_for(q, [parent_id], concrete)
+    let out = std.bytes.Bytes.new()
+    if gql_push_str(mut out, "{", mut byte_budget) is .Some(e) { return .Err(gql_error(500u16, e)) }
+    for k: u64 in 0..keys.len() {
+        if gql_take_node(mut node_budget) is .Some(e) { return .Err(gql_error(500u16, e)) }
+        let key = keys[k]
+        let matching = matching_field_ids(q, [parent_id], concrete, key)
+        let field = q.fields[matching[0]]
+        if k > 0u64 {
+            if gql_push_str(mut out, ",", mut byte_budget) is .Some(e) { return .Err(gql_error(500u16, e)) }
+        }
+        if gql_push_json_str(mut out, key, mut byte_budget) is .Some(e) { return .Err(gql_error(500u16, e)) }
+        if gql_push_str(mut out, ":", mut byte_budget) is .Some(e) { return .Err(gql_error(500u16, e)) }
+        let err_opt: Option<str> = match field.name {
+            "__typename" => gql_push_json_str(mut out, concrete, mut byte_budget),
+            "items" => {
+                let val = "[]"
+                for r: u64 in 0..rel_keys.len() {
+                    if rel_keys[r] == key { val = rel_vals[r].clone(); break }
+                }
+                gql_push_str(mut out, val, mut byte_budget)
+            },
+            "total" => gql_push_i64(mut out, total, mut byte_budget),
+            "limit" => gql_push_i64(mut out, limit, mut byte_budget),
+            "offset" => gql_push_i64(mut out, offset, mut byte_budget),
+            "has_more" => gql_push_str(mut out, if has_more { "true" } else { "false" }, mut byte_budget),
+            _ => return .Err(gql_error(500u16, "unknown page field")),
+        }
+        if err_opt is .Some(e) { return .Err(gql_error(500u16, e)) }
+    }
+    if gql_push_str(mut out, "}", mut byte_budget) is .Some(e) { return .Err(gql_error(500u16, e)) }
+    .Ok(out.to_str() ?? "{}")
+}
+
+fn resolve_idempotency_key(field: transfusion_graphql.Field, header_idem: str, inputs: transfusion_graphql.InputSchema, mut seen: Vec<str>) -> Result<str, GraphqlReply> {
+    if !header_idem.is_empty() && header_idem.trim().is_empty() {
+        return .Err(gql_error(400u16, "Idempotency-Key header must not be empty"))
+    }
+    let arg_idem = ""
+    let arg_opt = match transfusion_graphql.argument_value_with_inputs(field, idempotency_key_rule(), inputs) {
         .Ok(v) => move v,
-        .Err(e) => return gql_error(400u16, e),
+        .Err(e) => return .Err(gql_error(400u16, e)),
+    }
+    if arg_opt is .Some(v) {
+        if v.kind == "String" {
+            let t = v.text.trim()
+            if t.is_empty() {
+                return .Err(gql_error(400u16, "idempotencyKey must not be empty"))
+            }
+            arg_idem = move t
+        }
+    }
+    let hdr = header_idem.trim()
+    if hdr.len() > MAX_IDEMPOTENCY_KEY_LEN || arg_idem.len() > MAX_IDEMPOTENCY_KEY_LEN {
+        return .Err(gql_error(400u16, "idempotency key exceeds ${MAX_IDEMPOTENCY_KEY_LEN} bytes"))
+    }
+    if !hdr.is_empty() && !arg_idem.is_empty() && hdr != arg_idem {
+        return .Err(gql_error(400u16, "conflicting Idempotency-Key header and idempotencyKey argument"))
+    }
+    let effective = if !arg_idem.is_empty() { move arg_idem } else { hdr }
+    if !effective.is_empty() {
+        for i: u64 in 0..seen.len() {
+            if seen[i] == effective {
+                return .Err(gql_error(400u16, "duplicate idempotency key in request"))
+            }
+        }
+        seen.push(effective.clone())
+    }
+    .Ok(move effective)
+}
+
+fn prepare_mutation_body(field: transfusion_graphql.Field, inputs: transfusion_graphql.InputSchema) -> Result<str, GraphqlReply> {
+    match field.name {
+        "createProject" => match gql_input_to_json(field, create_project_input_rule(), inputs, false) {
+            .Ok(v) => .Ok(move v),
+            .Err(e) => .Err(gql_error(400u16, e)),
+        },
+        "updateProject" => match gql_input_to_json(field, update_project_input_rule(), inputs, false) {
+            .Ok(v) => .Ok(move v),
+            .Err(e) => .Err(gql_error(400u16, e)),
+        },
+        "createItem" => match gql_input_to_json(field, create_item_input_rule(), inputs, true) {
+            .Ok(v) => .Ok(move v),
+            .Err(e) => .Err(gql_error(400u16, e)),
+        },
+        "updateItem" => match gql_input_to_json(field, update_item_input_rule(), inputs, true) {
+            .Ok(v) => .Ok(move v),
+            .Err(e) => .Err(gql_error(400u16, e)),
+        },
+        "deleteProject" | "deleteItem" => .Ok("{}"),
+        _ => .Err(gql_error(400u16, "unknown mutation field")),
+    }
+}
+
+fn namespaced_gql_idem_key(actor: str, idem_key: str) -> str {
+    if idem_key.is_empty() { return "" }
+    "gql:${actor.len()}:${actor}:${idem_key}"
+}
+
+fn execute_mutation_field(
+    mut db: bsqlite.Database,
+    q: transfusion_graphql.Query,
+    field_idx: u64,
+    field: transfusion_graphql.Field,
+    actor: str,
+    idem_key: str,
+    body_json: str,
+    idem_ttl_s: i64,
+    request_id: str,
+    types: Vec<str>,
+    inputs: transfusion_graphql.InputSchema,
+    abstracts: transfusion_graphql.AbstractSchema,
+    mut sql_queries: u64,
+    mut node_budget: u64,
+    mut byte_budget: u64,
+    mut mutated: bool,
+) -> Result<(str, bool), GraphqlReply> needs { std.sys.Fs, std.sys.Clock } {
+    let id = transfusion_graphql.argument(field, "id") ?? 0i64
+    let resource = ""
+    let op = ""
+    let hash_input = "{}"
+    let is_delete = false
+    match field.name {
+        "createProject" => {
+            resource = "projects"
+            op = "create"
+            hash_input = body_json.clone()
+        },
+        "updateProject" => {
+            resource = "projects"
+            op = "patch"
+            hash_input = "{\"id\":${id},\"input\":${body_json}}"
+        },
+        "deleteProject" => {
+            resource = "projects"
+            op = "delete"
+            is_delete = true
+            hash_input = "{\"id\":${id}}"
+        },
+        "createItem" => {
+            resource = "items"
+            op = "create"
+            hash_input = body_json.clone()
+        },
+        "updateItem" => {
+            resource = "items"
+            op = "patch"
+            hash_input = "{\"id\":${id},\"input\":${body_json}}"
+        },
+        "deleteItem" => {
+            resource = "items"
+            op = "delete"
+            is_delete = true
+            hash_input = "{\"id\":${id}}"
+        },
+        _ => return .Err(gql_error(400u16, "unknown mutation field")),
+    }
+    let path = "/graphql:${field.name}"
+    let action = "graphql.${field.name}"
+    let storage_key = namespaced_gql_idem_key(actor, idem_key)
+    let bhash = if !storage_key.is_empty() { body_sha256_hex(hash_input) } else { "" }
+    let reply = ModelReply { status: 500u16, body: "", target_id: "" }
+    let replayed = false
+    if !storage_key.is_empty() {
+        if gql_take_sql(mut sql_queries) is .Some(e) { return .Err(gql_error(400u16, e)) }
+        let cached = match (try lookup_idempotency(mut db, storage_key, "GRAPHQL", path, bhash, idem_ttl_s)) {
+            .Ok(opt) => opt,
+            .Err(_) => return .Err(gql_error(500u16, "idempotency check failed")),
+        }
+        if cached is .Some(c) {
+            if c.mismatch {
+                return .Err(gql_error(409u16, "idempotency conflict: key already used for a different mutation or input"))
+            }
+            reply = ModelReply { status: c.status, body: c.body, target_id: "" }
+            replayed = true
+        }
+    }
+    if !replayed {
+        if gql_take_sql(mut sql_queries) is .Some(e) { return .Err(gql_error(400u16, e)) }
+        reply = run_resource_tx(mut db, resource, op, id, body_json, false, actor, action, "GRAPHQL", path, storage_key, bhash, request_id)
+        if reply.status >= 200u16 && reply.status < 300u16 {
+            mutated = true
+        }
+    }
+    if reply.status >= 400u16 {
+        return .Err(gql_error(reply.status, gql_extract_error_message(reply.body)))
+    }
+    if is_delete {
+        return match transfusion_graphql.project_with_schema(q, field_idx + 1u64, reply.body, types, abstracts) {
+            .Ok(v) => .Ok((move v, false)),
+            .Err(_) => .Err(gql_error(500u16, "resolver failed")),
+        }
+    }
+    if resource == "projects" {
+        let rec = match project_rec_from_json(reply.body) {
+            .Ok(r) => move r,
+            .Err(_) => return .Err(gql_error(500u16, "resolver failed")),
+        }
+        let rendered = render_projects_vec(mut db, q, [field_idx + 1u64], [move rec], inputs, mut sql_queries, 2u64, mut node_budget, mut byte_budget)?
+        return .Ok((rendered[0].clone(), true))
+    }
+    let rec = match item_rec_from_json(reply.body) {
+        .Ok(r) => move r,
+        .Err(_) => return .Err(gql_error(500u16, "resolver failed")),
+    }
+    let rendered = render_items_vec(mut db, q, [field_idx + 1u64], [move rec], inputs, mut sql_queries, 2u64, mut node_budget, mut byte_budget)?
+    .Ok((rendered[0].clone(), true))
+}
+
+pub fn execute_graphql_with_stats(
+    mut db: bsqlite.Database,
+    raw: str,
+    actor: str,
+    role: str,
+    idem_key: str,
+    idem_ttl_s: i64,
+    request_id: str,
+) -> (GraphqlReply, bool, u64) needs { std.sys.Fs, std.sys.Clock } {
+    let inputs = graphql_input_schema()
+    let rules = graphql_rules()
+    let abstracts = transfusion_graphql.AbstractSchema {}
+    let q = match transfusion_graphql.parse_request_with_mode(raw, inputs, true) {
+        .Ok(v) => move v,
+        .Err(e) => return (gql_error(400u16, e), false, 0u64),
+    }
+    let types = match transfusion_graphql.validated_types_with_schema_roots(q, rules, "Query", "Mutation", ["Long"], inputs, abstracts) {
+        .Ok(v) => move v,
+        .Err(e) => return (gql_error(400u16, e), false, 0u64),
+    }
+    let active_root = if q.operation_type == "mutation" { "Mutation" } else { "Query" }
+    if transfusion_graphql.check_permissions_with_scalars(q, rules, active_root, role, ["Long"], inputs, abstracts) is .Some(e) {
+        return (gql_error(403u16, e), false, 0u64)
     }
     let roots = 0u64
+    let included_mutations = 0u64
     for i: u64 in 0..q.fields.len() {
-        if q.fields[i].parent == 0u64 { roots += 1u64 }
+        let f = q.fields[i]
+        if f.parent == 0u64 {
+            roots += 1u64
+            if q.operation_type == "mutation" && f.included && f.name != "__typename" {
+                included_mutations += 1u64
+            }
+        }
     }
-    if roots > 4u64 { return gql_error(400u16, "at most four root fields are supported") }
+    if roots > 4u64 { return (gql_error(400u16, "at most four root fields are supported"), false, 0u64) }
+    if included_mutations > 1u64 && !idem_key.trim().is_empty() {
+        return (gql_error(400u16, "use per-field idempotencyKey arguments or send one mutation per request with Idempotency-Key header"), false, 0u64)
+    }
 
+    // Preflight all included root mutations so key/input errors abort before any write commits.
+    let preflight_keys = Vec.new<str>()
+    let preflight_bodies = Vec.new<str>()
+    for i: u64 in 0..q.fields.len() {
+        preflight_keys.push("")
+        preflight_bodies.push("{}")
+    }
+    if q.operation_type == "mutation" {
+        let seen_idem = Vec.new<str>()
+        for i: u64 in 0..q.fields.len() {
+            let f = q.fields[i]
+            if f.parent != 0u64 || !f.included || f.name == "__typename" { continue }
+            let key = match resolve_idempotency_key(f, idem_key, inputs, mut seen_idem) {
+                .Ok(v) => move v,
+                .Err(err) => return (err, false, 0u64),
+            }
+            let body = match prepare_mutation_body(f, inputs) {
+                .Ok(v) => move v,
+                .Err(err) => return (err, false, 0u64),
+            }
+            preflight_keys[i] = move key
+            preflight_bodies[i] = move body
+        }
+    }
+
+    let sql_queries = 0u64
+    let node_budget = transfusion_graphql.MAX_PROJECTION_NODES
+    let byte_budget = transfusion_graphql.MAX_PROJECTION_BYTES
+    let mutated = false
     let out = std.bytes.Bytes.new()
-    out.push_str("{\"data\":{")
+    if gql_push_str(mut out, "{\"data\":{", mut byte_budget) is .Some(e) { return (gql_error(500u16, e), false, sql_queries) }
     let first = true
     for i: u64 in 0..q.fields.len() {
         let field = q.fields[i]
         if field.parent != 0u64 || !field.included { continue }
-        if !first { out.push_str(",") }
+        if !first {
+            if gql_push_str(mut out, ",", mut byte_budget) is .Some(e) { return (gql_error(500u16, e), mutated, sql_queries) }
+        }
         first = false
-        push_json_str(mut out, field.response_key)
-        out.push_str(":")
+        if gql_push_json_str(mut out, field.response_key, mut byte_budget) is .Some(e) { return (gql_error(500u16, e), mutated, sql_queries) }
+        if gql_push_str(mut out, ":", mut byte_budget) is .Some(e) { return (gql_error(500u16, e), mutated, sql_queries) }
         if field.name == "__typename" {
-            push_json_str(mut out, types[0])
+            if gql_push_json_str(mut out, types[0], mut byte_budget) is .Some(e) { return (gql_error(500u16, e), mutated, sql_queries) }
+            continue
+        }
+        if q.operation_type == "mutation" {
+            let (value, budgeted) = match execute_mutation_field(mut db, q, i, field, actor, preflight_keys[i], preflight_bodies[i], idem_ttl_s, request_id, types, inputs, abstracts, mut sql_queries, mut node_budget, mut byte_budget, mut mutated) {
+                .Ok(v) => move v,
+                .Err(err) => return (err, mutated, sql_queries),
+            }
+            if !budgeted {
+                if gql_push_str(mut out, value, mut byte_budget) is .Some(e) { return (gql_error(500u16, e), mutated, sql_queries) }
+            } else {
+                if out.len() + value.len() > transfusion_graphql.MAX_PROJECTION_BYTES {
+                    return (gql_error(500u16, "projection byte budget exceeded"), mutated, sql_queries)
+                }
+                out.push_str(value)
+            }
             continue
         }
         if field.name == "__schema" || field.name == "__type" {
-            let value = match transfusion_graphql.introspect_with_schema(q, i + 1u64, field, graphql_rules(), "Query", ["Long"], inputs, abstracts) {
+            let value = match transfusion_graphql.introspect_with_schema_roots(q, i + 1u64, field, rules, "Query", "Mutation", ["Long"], inputs, abstracts) {
                 .Ok(v) => move v,
-                .Err(e) => return gql_error(400u16, e),
+                .Err(e) => return (gql_error(400u16, e), mutated, sql_queries),
             }
-            out.push_str(value)
+            if gql_push_str(mut out, value, mut byte_budget) is .Some(e) { return (gql_error(500u16, e), mutated, sql_queries) }
             continue
         }
         let limit = transfusion_graphql.argument(field, "limit") ?? GQL_DEFAULT_LIMIT
         let offset = transfusion_graphql.argument(field, "offset") ?? GQL_DEFAULT_OFFSET
         let id = transfusion_graphql.argument(field, "id") ?? 0i64
-        let list = field.name == "projects" || field.name == "items"
         let paging = "limit=${limit}&offset=${offset}"
-        let filter = if field.name == "items" {
-            match gql_items_filter(field, paging, inputs) {
-                .Ok(v) => move v,
-                .Err(e) => return gql_error(400u16, e),
-            }
-        } else { move paging }
-        let result = match field.name {
-            "projects" => projects_list(mut db, filter, false, request_id),
-            "items" => items_list(mut db, filter, false, request_id),
-            "project" => projects_get(mut db, id, request_id),
-            "item" => items_get(mut db, id, request_id),
-            _ => return gql_error(400u16, "unknown root field"),
-        }
-        let value = "null"
-        if !list && result.status == 404u16 {
-            value = "null"
-        } else {
-            if result.status != 200u16 { return gql_error(500u16, "resolver failed") }
-            let source = if list {
-                match gql_list_values(result.body, field.name) {
+        if gql_take_sql(mut sql_queries) is .Some(e) { return (gql_error(400u16, e), mutated, sql_queries) }
+        let budgeted = true
+        let value = match field.name {
+            "projects" => {
+                let result = projects_list(mut db, paging, false, request_id)
+                if result.status != 200u16 { return (gql_error(500u16, "resolver failed"), mutated, sql_queries) }
+                let arr = match gql_list_values(result.body, "projects") {
                     .Ok(v) => move v,
-                    .Err(_) => return gql_error(500u16, "resolver failed"),
+                    .Err(_) => return (gql_error(500u16, "resolver failed"), mutated, sql_queries),
                 }
-            } else { result.body.clone() }
-            value = match transfusion_graphql.project_with_schema(q, i + 1u64, source, types, abstracts) {
-                .Ok(v) => move v,
-                .Err(_) => return gql_error(500u16, "resolver failed"),
-            }
+                let recs = match project_recs_from_array(arr) {
+                    .Ok(v) => move v,
+                    .Err(_) => return (gql_error(500u16, "resolver failed"), mutated, sql_queries),
+                }
+                let rendered = match render_projects_vec(mut db, q, [i + 1u64], recs, inputs, mut sql_queries, 2u64, mut node_budget, mut byte_budget) {
+                    .Ok(v) => move v,
+                    .Err(err) => return (err, mutated, sql_queries),
+                }
+                match join_json_array(rendered, mut byte_budget) {
+                    .Ok(v) => move v,
+                    .Err(err) => return (err, mutated, sql_queries),
+                }
+            },
+            "items" => {
+                let filter = match gql_items_filter(field, paging, inputs) {
+                    .Ok(v) => move v,
+                    .Err(e) => return (gql_error(400u16, e), mutated, sql_queries),
+                }
+                let result = items_list(mut db, filter, false, request_id)
+                if result.status != 200u16 { return (gql_error(500u16, "resolver failed"), mutated, sql_queries) }
+                let arr = match gql_list_values(result.body, "items") {
+                    .Ok(v) => move v,
+                    .Err(_) => return (gql_error(500u16, "resolver failed"), mutated, sql_queries),
+                }
+                let recs = match item_recs_from_array(arr) {
+                    .Ok(v) => move v,
+                    .Err(_) => return (gql_error(500u16, "resolver failed"), mutated, sql_queries),
+                }
+                let rendered = match render_items_vec(mut db, q, [i + 1u64], recs, inputs, mut sql_queries, 2u64, mut node_budget, mut byte_budget) {
+                    .Ok(v) => move v,
+                    .Err(err) => return (err, mutated, sql_queries),
+                }
+                match join_json_array(rendered, mut byte_budget) {
+                    .Ok(v) => move v,
+                    .Err(err) => return (err, mutated, sql_queries),
+                }
+            },
+            "project" => {
+                let result = projects_get(mut db, id, request_id)
+                if result.status == 404u16 {
+                    budgeted = false
+                    "null"
+                } else if result.status != 200u16 {
+                    return (gql_error(500u16, "resolver failed"), mutated, sql_queries)
+                } else {
+                    let rec = match project_rec_from_json(result.body) {
+                        .Ok(v) => move v,
+                        .Err(_) => return (gql_error(500u16, "resolver failed"), mutated, sql_queries),
+                    }
+                    let rendered = match render_projects_vec(mut db, q, [i + 1u64], [move rec], inputs, mut sql_queries, 2u64, mut node_budget, mut byte_budget) {
+                        .Ok(v) => move v,
+                        .Err(err) => return (err, mutated, sql_queries),
+                    }
+                    rendered[0].clone()
+                }
+            },
+            "item" => {
+                let result = items_get(mut db, id, request_id)
+                if result.status == 404u16 {
+                    budgeted = false
+                    "null"
+                } else if result.status != 200u16 {
+                    return (gql_error(500u16, "resolver failed"), mutated, sql_queries)
+                } else {
+                    let rec = match item_rec_from_json(result.body) {
+                        .Ok(v) => move v,
+                        .Err(_) => return (gql_error(500u16, "resolver failed"), mutated, sql_queries),
+                    }
+                    let rendered = match render_items_vec(mut db, q, [i + 1u64], [move rec], inputs, mut sql_queries, 2u64, mut node_budget, mut byte_budget) {
+                        .Ok(v) => move v,
+                        .Err(err) => return (err, mutated, sql_queries),
+                    }
+                    rendered[0].clone()
+                }
+            },
+            "projectsPage" => {
+                let result = projects_list(mut db, paging, false, request_id)
+                if result.status != 200u16 { return (gql_error(500u16, "resolver failed"), mutated, sql_queries) }
+                if gql_take_sql(mut sql_queries) is .Some(e) { return (gql_error(400u16, e), mutated, sql_queries) }
+                let total = QuerySet.for_model(projects_model()).count(mut db) catch {
+                    _ => return (gql_error(500u16, "resolver failed"), mutated, sql_queries),
+                }
+                let arr = match gql_list_values(result.body, "projects") {
+                    .Ok(v) => move v,
+                    .Err(_) => return (gql_error(500u16, "resolver failed"), mutated, sql_queries),
+                }
+                let recs = match project_recs_from_array(arr) {
+                    .Ok(v) => move v,
+                    .Err(_) => return (gql_error(500u16, "resolver failed"), mutated, sql_queries),
+                }
+                let rel_keys = Vec.new<str>()
+                let rel_vals = Vec.new<str>()
+                let item_keys = collect_keys_for(q, [i + 1u64], "ProjectPage")
+                for k: u64 in 0..item_keys.len() {
+                    let key = item_keys[k]
+                    let mids = matching_field_ids(q, [i + 1u64], "ProjectPage", key)
+                    if q.fields[mids[0]].name != "items" { continue }
+                    let child_ids = Vec.new<u64>()
+                    for m: u64 in 0..mids.len() { child_ids.push(mids[m] + 1u64) }
+                    if gql_take_node(mut node_budget) is .Some(e) { return (gql_error(500u16, e), mutated, sql_queries) }
+                    let rendered = match render_projects_vec(mut db, q, child_ids, recs, inputs, mut sql_queries, 3u64, mut node_budget, mut byte_budget) {
+                        .Ok(v) => move v,
+                        .Err(err) => return (err, mutated, sql_queries),
+                    }
+                    let arr_json = match join_json_array(rendered, mut byte_budget) {
+                        .Ok(v) => move v,
+                        .Err(err) => return (err, mutated, sql_queries),
+                    }
+                    rel_keys.push(key.clone())
+                    rel_vals.push(move arr_json)
+                }
+                match render_page_object(q, i + 1u64, "ProjectPage", rel_keys, rel_vals, total, limit, offset, mut node_budget, mut byte_budget) {
+                    .Ok(v) => move v,
+                    .Err(err) => return (err, mutated, sql_queries),
+                }
+            },
+            "itemsPage" => {
+                let filter = match gql_items_filter(field, paging, inputs) {
+                    .Ok(v) => move v,
+                    .Err(e) => return (gql_error(400u16, e), mutated, sql_queries),
+                }
+                let result = items_list(mut db, filter, false, request_id)
+                if result.status != 200u16 { return (gql_error(500u16, "resolver failed"), mutated, sql_queries) }
+                if gql_take_sql(mut sql_queries) is .Some(e) { return (gql_error(400u16, e), mutated, sql_queries) }
+                let spec = ba.query_spec_py_parse_query_spec.parse_spec(filter) catch {
+                    _ => return (gql_error(400u16, "invalid filter"), mutated, sql_queries),
+                }
+                let qs = match QuerySet.for_model(items_model()).apply_spec(spec) {
+                    .Ok(v) => move v,
+                    .Err(e) => return (gql_error(400u16, e), mutated, sql_queries),
+                }
+                let total = qs.count(mut db) catch {
+                    _ => return (gql_error(500u16, "resolver failed"), mutated, sql_queries),
+                }
+                let arr = match gql_list_values(result.body, "items") {
+                    .Ok(v) => move v,
+                    .Err(_) => return (gql_error(500u16, "resolver failed"), mutated, sql_queries),
+                }
+                let recs = match item_recs_from_array(arr) {
+                    .Ok(v) => move v,
+                    .Err(_) => return (gql_error(500u16, "resolver failed"), mutated, sql_queries),
+                }
+                let rel_keys = Vec.new<str>()
+                let rel_vals = Vec.new<str>()
+                let item_keys = collect_keys_for(q, [i + 1u64], "ItemPage")
+                for k: u64 in 0..item_keys.len() {
+                    let key = item_keys[k]
+                    let mids = matching_field_ids(q, [i + 1u64], "ItemPage", key)
+                    if q.fields[mids[0]].name != "items" { continue }
+                    let child_ids = Vec.new<u64>()
+                    for m: u64 in 0..mids.len() { child_ids.push(mids[m] + 1u64) }
+                    if gql_take_node(mut node_budget) is .Some(e) { return (gql_error(500u16, e), mutated, sql_queries) }
+                    let rendered = match render_items_vec(mut db, q, child_ids, recs, inputs, mut sql_queries, 3u64, mut node_budget, mut byte_budget) {
+                        .Ok(v) => move v,
+                        .Err(err) => return (err, mutated, sql_queries),
+                    }
+                    let arr_json = match join_json_array(rendered, mut byte_budget) {
+                        .Ok(v) => move v,
+                        .Err(err) => return (err, mutated, sql_queries),
+                    }
+                    rel_keys.push(key.clone())
+                    rel_vals.push(move arr_json)
+                }
+                match render_page_object(q, i + 1u64, "ItemPage", rel_keys, rel_vals, total, limit, offset, mut node_budget, mut byte_budget) {
+                    .Ok(v) => move v,
+                    .Err(err) => return (err, mutated, sql_queries),
+                }
+            },
+            "auditEvents" => {
+                budgeted = false
+                let raw_audit = list_audit_json(mut db, limit.to_u64()) catch {
+                    _ => return (gql_error(500u16, "resolver failed"), mutated, sql_queries),
+                }
+                let events = match gql_list_values(raw_audit, "events") {
+                    .Ok(v) => move v,
+                    .Err(_) => return (gql_error(500u16, "resolver failed"), mutated, sql_queries),
+                }
+                match transfusion_graphql.project_with_schema(q, i + 1u64, events, types, abstracts) {
+                    .Ok(v) => move v,
+                    .Err(_) => return (gql_error(500u16, "resolver failed"), mutated, sql_queries),
+                }
+            },
+            _ => return (gql_error(400u16, "unknown root field"), mutated, sql_queries),
         }
-        out.push_str(value)
+        if !budgeted {
+            if gql_push_str(mut out, value, mut byte_budget) is .Some(e) {
+                return (gql_error(500u16, e), mutated, sql_queries)
+            }
+        } else {
+            if out.len() + value.len() > transfusion_graphql.MAX_PROJECTION_BYTES {
+                return (gql_error(500u16, "projection byte budget exceeded"), mutated, sql_queries)
+            }
+            out.push_str(value)
+        }
     }
-    out.push_str("}}")
-    GraphqlReply { status: 200u16, body: out.to_str() ?? "{}" }
+    if gql_push_str(mut out, "}}", mut byte_budget) is .Some(e) {
+        return (gql_error(500u16, e), mutated, sql_queries)
+    }
+    (GraphqlReply { status: 200u16, body: out.to_str() ?? "{}" }, mutated, sql_queries)
+}
+
+pub fn execute_graphql_auth(
+    mut db: bsqlite.Database,
+    raw: str,
+    actor: str,
+    role: str,
+    idem_key: str,
+    idem_ttl_s: i64,
+    request_id: str,
+) -> (GraphqlReply, bool) needs { std.sys.Fs, std.sys.Clock } {
+    let (reply, mutated, _) = execute_graphql_with_stats(mut db, raw, actor, role, idem_key, idem_ttl_s, request_id)
+    (reply, mutated)
+}
+
+pub fn execute_graphql(mut db: bsqlite.Database, raw: str, request_id: str) -> GraphqlReply needs { std.sys.Fs, std.sys.Clock } {
+    let (reply, _) = execute_graphql_auth(mut db, raw, "graphql", "user", "", 86400i64, request_id)
+    reply
 }

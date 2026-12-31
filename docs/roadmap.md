@@ -21,6 +21,14 @@ The six-library workspace now includes `transfusion_graphql`, a bounded query pa
 - [x] Introspection and abstract type support.
 - [x] Expanded conformance and malformed-input gates.
 
+## P2 progress
+
+- [x] Opt-in mutation parsing (`parse_operation_with_mode`, `parse_request_with_mode`), per-root validation, SDL `schema { query: Query mutation: Mutation }`, and introspection `mutationType`.
+- [x] Batched relationship resolution (`Project.items`, `Item.project`) with parameterized `IN` queries, `MAX_BATCH_IDS = 64`, and `MAX_GQL_SQL_QUERIES = 12`.
+- [x] Paginated `projectsPage` / `itemsPage` envelopes (`total`, `limit`, `offset`, `has_more`) reusing `QuerySet.count` and `transfusion_obs.page_envelope`.
+- [x] Field-level RBAC (`FieldRule.required_role`, `check_permissions`) with REST policy parity on `deleteProject`, `deleteItem`, and `auditEvents`.
+- [x] Transactional mutations via `run_resource_tx` with audit logging (`graphql.<field>`), `Idempotency-Key` / `idempotencyKey` replay and 409 conflict checks, and REST query cache invalidation.
+
 ## Next phases
 
 | Phase | Deliverable | Acceptance gate |

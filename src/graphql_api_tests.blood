@@ -14,3 +14,316 @@ test "GraphQL model resolvers select only requested fields on MemFs" {
         assert err.body.contains("\"errors\"")
     }
 }
+
+test "GraphQL batches relationships without N+1 queries and paginates" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let db = bsqlite.Database.open_writer("/graphql_batch.db", "")?
+        defer bsqlite.Database.close(move db)
+        let _ = migrate(mut db)?
+        for i: i64 in 1i64..11i64 {
+            let p = projects_create(mut db, "{\"name\":\"P${i}\",\"slug\":\"p-${i}\"}", false, "p${i}")
+            assert p.status == 201u16
+            let st1 = items_create(mut db, "{\"title\":\"Open ${i}\",\"status\":\"open\",\"project_id\":${i}}", false, "io${i}")
+            assert st1.status == 201u16
+            let st2 = items_create(mut db, "{\"title\":\"Done ${i}\",\"status\":\"done\",\"project_id\":${i}}", false, "id${i}")
+            assert st2.status == 201u16
+        }
+        assert items_create(mut db, "{\"title\":\"Orphan\",\"status\":\"open\"}", false, "orphan").status == 201u16
+
+        // 10 projects + items in 2 SQL queries (no N+1).
+        let (r1, m1, q1) = execute_graphql_with_stats(
+            mut db,
+            "{\"query\":\"{ projects(limit: 10) { id name items(limit: 5) { title status } } }\"}",
+            "alice",
+            "user",
+            "",
+            86400i64,
+            "b1",
+        )
+        assert r1.status == 200u16 && !m1 && q1 == 2u64
+        assert r1.body.contains("\"Open 10\"") && r1.body.contains("\"Done 1\"")
+
+        // Nested 3-level batching: 1 (projects) + 1 (items) + 1 (projects) = 3 SQL queries.
+        let (r2, _, q2) = execute_graphql_with_stats(
+            mut db,
+            "{\"query\":\"{ projects(limit: 10) { id items(limit: 5) { id project { slug } } } }\"}",
+            "alice",
+            "user",
+            "",
+            86400i64,
+            "b2",
+        )
+        assert r2.status == 200u16 && q2 == 3u64
+        assert r2.body.contains("\"slug\":\"p-1\"") && r2.body.contains("\"slug\":\"p-10\"")
+
+        // Items -> project batches unique IDs in 2 SQL queries; orphan gets null.
+        let (r3, _, q3) = execute_graphql_with_stats(
+            mut db,
+            "{\"query\":\"{ items(limit: 20) { title project { slug } } }\"}",
+            "alice",
+            "user",
+            "",
+            86400i64,
+            "b3",
+        )
+        assert r3.status == 200u16 && q3 == 2u64
+        assert r3.body.contains("{\"title\":\"Orphan\",\"project\":null}")
+
+        // Aliased filtered relationship fields stay isolated.
+        let (r4, _, q4) = execute_graphql_with_stats(
+            mut db,
+            "{\"query\":\"{ project(id: 1) { open: items(filter: {status: OPEN}) { title } done: items(filter: {status: DONE}) { title } } }\"}",
+            "alice",
+            "user",
+            "",
+            86400i64,
+            "b4",
+        )
+        assert r4.status == 200u16 && q4 == 3u64
+        assert r4.body == "{\"data\":{\"project\":{\"open\":[{\"title\":\"Open 1\"}],\"done\":[{\"title\":\"Done 1\"}]}}}"
+
+        // Pagination envelope fields.
+        let (pg1, _, pq1) = execute_graphql_with_stats(
+            mut db,
+            "{\"query\":\"{ projectsPage(limit: 4, offset: 0) { total limit offset has_more items { slug } } }\"}",
+            "alice",
+            "user",
+            "",
+            86400i64,
+            "pg1",
+        )
+        assert pg1.status == 200u16 && pq1 == 2u64
+        assert pg1.body.contains("\"total\":10,\"limit\":4,\"offset\":0,\"has_more\":true")
+        let (pg2, _, _) = execute_graphql_with_stats(
+            mut db,
+            "{\"query\":\"{ itemsPage(limit: 20, offset: 0, filter: {status: DONE}) { total has_more items { title } } }\"}",
+            "alice",
+            "user",
+            "",
+            86400i64,
+            "pg2",
+        )
+        assert pg2.status == 200u16
+        assert pg2.body.contains("\"total\":10,\"has_more\":false")
+
+        // Aliased items on ProjectPage project distinct field sets.
+        let (pg3, _, _) = execute_graphql_with_stats(
+            mut db,
+            "{\"query\":\"{ projectsPage(limit: 1, offset: 0) { a: items { id } b: items { slug } } }\"}",
+            "alice",
+            "user",
+            "",
+            86400i64,
+            "pg3",
+        )
+        assert pg3.status == 200u16
+        assert pg3.body == "{\"data\":{\"projectsPage\":{\"a\":[{\"id\":10}],\"b\":[{\"slug\":\"p-10\"}]}}}"
+    }
+}
+
+test "GraphQL mutations enforce RBAC, audit, and idempotency" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let db = bsqlite.Database.open_writer("/graphql_mut.db", "")?
+        defer bsqlite.Database.close(move db)
+        let _ = migrate(mut db)?
+
+        // User can create/update but cannot delete or read auditEvents.
+        let (cp, m_cp) = execute_graphql_auth(
+            mut db,
+            "{\"query\":\"mutation { createProject(input: {name: \\\"Alpha\\\", slug: \\\"alpha\\\"}, idempotencyKey: \\\"k-proj-1\\\") { id name slug } }\"}",
+            "reader",
+            "user",
+            "",
+            86400i64,
+            "m1",
+        )
+        assert cp.status == 200u16 && m_cp
+        assert cp.body == "{\"data\":{\"createProject\":{\"id\":1,\"name\":\"Alpha\",\"slug\":\"alpha\"}}}"
+
+        // Idempotency replay returns same payload without executing a second write.
+        let (cp_rep, m_rep) = execute_graphql_auth(
+            mut db,
+            "{\"query\":\"mutation { createProject(input: {slug: \\\"alpha\\\", name: \\\"Alpha\\\"}, idempotencyKey: \\\"k-proj-1\\\") { id name slug } }\"}",
+            "reader",
+            "user",
+            "",
+            86400i64,
+            "m2",
+        )
+        assert cp_rep.status == 200u16 && !m_rep
+        assert cp_rep.body == cp.body
+
+        // Same key with different payload conflicts with 409.
+        let (cp_bad, m_bad) = execute_graphql_auth(
+            mut db,
+            "{\"query\":\"mutation { createProject(input: {name: \\\"Beta\\\", slug: \\\"beta\\\"}, idempotencyKey: \\\"k-proj-1\\\") { id } }\"}",
+            "reader",
+            "user",
+            "",
+            86400i64,
+            "m3",
+        )
+        assert cp_bad.status == 409u16 && !m_bad
+
+        // Conflicting header and argument keys rejected with 400.
+        let (hdr_conf, _) = execute_graphql_auth(
+            mut db,
+            "{\"query\":\"mutation { createProject(input: {name: \\\"G\\\", slug: \\\"g\\\"}, idempotencyKey: \\\"k1\\\") { id } }\"}",
+            "reader",
+            "user",
+            "k2",
+            86400i64,
+            "m4",
+        )
+        assert hdr_conf.status == 400u16
+
+        // Multiple mutations sharing one HTTP Idempotency-Key header rejected with 400.
+        let (multi_hdr, _) = execute_graphql_auth(
+            mut db,
+            "{\"query\":\"mutation { a: createProject(input: {name: \\\"A\\\", slug: \\\"a\\\"}) { id } b: createProject(input: {name: \\\"B\\\", slug: \\\"b\\\"}) { id } }\"}",
+            "reader",
+            "user",
+            "shared",
+            86400i64,
+            "m5",
+        )
+        assert multi_hdr.status == 400u16
+
+        // Update and item creation work with header Idempotency-Key and relationships.
+        let (ci, m_ci) = execute_graphql_auth(
+            mut db,
+            "{\"query\":\"mutation { createItem(input: {title: \\\"Ship P2\\\", status: IN_PROGRESS, priority: 2, project_id: 1}) { id title status project { slug } } }\"}",
+            "reader",
+            "user",
+            "k-item-1",
+            86400i64,
+            "m6",
+        )
+        assert ci.status == 200u16 && m_ci
+        assert ci.body == "{\"data\":{\"createItem\":{\"id\":1,\"title\":\"Ship P2\",\"status\":\"in_progress\",\"project\":{\"slug\":\"alpha\"}}}}"
+
+        let (ui, m_ui) = execute_graphql_auth(
+            mut db,
+            "{\"query\":\"mutation { updateItem(id: 1, input: {status: DONE}) { id status } }\"}",
+            "reader",
+            "user",
+            "",
+            86400i64,
+            "m7",
+        )
+        assert ui.status == 200u16 && m_ui
+        assert ui.body == "{\"data\":{\"updateItem\":{\"id\":1,\"status\":\"done\"}}}"
+
+        // User denied on deleteItem, deleteProject, and auditEvents.
+        let (deny_del, m_d1) = execute_graphql_auth(mut db, "{\"query\":\"mutation { deleteItem(id: 1) { deleted id } }\"}", "reader", "user", "", 86400i64, "m8")
+        assert deny_del.status == 403u16 && !m_d1
+        let (deny_dp, m_d2) = execute_graphql_auth(mut db, "{\"query\":\"mutation { deleteProject(id: 1) { deleted id } }\"}", "reader", "user", "", 86400i64, "m9")
+        assert deny_dp.status == 403u16 && !m_d2
+        let (deny_aud, _) = execute_graphql_auth(mut db, "{\"query\":\"{ auditEvents { action } }\"}", "reader", "user", "", 86400i64, "m10")
+        assert deny_aud.status == 403u16
+
+        // Skipped auditEvents passes for user; agent can read auditEvents and delete.
+        let (skip_aud, _) = execute_graphql_auth(mut db, "{\"query\":\"{ auditEvents @skip(if: true) { action } projects { slug } }\"}", "reader", "user", "", 86400i64, "m11")
+        assert skip_aud.status == 200u16 && skip_aud.body == "{\"data\":{\"projects\":[{\"slug\":\"alpha\"}]}}"
+
+        let (del_i, m_di) = execute_graphql_auth(mut db, "{\"query\":\"mutation { deleteItem(id: 1) { deleted id } }\"}", "ops", "agent", "k-del-i", 86400i64, "m12")
+        assert del_i.status == 200u16 && m_di && del_i.body == "{\"data\":{\"deleteItem\":{\"deleted\":true,\"id\":1}}}"
+        let (del_p, m_dp) = execute_graphql_auth(mut db, "{\"query\":\"mutation { deleteProject(id: 1) { deleted id } }\"}", "ops", "agent", "k-del-p", 86400i64, "m13")
+        assert del_p.status == 200u16 && m_dp && del_p.body == "{\"data\":{\"deleteProject\":{\"deleted\":true,\"id\":1}}}"
+
+        // Only 5 real writes were audited (replay did not add a duplicate).
+        let (aud, _) = execute_graphql_auth(mut db, "{\"query\":\"{ auditEvents(limit: 10) { actor action status } }\"}", "ops", "agent", "", 86400i64, "m14")
+        assert aud.status == 200u16
+        assert aud.body.contains("\"action\":\"graphql.createProject\"")
+        assert aud.body.contains("\"action\":\"graphql.createItem\"")
+        assert aud.body.contains("\"action\":\"graphql.updateItem\"")
+        assert aud.body.contains("\"action\":\"graphql.deleteItem\"")
+        assert aud.body.contains("\"action\":\"graphql.deleteProject\"")
+        assert count_table(mut db, "transfusion_audit") == 5i64
+
+        // Legacy execute_graphql defaults to least-privilege "user" role.
+        let deny_legacy = execute_graphql(mut db, "{\"query\":\"{ auditEvents { action } }\"}", "m15")
+        assert deny_legacy.status == 403u16
+    }
+}
+
+test "GraphQL enforces shared byte budget, idempotency isolation, and mutation preflight" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let db = bsqlite.Database.open_writer("/graphql_review.db", "")?
+        defer bsqlite.Database.close(move db)
+        let _ = migrate(mut db)?
+
+        // Cross-actor and REST/GraphQL idempotency namespace isolation.
+        let (a1, ma1) = execute_graphql_auth(
+            mut db,
+            "{\"query\":\"mutation { createProject(input: {name: \\\"Alice\\\", slug: \\\"alice\\\"}) { id slug } }\"}",
+            "alice",
+            "user",
+            "shared-key",
+            86400i64,
+            "r1",
+        )
+        assert a1.status == 200u16 && ma1
+        let (b1, mb1) = execute_graphql_auth(
+            mut db,
+            "{\"query\":\"mutation { createProject(input: {name: \\\"Bob\\\", slug: \\\"bob\\\"}) { id slug } }\"}",
+            "bob",
+            "user",
+            "shared-key",
+            86400i64,
+            "r2",
+        )
+        assert b1.status == 200u16 && mb1 && b1.body.contains("\"slug\":\"bob\"")
+        assert a1.body != b1.body
+        let rest_r = run_resource_tx(mut db, "projects", "create", 0i64, "{\"name\":\"Rest\",\"slug\":\"rest\"}", false, "alice", "create_project", "POST", "/api/v1/projects", "shared-key", "resthash", "r3")
+        assert rest_r.status == 201u16
+
+        // Explicit empty/whitespace idempotencyKey and header rejected.
+        let (ek1, _) = execute_graphql_auth(
+            mut db,
+            "{\"query\":\"mutation { createProject(input: {name: \\\"E1\\\", slug: \\\"e1\\\"}, idempotencyKey: \\\"   \\\") { id } }\"}",
+            "alice",
+            "user",
+            "",
+            86400i64,
+            "r4",
+        )
+        assert ek1.status == 400u16
+        let (ek2, _) = execute_graphql_auth(
+            mut db,
+            "{\"query\":\"mutation { createProject(input: {name: \\\"E2\\\", slug: \\\"e2\\\"}) { id } }\"}",
+            "alice",
+            "user",
+            "   ",
+            86400i64,
+            "r5",
+        )
+        assert ek2.status == 400u16
+
+        // Preflight rejects mutation 2 key error before mutation 1 commits.
+        let before_count = count_table(mut db, "projects")
+        let (pf, m_pf) = execute_graphql_auth(
+            mut db,
+            "{\"query\":\"mutation { a: createProject(input: {name: \\\"P1\\\", slug: \\\"p1\\\"}, idempotencyKey: \\\"pf-k\\\") { id } b: createProject(input: {name: \\\"P2\\\", slug: \\\"p2\\\"}, idempotencyKey: \\\"\\\") { id } }\"}",
+            "alice",
+            "user",
+            "",
+            86400i64,
+            "r6",
+        )
+        assert pf.status == 400u16 && !m_pf
+        assert count_table(mut db, "projects") == before_count
+
+        // Oversized nested relation projection fails cleanly on shared byte budget.
+        let big_desc = ""
+        for i: u64 in 0..4000u64 { big_desc = "${big_desc}a" }
+        let big_p = projects_create(mut db, "{\"name\":\"Big\",\"slug\":\"big\",\"description\":\"${big_desc}\"}", false, "bigp")
+        assert big_p.status == 201u16
+        for i: i64 in 0i64..20i64 {
+            assert items_create(mut db, "{\"title\":\"T${i}\",\"project_id\":4}", false, "bi${i}").status == 201u16
+        }
+        let amp_q = "{\"query\":\"{ items(limit: 20) { project { d0: description d1: description d2: description d3: description d4: description d5: description d6: description d7: description d8: description d9: description d10: description d11: description d12: description d13: description d14: description } } }\"}"
+        let (amp, _, _) = execute_graphql_with_stats(mut db, amp_q, "alice", "user", "", 86400i64, "r7")
+        assert amp.status == 500u16 && amp.body.contains("byte budget")
+    }
+}

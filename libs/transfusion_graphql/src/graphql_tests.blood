@@ -998,3 +998,127 @@ test "introspection variables Empty interface and projection budgets" {
     let .Err(pe) = project_with_schema(pq, 1u64, rows_json, ptypes, AbstractSchema {}) else { assert false; return }
     assert pe.contains("byte budget")
 }
+
+test "opt-in mutations validate per root, render SDL/introspection, and enforce required_role" {
+    let rules: Vec<FieldRule> = [
+        FieldRule { parent_type: "Query", name: "ping", output_type: "String!" },
+        FieldRule { parent_type: "Query", name: "auditCount", output_type: "Int!", required_role: "privileged" },
+        FieldRule { parent_type: "Query", name: "secretKey", output_type: "String!", required_role: "admin" },
+        FieldRule { parent_type: "Mutation", name: "rename", output_type: "String!", arguments: [ArgumentRule { name: "name", scalar_type: "String", required: true }] },
+        FieldRule { parent_type: "Mutation", name: "wipe", output_type: "Boolean!", required_role: "privileged" },
+    ]
+    let inputs = InputSchema {}
+    let abstracts = AbstractSchema {}
+
+    // Default parsers remain read-only.
+    assert parse_operation_with_inputs("mutation { rename(name: \"x\") }", "", [], inputs) is .Err(_)
+    assert parse_request_with_inputs("{\"query\":\"mutation { rename(name: \\\"x\\\") }\"}", inputs) is .Err(_)
+
+    // Opt-in parser accepts mutations and rejects subscriptions and duplicate op names.
+    assert parse_operation_with_mode("subscription { ping }", "", [], inputs, true) is .Err(_)
+    assert parse_operation_with_mode("query Dup { ping } mutation Dup { wipe }", "Dup", [], inputs, true) is .Err(_)
+    assert parse_operation_with_mode("query { ping } mutation { wipe }", "", [], inputs, true) is .Err(_)
+
+    let .Ok(mq) = parse_request_with_mode("{\"query\":\"mutation Rename($$n: String!) { rename(name: $$n) }\",\"variables\":{\"n\":\"ada\"}}", inputs, true) else {
+        assert false
+        return
+    }
+    assert mq.operation_type == "mutation"
+    // Mutation root rejects introspection meta-fields.
+    let .Ok(bad_intro) = parse_operation_with_mode("mutation { __schema { queryType { name } } }", "", [], inputs, true) else {
+        assert false
+        return
+    }
+    assert validated_types_with_schema_roots(bad_intro, rules, "Query", "Mutation", [], inputs, abstracts) is .Err(_)
+    // Unselected mutation validates against Mutation root, not Query.
+    let .Ok(mixed_read) = parse_operation_with_mode("query Read { ping } mutation Del { wipe }", "Read", [], inputs, true) else {
+        assert false
+        return
+    }
+    assert mixed_read.operation_type == "query"
+    assert mixed_read.other_operation_types.len() == 1u64
+    assert mixed_read.other_operation_types[0] == "mutation"
+    assert validated_types_with_schema_roots(mixed_read, rules, "Query", "Mutation", [], inputs, abstracts) is .Ok(_)
+    // User can run Read even though Del is in the same document.
+    assert check_permissions(mixed_read, rules, "Query", "user", inputs, abstracts) is .None
+    // Invalid unselected mutation still fails validation.
+    let .Ok(bad_other) = parse_operation_with_mode("query Read { ping } mutation Del { ping }", "Read", [], inputs, true) else {
+        assert false
+        return
+    }
+    assert validated_types_with_schema_roots(bad_other, rules, "Query", "Mutation", [], inputs, abstracts) is .Err(_)
+    // Selecting Del enforces required_role.
+    let .Ok(mixed_del) = parse_operation_with_mode("query Read { ping } mutation Del { wipe }", "Del", [], inputs, true) else {
+        assert false
+        return
+    }
+    assert validated_types_with_schema_roots(mixed_del, rules, "Query", "Mutation", [], inputs, abstracts) is .Ok(_)
+    assert check_permissions(mixed_del, rules, "Mutation", "user", inputs, abstracts) is .Some(_)
+    assert check_permissions(mixed_del, rules, "Mutation", "agent", inputs, abstracts) is .None
+    assert check_permissions(mixed_del, rules, "Mutation", "admin", inputs, abstracts) is .None
+
+    // Skipped privileged field is allowed; admin-only field blocks agent.
+    let .Ok(skip_q) = parse("{ ping auditCount @skip(if: true) }") else { assert false; return }
+    assert check_permissions(skip_q, rules, "Query", "user", inputs, abstracts) is .None
+    let .Ok(admin_q) = parse("{ secretKey }") else { assert false; return }
+    assert check_permissions(admin_q, rules, "Query", "agent", inputs, abstracts) is .Some(_)
+    assert check_permissions(admin_q, rules, "Query", "admin", inputs, abstracts) is .None
+
+    // Invalid required_role rejected.
+    let bad_rules: Vec<FieldRule> = [FieldRule { parent_type: "Query", name: "x", output_type: "Int!", required_role: "root" }]
+    assert schema_sdl_with_schema_roots(bad_rules, "Query", "", [], inputs, abstracts) is .Err(_)
+
+    // SDL and introspection expose mutation root.
+    let .Ok(sdl) = schema_sdl_with_schema_roots(rules, "Query", "Mutation", [], inputs, abstracts) else {
+        assert false
+        return
+    }
+    assert sdl.contains("schema { query: Query mutation: Mutation }")
+    let .Ok(iq) = parse("{ __schema { queryType { name } mutationType { name } subscriptionType { name } } }") else {
+        assert false
+        return
+    }
+    let .Ok(intro) = introspect_with_schema_roots(iq, 1u64, iq.fields[0], rules, "Query", "Mutation", [], inputs, abstracts) else {
+        assert false
+        return
+    }
+    assert intro == "{\"queryType\":{\"name\":\"Query\"},\"mutationType\":{\"name\":\"Mutation\"},\"subscriptionType\":null}"
+
+    // Interface required_role validation and strictest-role checks across nested fragments.
+    let abs_rules: Vec<FieldRule> = [
+        FieldRule { parent_type: "Query", name: "node", child_type: "Node", output_type: "Node" },
+        FieldRule { parent_type: "Record", name: "id", output_type: "String!" },
+        FieldRule { parent_type: "Record", name: "secret", output_type: "String!", required_role: "admin" },
+        FieldRule { parent_type: "PublicRecord", name: "id", output_type: "String!" },
+        FieldRule { parent_type: "PublicRecord", name: "secret", output_type: "String!" },
+    ]
+    let bad_abs = AbstractSchema {
+        interfaces: [InterfaceRule {
+            name: "Node",
+            possible_types: ["Record"],
+            fields: [FieldRule { parent_type: "Node", name: "secret", output_type: "String!", required_role: "superuser" }],
+        }],
+    }
+    assert schema_sdl_with_schema_roots(abs_rules, "Query", "", [], inputs, bad_abs) is .Err(_)
+
+    let strict_iface_abs = AbstractSchema {
+        interfaces: [InterfaceRule {
+            name: "Node",
+            possible_types: ["Record", "PublicRecord"],
+            fields: [
+                FieldRule { parent_type: "Node", name: "id", output_type: "String!" },
+                FieldRule { parent_type: "Node", name: "secret", output_type: "String!", required_role: "privileged" },
+            ],
+        }],
+    }
+    let .Ok(nested_q) = parse("{ node { ... on Record { ... on Node { secret } } } }") else { assert false; return }
+    assert validated_types_with_schema_roots(nested_q, abs_rules, "Query", "", [], inputs, strict_iface_abs) is .Ok(_)
+    // Record requires admin, Node requires privileged; strictest role (admin) wins.
+    assert check_permissions_with_scalars(nested_q, abs_rules, "Query", "user", [], inputs, strict_iface_abs) is .Some(_)
+    assert check_permissions_with_scalars(nested_q, abs_rules, "Query", "agent", [], inputs, strict_iface_abs) is .Some(_)
+    assert check_permissions_with_scalars(nested_q, abs_rules, "Query", "admin", [], inputs, strict_iface_abs) is .None
+
+    let .Ok(pub_q) = parse("{ node { ... on PublicRecord { secret } } }") else { assert false; return }
+    assert check_permissions_with_scalars(pub_q, abs_rules, "Query", "user", [], inputs, strict_iface_abs) is .Some(_)
+    assert check_permissions_with_scalars(pub_q, abs_rules, "Query", "agent", [], inputs, strict_iface_abs) is .None
+}

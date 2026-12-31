@@ -90,6 +90,7 @@ struct Selection {
 }
 
 struct Operation {
+    op_type: str = "query"
     name: str
     definitions: Vec<VariableDefinition>
     selections: Vec<Selection>
@@ -121,11 +122,14 @@ pub struct Field {
 }
 
 pub struct Query {
+    pub operation_type: str = "query"
     pub operation_name: str
     pub fields: Vec<Field>
     /// Unselected operations are validated against the schema without binding
     /// request values. They are never executed.
     pub other_operations: Vec<Vec<Field>> = []
+    /// Operation types parallel to other_operations ("query" or "mutation").
+    pub other_operation_types: Vec<str> = []
 }
 
 struct Parser {
@@ -1204,6 +1208,11 @@ pub fn parse_operation(input: str, operation_name: str, supplied: Vec<VariableIn
 /// Parse variables using an explicit input schema. Pass the same schema to
 /// validation, SDL generation and argument_value_with_inputs.
 pub fn parse_operation_with_inputs(input: str, operation_name: str, supplied: Vec<VariableInput>, inputs: InputSchema) -> Result<Query, str> {
+    parse_operation_with_mode(input, operation_name, supplied, inputs, false)
+}
+
+/// Parse an operation document with opt-in mutation support. Subscriptions remain rejected.
+pub fn parse_operation_with_mode(input: str, operation_name: str, supplied: Vec<VariableInput>, inputs: InputSchema, allow_mutation: bool) -> Result<Query, str> {
     if input.len() > MAX_QUERY_BYTES { return .Err("query byte limit exceeded") }
     if supplied.len() > MAX_VARIABLES { return .Err("variable budget exceeded") }
     if validate_input_schema(inputs) is .Some(e) { return .Err(move e) }
@@ -1222,6 +1231,7 @@ pub fn parse_operation_with_inputs(input: str, operation_name: str, supplied: Ve
     skip(mut p)
     while p.pos < p.input.len() {
         let shorthand = peek(mut p) == '{'
+        let op_type = "query"
         if !shorthand {
             let .Some(kind) = read_name(mut p) else { return .Err("expected operation or fragment definition") }
             if kind == "fragment" {
@@ -1239,7 +1249,11 @@ pub fn parse_operation_with_inputs(input: str, operation_name: str, supplied: Ve
                 skip(mut p)
                 continue
             }
-            if kind != "query" { return .Err("only query operations are supported") }
+            if kind == "mutation" && allow_mutation {
+                op_type = "mutation"
+            } else if kind != "query" {
+                return .Err(if allow_mutation { "only query and mutation operations are supported" } else { "only query operations are supported" })
+            }
         }
         if operations.len() >= MAX_OPERATIONS { return .Err("operation budget exceeded") }
         let name = if !shorthand && name_start(peek(mut p)) {
@@ -1255,7 +1269,7 @@ pub fn parse_operation_with_inputs(input: str, operation_name: str, supplied: Ve
         }
         let nodes = Vec.new<Selection>()
         if read_set(mut p, mut nodes, 0u64, 1u64, mut document_budget) is .Some(e) { return .Err(move e) }
-        operations.push(Operation { name: move name, definitions: move defs, selections: move nodes })
+        operations.push(Operation { op_type: move op_type, name: move name, definitions: move defs, selections: move nodes })
         skip(mut p)
     }
     if operations.is_empty() { return .Err("no query operation") }
@@ -1268,6 +1282,7 @@ pub fn parse_operation_with_inputs(input: str, operation_name: str, supplied: Ve
     let used_fragments = Vec.new<str>()
     let selected_fields = Vec.new<Field>()
     let other_operations = Vec.new<Vec<Field>>()
+    let other_operation_types = Vec.new<str>()
     for i: u64 in 0..operations.len() {
         let fields = Vec.new<Field>()
         let budget = MAX_EXPANSION_STEPS
@@ -1287,6 +1302,7 @@ pub fn parse_operation_with_inputs(input: str, operation_name: str, supplied: Ve
                 .Err(e) => return .Err(move e),
             }
             other_operations.push(move checked)
+            other_operation_types.push(operations[i].op_type.clone())
         }
     }
     for i: u64 in 0..fragments.len() {
@@ -1304,7 +1320,13 @@ pub fn parse_operation_with_inputs(input: str, operation_name: str, supplied: Ve
         .Ok(v) => move v,
         .Err(e) => return .Err(move e),
     }
-    .Ok(Query { operation_name: operations[index].name.clone(), fields: move bound, other_operations: move other_operations })
+    .Ok(Query {
+        operation_type: operations[index].op_type.clone(),
+        operation_name: operations[index].name.clone(),
+        fields: move bound,
+        other_operations: move other_operations,
+        other_operation_types: move other_operation_types,
+    })
 }
 
 pub fn argument(field: Field, name: str) -> Option<i64> {
@@ -1638,6 +1660,8 @@ pub struct FieldRule {
     /// SDL output type for schema generation, e.g. "String!" or "[User!]!".
     pub output_type: str = ""
     pub arguments: Vec<ArgumentRule> = []
+    /// Empty allows any authenticated role; "privileged" requires admin or agent; "admin" requires admin.
+    pub required_role: str = ""
 }
 
 pub struct InterfaceRule {
@@ -1828,8 +1852,8 @@ fn find_field_rule(parent_type: str, name: str, rules: Vec<FieldRule>, abstracts
     .None
 }
 
-fn lookup_selection_rule(parent_id: u64, parent_type: str, name: str, rules: Vec<FieldRule>, abstracts: AbstractSchema) -> Option<FieldRule> {
-    if parent_id == 0u64 && !parent_type.starts_with("__") {
+fn lookup_selection_rule(parent_id: u64, parent_type: str, name: str, rules: Vec<FieldRule>, abstracts: AbstractSchema, allow_introspection: bool) -> Option<FieldRule> {
+    if allow_introspection && parent_id == 0u64 && !parent_type.starts_with("__") {
         if name == "__schema" {
             return .Some(FieldRule { parent_type: parent_type.clone(), name: "__schema", child_type: "__Schema", output_type: "__Schema!" })
         }
@@ -1919,7 +1943,22 @@ fn validate_field_rule_output(rule: FieldRule, parents: Vec<str>, custom_scalars
     validate_argument_rules(rule.arguments, inputs)
 }
 
+fn valid_required_role(required: str) -> bool {
+    required.is_empty() || required == "privileged" || required == "admin"
+}
+
+fn role_allows(required: str, role: str) -> bool {
+    if required.is_empty() { return true }
+    if required == "privileged" { return role == "admin" || role == "agent" }
+    if required == "admin" { return role == "admin" }
+    false
+}
+
 fn validate_schema_types(rules: Vec<FieldRule>, root_type: str, custom_scalars: Vec<str>, inputs: InputSchema, abstracts: AbstractSchema, strict_sdl: bool) -> Result<Vec<str>, str> {
+    validate_schema_types_roots(rules, root_type, "", custom_scalars, inputs, abstracts, strict_sdl)
+}
+
+fn validate_schema_types_roots(rules: Vec<FieldRule>, root_type: str, mutation_root: str, custom_scalars: Vec<str>, inputs: InputSchema, abstracts: AbstractSchema, strict_sdl: bool) -> Result<Vec<str>, str> {
     if validate_input_schema(inputs) is .Some(e) { return .Err(move e) }
     if abstracts.interfaces.len() + abstracts.unions.len() > MAX_ABSTRACT_TYPES {
         return .Err("abstract schema type budget exceeded")
@@ -1940,6 +1979,9 @@ fn validate_schema_types(rules: Vec<FieldRule>, root_type: str, custom_scalars: 
         if !sdl_name(rule.parent_type) || !sdl_name(rule.name) || (strict_sdl && rule.output_type.is_empty()) || input_type_name(inputs, rule.parent_type) {
             return .Err("invalid SDL field declaration")
         }
+        if !valid_required_role(rule.required_role) {
+            return .Err("invalid required_role: ${rule.required_role}")
+        }
         for j: u64 in 0..i {
             if rules[j].parent_type == rule.parent_type && rules[j].name == rule.name { return .Err("duplicate SDL field") }
         }
@@ -1951,6 +1993,10 @@ fn validate_schema_types(rules: Vec<FieldRule>, root_type: str, custom_scalars: 
     }
     if !sdl_name(root_type) { return .Err("invalid query root type") }
     if strict_sdl && !contains_str(parents, root_type) { return .Err("missing query root type") }
+    if !mutation_root.is_empty() {
+        if !sdl_name(mutation_root) || mutation_root == root_type { return .Err("invalid mutation root type") }
+        if strict_sdl && !contains_str(parents, mutation_root) { return .Err("missing mutation root type") }
+    }
     for i: u64 in 0..abstracts.interfaces.len() {
         let iface = abstracts.interfaces[i]
         if !sdl_name(iface.name) || builtin_scalar(iface.name) || contains_str(seen, iface.name) {
@@ -1973,6 +2019,9 @@ fn validate_schema_types(rules: Vec<FieldRule>, root_type: str, custom_scalars: 
     if is_abstract_type(abstracts, root_type) || input_type_name(inputs, root_type) || contains_str(custom_scalars, root_type) {
         return .Err("query root type must be a concrete object")
     }
+    if !mutation_root.is_empty() && (is_abstract_type(abstracts, mutation_root) || input_type_name(inputs, mutation_root) || contains_str(custom_scalars, mutation_root)) {
+        return .Err("mutation root type must be a concrete object")
+    }
     if strict_sdl {
         for i: u64 in 0..rules.len() {
             if validate_field_rule_output(rules[i], parents, custom_scalars, inputs, abstracts) is .Some(e) {
@@ -1986,6 +2035,9 @@ fn validate_schema_types(rules: Vec<FieldRule>, root_type: str, custom_scalars: 
             let f = iface.fields[j]
             if f.parent_type != iface.name || !sdl_name(f.name) || f.output_type.is_empty() {
                 return .Err("invalid interface field declaration: ${iface.name}.${f.name}")
+            }
+            if !valid_required_role(f.required_role) {
+                return .Err("invalid required_role on interface field: ${iface.name}.${f.name}")
             }
             for k: u64 in 0..j {
                 if iface.fields[k].name == f.name { return .Err("duplicate interface field: ${iface.name}.${f.name}") }
@@ -2079,15 +2131,99 @@ pub fn validated_types_with_inputs(query: Query, rules: Vec<FieldRule>, root_typ
 }
 
 pub fn validated_types_with_schema(query: Query, rules: Vec<FieldRule>, root_type: str, custom_scalars: Vec<str>, inputs: InputSchema, abstracts: AbstractSchema) -> Result<Vec<str>, str> {
-    let parents = match validate_schema_types(rules, root_type, custom_scalars, inputs, abstracts, false) {
+    validated_types_with_schema_roots(query, rules, root_type, "", custom_scalars, inputs, abstracts)
+}
+
+/// Validate all operations in query against their respective root types.
+pub fn validated_types_with_schema_roots(query: Query, rules: Vec<FieldRule>, query_root: str, mutation_root: str, custom_scalars: Vec<str>, inputs: InputSchema, abstracts: AbstractSchema) -> Result<Vec<str>, str> {
+    let parents = match validate_schema_types_roots(rules, query_root, mutation_root, custom_scalars, inputs, abstracts, false) {
         .Ok(p) => move p,
         .Err(e) => return .Err(move e),
     }
-    for i: u64 in 0..query.other_operations.len() {
-        let other = Query { operation_name: "", fields: query.other_operations[i].clone() }
-        if validate_fields(other, rules, root_type, true, custom_scalars, inputs, abstracts, parents) is .Err(e) { return .Err(move e) }
+    let selected_root = if query.operation_type == "mutation" {
+        if mutation_root.is_empty() { return .Err("mutations are not supported") }
+        mutation_root.clone()
+    } else if query.operation_type == "query" {
+        query_root.clone()
+    } else {
+        return .Err("unsupported operation type: ${query.operation_type}")
     }
-    validate_fields(query, rules, root_type, false, custom_scalars, inputs, abstracts, parents)
+    for i: u64 in 0..query.other_operations.len() {
+        let op_type = if i < query.other_operation_types.len() { query.other_operation_types[i].clone() } else { "query" }
+        let other_root = if op_type == "mutation" {
+            if mutation_root.is_empty() { return .Err("mutations are not supported") }
+            mutation_root.clone()
+        } else if op_type == "query" {
+            query_root.clone()
+        } else {
+            return .Err("unsupported operation type: ${op_type}")
+        }
+        let other = Query { operation_type: op_type.clone(), operation_name: "", fields: query.other_operations[i].clone() }
+        if validate_fields(other, rules, other_root, op_type == "query", true, custom_scalars, inputs, abstracts, parents) is .Err(e) { return .Err(move e) }
+    }
+    validate_fields(query, rules, selected_root, query.operation_type == "query", false, custom_scalars, inputs, abstracts, parents)
+}
+
+fn check_scope_role(parent_id: u64, scope: str, field_name: str, rules: Vec<FieldRule>, abstracts: AbstractSchema, allow_intro: bool, role: str) -> Option<str> {
+    if lookup_selection_rule(parent_id, scope, field_name, rules, abstracts, allow_intro) is .Some(rule) {
+        if !role_allows(rule.required_role, role) {
+            return .Some("forbidden: ${scope}.${field_name}")
+        }
+    }
+    for m: u64 in 0..abstracts.interfaces.len() {
+        let iface = abstracts.interfaces[m]
+        if contains_str(iface.possible_types, scope) {
+            if find_field_rule(iface.name, field_name, rules, abstracts) is .Some(irule) {
+                if !role_allows(irule.required_role, role) {
+                    return .Some("forbidden: ${iface.name}.${field_name}")
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Check required_role on every included field in the selected operation.
+/// Unselected operations and skipped fields are ignored so callers keep read access.
+pub fn check_permissions(query: Query, rules: Vec<FieldRule>, root_type: str, role: str, inputs: InputSchema, abstracts: AbstractSchema) -> Option<str> {
+    check_permissions_with_scalars(query, rules, root_type, role, [], inputs, abstracts)
+}
+
+pub fn check_permissions_with_scalars(query: Query, rules: Vec<FieldRule>, root_type: str, role: str, custom_scalars: Vec<str>, inputs: InputSchema, abstracts: AbstractSchema) -> Option<str> {
+    let parents = match validate_schema_types_roots(rules, root_type, "", custom_scalars, inputs, abstracts, false) {
+        .Ok(p) => move p,
+        .Err(e) => return .Some(move e),
+    }
+    let allow_intro = query.operation_type == "query"
+    let types = match validate_fields(query, rules, root_type, allow_intro, false, custom_scalars, inputs, abstracts, parents) {
+        .Ok(t) => move t,
+        .Err(e) => return .Some(move e),
+    }
+    for i: u64 in 0..query.fields.len() {
+        let field = query.fields[i]
+        if !field.included || field.name == "__typename" { continue }
+        if field.parent >= types.len() { return .Some("invalid selection parent") }
+        let parent_type = types[field.parent]
+        if check_scope_role(field.parent, parent_type, field.name, rules, abstracts, allow_intro, role) is .Some(e) {
+            return .Some(move e)
+        }
+        let paths: Vec<Vec<str>> = if !field.active_condition_paths.is_empty() {
+            field.active_condition_paths.clone()
+        } else if !field.condition_paths.is_empty() {
+            field.condition_paths.clone()
+        } else {
+            [field.type_conditions.clone()]
+        }
+        for p: u64 in 0..paths.len() {
+            let path = paths[p]
+            for c: u64 in 0..path.len() {
+                if check_scope_role(field.parent, path[c], field.name, rules, abstracts, allow_intro, role) is .Some(e) {
+                    return .Some(move e)
+                }
+            }
+        }
+    }
+    .None
 }
 
 fn validate_field_arguments(query: Query, field_idx: u64, field: Field, rule: FieldRule, symbolic: bool, inputs: InputSchema) -> Option<str> {
@@ -2180,7 +2316,7 @@ fn check_field_pair_merge(
     .None
 }
 
-fn validate_fields(query: Query, rules: Vec<FieldRule>, root_type: str, symbolic: bool, custom_scalars: Vec<str>, inputs: InputSchema, abstracts: AbstractSchema, parents: Vec<str>) -> Result<Vec<str>, str> {
+fn validate_fields(query: Query, rules: Vec<FieldRule>, root_type: str, allow_introspection: bool, symbolic: bool, custom_scalars: Vec<str>, inputs: InputSchema, abstracts: AbstractSchema, parents: Vec<str>) -> Result<Vec<str>, str> {
     let types = Vec.new<str>()
     types.push(root_type.clone())
     let outputs = Vec.new<str>()
@@ -2228,7 +2364,7 @@ fn validate_fields(query: Query, rules: Vec<FieldRule>, root_type: str, symbolic
                 if !field.arguments.is_empty() || has_children(query, i + 1u64) { return .Err("invalid __typename selection") }
                 path_output = "String!"
             } else {
-                let .Some(rule) = lookup_selection_rule(field.parent, scope, field.name, rules, abstracts) else {
+                let .Some(rule) = lookup_selection_rule(field.parent, scope, field.name, rules, abstracts, allow_introspection) else {
                     return .Err("unknown field: ${field.name}")
                 }
                 if validate_field_arguments(query, i, field, rule, symbolic, inputs) is .Some(e) { return .Err(move e) }
@@ -2317,7 +2453,11 @@ pub fn schema_sdl_with_inputs(rules: Vec<FieldRule>, root_type: str, custom_scal
 }
 
 pub fn schema_sdl_with_schema(rules: Vec<FieldRule>, root_type: str, custom_scalars: Vec<str>, inputs: InputSchema, abstracts: AbstractSchema) -> Result<str, str> {
-    let parents = match validate_schema_types(rules, root_type, custom_scalars, inputs, abstracts, true) {
+    schema_sdl_with_schema_roots(rules, root_type, "", custom_scalars, inputs, abstracts)
+}
+
+pub fn schema_sdl_with_schema_roots(rules: Vec<FieldRule>, root_type: str, mutation_root: str, custom_scalars: Vec<str>, inputs: InputSchema, abstracts: AbstractSchema) -> Result<str, str> {
+    let parents = match validate_schema_types_roots(rules, root_type, mutation_root, custom_scalars, inputs, abstracts, true) {
         .Ok(p) => move p,
         .Err(e) => return .Err(move e),
     }
@@ -2358,8 +2498,12 @@ pub fn schema_sdl_with_schema(rules: Vec<FieldRule>, root_type: str, custom_scal
         }
         out.push_str("\n\n")
     }
-    if root_type != "Query" {
-        out.push_str("schema { query: ${root_type} }\n\n")
+    if root_type != "Query" || !mutation_root.is_empty() {
+        if mutation_root.is_empty() {
+            out.push_str("schema { query: ${root_type} }\n\n")
+        } else {
+            out.push_str("schema { query: ${root_type} mutation: ${mutation_root} }\n\n")
+        }
     }
     for i: u64 in 0..parents.len() {
         if i > 0u64 { out.push_str("\n") }
@@ -2730,7 +2874,7 @@ fn write_intro_type(query: Query, parent: u64, type_ref: str, rules: Vec<FieldRu
     intro_push(mut out, "}")
 }
 
-fn write_intro_schema(query: Query, parent: u64, rules: Vec<FieldRule>, root_type: str, parents: Vec<str>, custom_scalars: Vec<str>, inputs: InputSchema, abstracts: AbstractSchema, all_types: Vec<str>, mut out: std.bytes.Bytes, depth: u64, mut budget: u64) -> Option<str> {
+fn write_intro_schema(query: Query, parent: u64, rules: Vec<FieldRule>, root_type: str, mutation_root: str, parents: Vec<str>, custom_scalars: Vec<str>, inputs: InputSchema, abstracts: AbstractSchema, all_types: Vec<str>, mut out: std.bytes.Bytes, depth: u64, mut budget: u64) -> Option<str> {
     if intro_step(depth, mut budget) is .Some(e) { return .Some(move e) }
     if intro_push(mut out, "{") is .Some(e) { return .Some(move e) }
     let first = true
@@ -2740,8 +2884,14 @@ fn write_intro_schema(query: Query, parent: u64, rules: Vec<FieldRule>, root_typ
         if intro_key(mut out, mut first, f.response_key) is .Some(e) { return .Some(move e) }
         if f.name == "__typename" {
             if intro_push(mut out, quote("__Schema")) is .Some(e) { return .Some(move e) }
-        } else if f.name == "description" || f.name == "mutationType" || f.name == "subscriptionType" {
+        } else if f.name == "description" || f.name == "subscriptionType" {
             if intro_push(mut out, "null") is .Some(e) { return .Some(move e) }
+        } else if f.name == "mutationType" {
+            if mutation_root.is_empty() {
+                if intro_push(mut out, "null") is .Some(e) { return .Some(move e) }
+            } else if write_intro_type(query, i + 1u64, mutation_root, rules, root_type, parents, custom_scalars, inputs, abstracts, all_types, mut out, depth + 1u64, mut budget) is .Some(e) {
+                return .Some(move e)
+            }
         } else if f.name == "queryType" {
             if write_intro_type(query, i + 1u64, root_type, rules, root_type, parents, custom_scalars, inputs, abstracts, all_types, mut out, depth + 1u64, mut budget) is .Some(e) { return .Some(move e) }
         } else if f.name == "types" {
@@ -2772,7 +2922,11 @@ fn write_intro_schema(query: Query, parent: u64, rules: Vec<FieldRule>, root_typ
 
 /// Lazily serialize a validated __schema or __type selection under depth, node, and byte budgets.
 pub fn introspect_with_schema(query: Query, field_id: u64, field: Field, rules: Vec<FieldRule>, root_type: str, custom_scalars: Vec<str>, inputs: InputSchema, abstracts: AbstractSchema) -> Result<str, str> {
-    let parents = match validate_schema_types(rules, root_type, custom_scalars, inputs, abstracts, false) {
+    introspect_with_schema_roots(query, field_id, field, rules, root_type, "", custom_scalars, inputs, abstracts)
+}
+
+pub fn introspect_with_schema_roots(query: Query, field_id: u64, field: Field, rules: Vec<FieldRule>, root_type: str, mutation_root: str, custom_scalars: Vec<str>, inputs: InputSchema, abstracts: AbstractSchema) -> Result<str, str> {
+    let parents = match validate_schema_types_roots(rules, root_type, mutation_root, custom_scalars, inputs, abstracts, false) {
         .Ok(p) => move p,
         .Err(e) => return .Err(move e),
     }
@@ -2781,7 +2935,7 @@ pub fn introspect_with_schema(query: Query, field_id: u64, field: Field, rules: 
     let out = std.bytes.Bytes.new()
     let budget = MAX_PROJECTION_NODES
     if field.name == "__schema" {
-        if write_intro_schema(query, field_id, rules, root_type, parents, custom_scalars, inputs, abstracts, all_types, mut out, 1u64, mut budget) is .Some(e) {
+        if write_intro_schema(query, field_id, rules, root_type, mutation_root, parents, custom_scalars, inputs, abstracts, all_types, mut out, 1u64, mut budget) is .Some(e) {
             return .Err(move e)
         }
         return .Ok(out.to_str() ?? "{}")
@@ -2899,6 +3053,10 @@ pub fn parse_request(raw: str) -> Result<Query, str> {
 }
 
 pub fn parse_request_with_inputs(raw: str, inputs: InputSchema) -> Result<Query, str> {
+    parse_request_with_mode(raw, inputs, false)
+}
+
+pub fn parse_request_with_mode(raw: str, inputs: InputSchema, allow_mutation: bool) -> Result<Query, str> {
     if raw.len() > 32768u64 { return .Err("request byte limit exceeded") }
     if !valid_json_unicode(raw) { return .Err("invalid JSON Unicode escape") }
     let bytes: [u8] = raw
@@ -2954,7 +3112,7 @@ pub fn parse_request_with_inputs(raw: str, inputs: InputSchema) -> Result<Query,
             _ => return .Err("unknown request field"),
         }
     }
-    let q = match parse_operation_with_inputs(query_text, operation, supplied, inputs) {
+    let q = match parse_operation_with_mode(query_text, operation, supplied, inputs, allow_mutation) {
         .Ok(v) => move v,
         .Err(e) => return .Err(move e),
     }

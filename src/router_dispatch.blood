@@ -773,7 +773,18 @@ fn dispatch_request(
         } else if !media_type_is(rx, head, "application/json") {
             write_full_response(mut tx, 415u16, "application/graphql-response+json; charset=utf-8", transfusion_graphql.error_json("Content-Type must be application/json"), request_id, [("Cache-Control", "no-store")], date, close)
         } else {
-            let r = execute_graphql(mut h.db, body_str, request_id)
+            let idem_hdr_opt = header_opt(rx, head, "Idempotency-Key")
+            let idem_hdr = ""
+            if idem_hdr_opt is .Some(raw_k) {
+                let trimmed = raw_k.trim()
+                if trimmed.is_empty() {
+                    write_full_response(mut tx, 400u16, "application/graphql-response+json; charset=utf-8", transfusion_graphql.error_json("Idempotency-Key header must not be empty"), request_id, [("Cache-Control", "no-store")], date, close)
+                    return
+                }
+                idem_hdr = move trimmed
+            }
+            let (r, mutated) = execute_graphql_auth(mut h.db, body_str, auth.actor, auth.role, idem_hdr, h.cfg.idempotency_ttl_s, request_id)
+            if mutated { h.query_cache.clear() }
             write_full_response(mut tx, r.status, "application/graphql-response+json; charset=utf-8", r.body, request_id, [("Cache-Control", "no-store")], date, close)
         }
         return
