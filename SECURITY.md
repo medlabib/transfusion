@@ -1,0 +1,47 @@
+# Security Policy
+
+## Supported versions and status
+
+Transfusion is pre-alpha software and is not intended for production use. Only the latest commit on `main` and the latest tagged pre-release receive security fixes.
+
+| Version | Supported |
+| --- | --- |
+| `0.3.0-alpha` (`package.blood` lists `0.3.0`) / `main` | Best-effort fixes only |
+| Earlier tags | No |
+
+## Implemented security controls
+
+Transfusion delegates cryptography to Blood's `std.crypto` module instead of custom primitives.
+
+- **Passwords**: `std.crypto.argon2id` with `19456 KiB` memory, 2 iterations, 1 lane, a 32-byte tag, and a 1024-byte password limit (`src/users.blood`). Unknown and inactive accounts run a dummy Argon2id check.
+- **Sessions and revoked JWTs**: Session tokens are stored as SHA-256 hashes joined against live user `is_active` and `role` values (`src/users.blood`, `src/db.blood`). Deactivating a user removes sessions in the same transaction. Issued JWTs carry random 16-byte `jti` values checked against `transfusion_revoked_jtis`, and logout revokes active `jti` values immediately.
+- **JWT allowlist**: `transfusion_security` accepts only `HS256` and `EdDSA`, rejects `alg:none`, and validates `exp`, `nbf`, and `iat` with overflow checks. Runtime token issuance uses `HS256` and requires a `TRANSFUSION_JWT_SECRET` of at least 32 bytes.
+- **CSRF and cookies**: `/admin/login` uses a double-submit cookie. Unsafe cookie-authenticated requests check a per-session CSRF token and compare `Origin`/`Referer` against lowercase `Host` (`src/csrf.blood`). Cookies set `HttpOnly` and `SameSite=Lax`, and add the `__Host-` prefix and `Secure` attribute when TLS or `cookie_secure = true` is active.
+- **Authenticated encryption**: `transfusion_crypto` supports versioned AES-256-GCM and ChaCha20-Poly1305 envelopes with per-key algorithm pinning, header-bound AAD, keyring rotation, HKDF-SHA256 subkey derivation, domain-separated blind indexes, and buffer zeroization. `/api/v1/crypto/seal` and `/api/v1/crypto/open` derive an isolated HKDF subkey (`transfusion.api.crypto.v1`) and cap `aad` (1024 bytes), `plaintext` (64 KiB), and `envelope` (128 KiB).
+- **Rate limiting**: HTTP rate limiting keys on `std.os.peer_addr` before authentication or body reads (`src/http_app.blood`, `src/router_dispatch.blood`) and fails closed with `429` when `max_keys` (`4096`) is reached. `transfusion redis-serve` uses constant-time `AUTH`, throttles bad auth attempts (3-strike disconnect, 20 per 10s), and refuses non-loopback binds without `TRANSFUSION_REDIS_PASSWORD`.
+- **Bounded parsing and projection**: GraphQL caps query bytes (`8192`), fields (`64`), depth (`6`), arguments (`8`), variables (`16`), input nodes (`256` parsed, `4096` bound), operations (`8`), fragments (`16`), projection nodes (`4096`), and projection bytes (`1048576`). RESP2 caps bulk strings (`1048576` bytes) and nodes (`4096`), and sanitizes CRLF. HTTP caps request bodies at `1048576` bytes (`src/main.blood`).
+- **SQL safety**: Database queries use parameterized SQLite statements (`bsqlite`), WAL mode, and `foreign_keys=ON`. `QuerySet` escapes SQL `LIKE` wildcards.
+- **Headers and log redaction**: Responses set `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: same-origin`, and `Content-Security-Policy: default-src 'self'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'` (`src/errors.blood`). `transfusion_obs` redacts known secret keys and ignores colliding reserved keys (`ts`, `level`, `msg`, `request_id`, `trace_id`, `span_id`). `TransfusionConfig` omits `Show` so secrets are not printed.
+
+## Known limits and unaudited components
+
+- **TLS**: Blood's `pkg/tls` is unaudited. Terminate TLS at Caddy, nginx, or a load balancer in front of Transfusion rather than exposing built-in TLS directly to untrusted traffic. Built-in TLS also handles one HTTP request per connection (`Connection: close`).
+- **Concurrency model**: Both the HTTP and RESP2 servers run in a single process and single thread with `MAX_CONNS = 64` concurrent sockets. Requests with `Transfer-Encoding: chunked` return `501`.
+- **Missing cryptographic and auth standards**: Blood `0.0.28` `std.crypto` does not provide RSA, P-256, or WebAuthn primitives (only unaudited internal helpers exist inside `pkg/tls`). JWT support is limited to `HS256` and `EdDSA`, and passkeys/WebAuthn are not implemented.
+- **No WASM sandbox**: Blood `0.0.28` does not include a WebAssembly sandbox runtime for untrusted plugins or extensions.
+- **Adapters and persistence**: Runtime storage uses embedded SQLite (`bsqlite`) and `transfusion redis-serve`. The PostgreSQL (`pg`) and external Redis (`redis`) adapters are compile-verified only.
+- **Dependency pinning**: Blood dependencies are pinned in `package.lock` (14 locked entries pointing to Blood `v0.0.28` commit `c3b7430d145ebedb7248e0b92a86780d14c8c211` with BLAKE3 hashes). CI and `Dockerfile` pin `blood-0.0.28-linux-x86_64.tar.gz` by SHA-256 (`6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b`).
+
+## Reporting a vulnerability
+
+Do not open public GitHub issues for security vulnerabilities or exploit details.
+
+Instead, report vulnerabilities privately through GitHub Security Advisories at <https://github.com/medlabib/transfusion/security/advisories/new>, or contact the repository maintainer (`medlabib`) directly via GitHub if private advisories are unavailable.
+
+Include:
+
+- The affected commit or version and configuration.
+- Steps to reproduce or a minimal proof of concept.
+- Expected impact and any suggested fix.
+
+Because this is a pre-alpha project maintained by a small team, response times are best-effort. Please allow reasonable time for triage and a fix before disclosing details publicly.

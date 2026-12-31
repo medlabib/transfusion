@@ -27,3 +27,75 @@ test "structured JSON log redaction, Prometheus exposition, and pagination envel
     assert inj.contains("# TYPE http_responses_total counter")
     assert prom.contains("class=\"3xx\"")
 }
+
+test "W3C traceparent parsing and trace-aware log formatting" {
+    let sampled = parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+    match sampled {
+        .Some(t) => {
+            assert t.trace_id == "4bf92f3577b34da6a3ce929d0e0e4736"
+            assert t.span_id == "00f067aa0ba902b7"
+            assert t.sampled
+            assert t.traceparent == "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+        },
+        .None => assert false,
+    }
+
+    let unsampled = parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00")
+    match unsampled {
+        .Some(t) => {
+            assert !t.sampled
+            assert t.traceparent == "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00"
+        },
+        .None => assert false,
+    }
+
+    assert parse_traceparent("") is .None
+    assert parse_traceparent("01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01") is .None
+    assert parse_traceparent("ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01") is .None
+    assert parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-0") is .None
+    assert parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-010") is .None
+    assert parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01 ") is .None
+    assert parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\r\n") is .None
+    assert parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-\r\n") is .None
+    assert parse_traceparent("00_4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01") is .None
+    assert parse_traceparent("00-00000000000000000000000000000000-00f067aa0ba902b7-01") is .None
+    assert parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01") is .None
+    assert parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e473g-00f067aa0ba902b7-01") is .None
+    assert parse_traceparent("00-4BF92F3577B34DA6A3CE929D0E0E4736-00F067AA0BA902B7-01") is .None
+
+    let traced = format_log_with_trace(
+        .Info,
+        "req_2",
+        "4bf92f3577b34da6a3ce929d0e0e4736",
+        "00f067aa0ba902b7",
+        "request",
+        [
+            ("trace_id", "spoofed-trace"),
+            ("TRACE_ID", "spoofed-upper"),
+            (" trace_id", "spoofed-trim"),
+            ("span_id", "spoofed-span"),
+            ("SPAN_ID", "spoofed-span-upper"),
+            ("LEVEL", "spoofed-level"),
+            ("api_key", "secret-val"),
+            ("route", "/health"),
+        ],
+        1700000001i64,
+    )
+    assert traced.contains("\"trace_id\":\"4bf92f3577b34da6a3ce929d0e0e4736\"")
+    assert traced.contains("\"span_id\":\"00f067aa0ba902b7\"")
+    assert !traced.contains("spoofed-trace") && !traced.contains("spoofed-upper") && !traced.contains("spoofed-trim")
+    assert !traced.contains("spoofed-span") && !traced.contains("spoofed-span-upper") && !traced.contains("spoofed-level")
+    assert !traced.contains("secret-val") && traced.contains("\"api_key\":\"[REDACTED]\"")
+    assert traced.contains("\"route\":\"/health\"")
+
+    let untraced = format_log_with_trace(
+        .Warn,
+        "req_3",
+        "",
+        "",
+        "no_trace",
+        [("trace_id", "spoofed"), ("span_id", "spoofed")],
+        1700000002i64,
+    )
+    assert !untraced.contains("trace_id") && !untraced.contains("span_id")
+}

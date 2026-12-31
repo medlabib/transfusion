@@ -1,0 +1,12 @@
+.git
+.blood
+target
+**/*.db*
+**/.env*
+**/*.pem
+**/*.key
+transfusion
+transfusion-bin
+__pycache__
+.pytest_cache
+ports/query_spec/blood/*/*.so

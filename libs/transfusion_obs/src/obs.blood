@@ -52,7 +52,56 @@ fn escape_prom_label(s: str) -> str {
     out.to_str() ?? ""
 }
 
-pub fn format_log_json(level: LogLevel, request_id: str, msg: str, fields: [(str, str)], unix_s: i64) -> str {
+/// Parsed W3C Trace Context version `00` header fields.
+pub struct TraceInfo {
+    pub trace_id: str
+    pub span_id: str
+    pub sampled: bool
+    pub traceparent: str
+}
+
+fn is_lower_hex(c: u8) -> bool {
+    (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
+}
+
+/// Strictly parses a W3C Trace Context `00` `traceparent` header using `std.log.SpanContext`.
+/// Rejects wrong length, non-`00` version, uppercase or non-hex bytes, all-zero IDs, and CRLF.
+pub fn parse_traceparent(header: str) -> Option<TraceInfo> {
+    let b: [u8] = header
+    if b.len() != 55u64 || b[0] != '0' || b[1] != '0' {
+        return .None
+    }
+    if b[2] != '-' || b[35] != '-' || b[52] != '-' {
+        return .None
+    }
+    for i: u64 in 0..55u64 {
+        if i == 2u64 || i == 35u64 || i == 52u64 { continue }
+        if !is_lower_hex(b[i]) { return .None }
+    }
+    let ctx = match std.log.SpanContext.parse_traceparent(b) {
+        .Some(c) => c,
+        .None => return .None,
+    }
+    if (ctx.trace_id.hi() == 0u64 && ctx.trace_id.lo() == 0u64) || ctx.span_id.as_u64() == 0u64 {
+        return .None
+    }
+    .Some(TraceInfo {
+        trace_id: ctx.trace_id.to_hex(),
+        span_id: ctx.span_id.to_hex(),
+        sampled: ctx.is_sampled(),
+        traceparent: ctx.to_traceparent(),
+    })
+}
+
+fn format_log_entry(
+    level: LogLevel,
+    request_id: str,
+    trace_id: str,
+    span_id: str,
+    msg: str,
+    fields: [(str, str)],
+    unix_s: i64,
+) -> str {
     let out = std.bytes.Bytes.new()
     out.push_str("{\"ts\":")
     out.push_i64(unix_s)
@@ -62,11 +111,23 @@ pub fn format_log_json(level: LogLevel, request_id: str, msg: str, fields: [(str
         out.push_str(",\"request_id\":")
         push_json_str(mut out, request_id)
     }
+    if !trace_id.is_empty() {
+        out.push_str(",\"trace_id\":")
+        push_json_str(mut out, trace_id)
+    }
+    if !span_id.is_empty() {
+        out.push_str(",\"span_id\":")
+        push_json_str(mut out, span_id)
+    }
     out.push_str(",\"msg\":")
     push_json_str(mut out, msg)
     for i: u64 in 0..fields.len() {
         let fk = fields[i].0
-        if fk == "ts" || fk == "level" || fk == "msg" || fk == "request_id" { continue }
+        let low = std.text.ascii_lower_str(fk.trim())
+        if low == "ts" || low == "level" || low == "msg" || low == "request_id"
+            || low == "trace_id" || low == "span_id" {
+            continue
+        }
         out.push_str(",")
         push_json_str(mut out, fk)
         out.push_str(":")
@@ -78,6 +139,22 @@ pub fn format_log_json(level: LogLevel, request_id: str, msg: str, fields: [(str
     }
     out.push_str("}")
     out.to_str() ?? "{}"
+}
+
+pub fn format_log_json(level: LogLevel, request_id: str, msg: str, fields: [(str, str)], unix_s: i64) -> str {
+    format_log_entry(level, request_id, "", "", msg, fields, unix_s)
+}
+
+pub fn format_log_with_trace(
+    level: LogLevel,
+    request_id: str,
+    trace_id: str,
+    span_id: str,
+    msg: str,
+    fields: [(str, str)],
+    unix_s: i64,
+) -> str {
+    format_log_entry(level, request_id, trace_id, span_id, msg, fields, unix_s)
 }
 
 pub fn log_event(level: LogLevel, request_id: str, msg: str, fields: [(str, str)]) needs { std.sys.Clock, std.sys.Stdio } {
