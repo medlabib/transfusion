@@ -1,0 +1,4 @@
+# Hide test harnesses and bloodanything reference/FFI artifacts from GitHub's
+# language bar until GitHub Linguist adds support for .blood files.
+tests/** linguist-vendored
+ports/** linguist-vendored
