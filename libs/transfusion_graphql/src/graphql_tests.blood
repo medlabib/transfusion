@@ -345,3 +345,79 @@ test "GraphQL quoted and block string normalization and Unicode escapes" {
     assert parse_request("{\"query\":\"{ x(s: \\\"\\uDC00\\\") }\"}") is .Err(_)
     assert parse_request("{\"query\":\"query Q($$s: String!) { x(s: $$s) }\",\"variables\":{\"s\":\"\\uD83D\\uDE00\"}}") is .Ok(_)
 }
+
+test "list literals and variable arrays coerce nested nullability and singleton values" {
+    let rule = ArgumentRule { name: "ids", scalar_type: "[ID!]!", required: false }
+    // The outer non-null marker belongs to required, not scalar_type.
+    let invalid_schema: Vec<FieldRule> = [FieldRule { parent_type: "Query", name: "x", output_type: "ID", arguments: [rule] }]
+    assert schema_sdl(invalid_schema, "Query", []) is .Err(_)
+    let ids = ArgumentRule { name: "ids", scalar_type: "[ID!]", required: true }
+    let nested = ArgumentRule { name: "nested", scalar_type: "[[Int]]" }
+    let rules: Vec<FieldRule> = [FieldRule { parent_type: "Query", name: "x", output_type: "ID", arguments: [ids.clone(), nested.clone()] }]
+    let .Ok(q) = parse("{ x(ids: [1, \"two\"], nested: [1, [2, null], null]) }") else { assert false; return }
+    assert validate(q, rules, "Query") is .None
+    let .Ok(.Some(v)) = argument_value(q.fields[0], ids) else { assert false; return }
+    assert v.kind == "List" && v.children.len() == 2u64 && v.children[0].text == "1" && v.children[1].text == "two"
+    let .Ok(.Some(n)) = argument_value(q.fields[0], nested) else { assert false; return }
+    assert n.children[0].children[0].integer == 1i64
+    assert n.children[1].children[1].kind == "Null" && n.children[2].kind == "Null"
+    let .Ok(single) = parse("{ x(ids: 7) }") else { assert false; return }
+    let .Ok(.Some(one)) = argument_value(single.fields[0], ids) else { assert false; return }
+    assert one.children.len() == 1u64 && one.children[0].text == "7"
+    let .Ok(vars) = parse_request("{\"query\":\"query Q($$ids: [ID!]!, $$n: [[Int]]) { x(ids: $$ids, nested: $$n) }\",\"variables\":{\"ids\":[1,\"A\"],\"n\":[1,[2,null]]}}") else { assert false; return }
+    assert validate(vars, rules, "Query") is .None
+    let .Ok(.Some(vs)) = argument_value(vars.fields[0], ids) else { assert false; return }
+    assert vs.children[0].text == "1" && vs.children[1].text == "A"
+    let .Ok(defaulted) = parse("query Q($$ids: [ID!]! = [1, \"A\"]) { x(ids: $$ids) }") else { assert false; return }
+    assert validate(defaulted, rules, "Query") is .None
+    assert parse_request("{\"query\":\"query Q($$ids: [ID!]!) { x(ids: $$ids) }\",\"variables\":{\"ids\":[1,null]}}") is .Err(_)
+    let .Ok(bad) = parse("{ x(ids: [1, null]) }") else { assert false; return }
+    assert validate(bad, rules, "Query") is .Some(_)
+}
+
+test "list variable usage is covariant and nested variable references validate across operations" {
+    let rule = ArgumentRule { name: "ids", scalar_type: "[Int!]", required: true }
+    let rules: Vec<FieldRule> = [FieldRule { parent_type: "Query", name: "x", arguments: [rule.clone()] }]
+    let .Ok(q) = parse("query Q($$a: Int! = 1, $$b: Int = 2) { x(ids: [$$a, $$b]) }") else { assert false; return }
+    assert validate(q, rules, "Query") is .None
+    let .Ok(.Some(v)) = argument_value(q.fields[0], rule) else { assert false; return }
+    assert v.children[0].integer == 1i64 && v.children[1].integer == 2i64
+    let .Ok(nullable) = parse("query Q($$a: Int) { x(ids: [$$a]) }") else { assert false; return }
+    assert validate(nullable, rules, "Query") is .Some(_)
+    let .Ok(incompatible) = parse("query Q($$ids: [Int]! = [1]) { x(ids: $$ids) }") else { assert false; return }
+    assert validate(incompatible, rules, "Query") is .Some(_)
+    let .Ok(scalar) = parse("query Q($$ids: Int! = 1) { x(ids: $$ids) }") else { assert false; return }
+    assert validate(scalar, rules, "Query") is .Some(_)
+    let nullable_rule: Vec<FieldRule> = [FieldRule { parent_type: "Query", name: "x", arguments: [ArgumentRule { name: "ids", scalar_type: "[Int]" }] }]
+    let .Ok(covariant) = parse("query Q($$ids: [Int!]! = [1]) { x(ids: $$ids) }") else { assert false; return }
+    assert validate(covariant, nullable_rule, "Query") is .None
+    let .Ok(missing) = parse("query Q($$a: Int) { x(ids: [$$a]) }") else { assert false; return }
+    let .Ok(.Some(m)) = argument_value(missing.fields[0], nullable_rule[0].arguments[0]) else { assert false; return }
+    assert m.children[0].kind == "Null"
+    assert parse("{ x(ids: [$$missing]) }") is .Err(_)
+    let .Ok(other) = parse_operation("query A { x(ids: [1]) } query B($$a: Int!) { x(ids: [$$a]) }", "A", []) else { assert false; return }
+    assert validate(other, rules, "Query") is .None
+    let .Ok(other_bad) = parse_operation("query A { x(ids: [1]) } query B($$a: String!) { x(ids: [$$a]) }", "A", []) else { assert false; return }
+    assert validate(other_bad, rules, "Query") is .Some(_)
+}
+
+test "list input syntax aliases and bounded variable expansion" {
+    let rule = ArgumentRule { name: "items", scalar_type: "[Int]", scalar_default: .Some(ScalarValue { kind: "List", children: [ScalarValue { kind: "Int", integer: 1i64 }, ScalarValue { kind: "Null" }] }) }
+    let .Ok(sdl) = schema_sdl([FieldRule { parent_type: "Query", name: "x", output_type: "Int", arguments: [rule] }], "Query", []) else { assert false; return }
+    assert sdl == "type Query {\n  x(items: [Int] = [1, null]): Int\n}\n"
+    assert parse("{ x(items: [1, 2]) x(items: [1, 2]) }") is .Ok(_)
+    assert parse("{ x(items: [1, 2]) x(items: [2, 1]) }") is .Err(_)
+    assert parse("{ x(items: [1, 2) }") is .Err(_)
+    assert parse("query Q($$items: [Int!] = [$$v]) { x(items: $$items) }") is .Err(_)
+    let doc = "{ x(items: ["
+    for i: u64 in 0..65u64 { doc = "${doc} 1" }
+    assert parse("${doc}]) }") is .Err(_)
+    assert parse("{ x(items: [[[[[[[[[1]]]]]]]]]) }") is .Err(_)
+    let entries = Vec.new<ScalarValue>()
+    for i: u64 in 0..64u64 { entries.push(ScalarValue { kind: "Int", integer: 1i64 }) }
+    let bound = VariableInput { name: "v", scalar: .Some(ScalarValue { kind: "List", children: move entries }) }
+    assert parse_with_variables("query Q($$v: [Int!]!) { x(items: [$$v, $$v, $$v, $$v]) }", [bound.clone()]) is .Err(_)
+    let repeated = "query Q($$v: [Int!]!) {"
+    for i: u64 in 0..64u64 { repeated = "${repeated} f${i}:x(items:$$v)" }
+    assert parse_with_variables("${repeated}}", [bound]) is .Err(_)
+}

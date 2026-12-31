@@ -8,7 +8,7 @@ This roadmap is a direction, not a production-readiness claim or release schedul
 
 ## Current milestone: GraphQL foundations and developer tooling
 
-The six-library workspace now includes `transfusion_graphql`, a bounded query parser, built-in scalar variable binding with defaults and explicit null coercion, declarative validation, generated SDL, schema-derived `__typename`, named operation selection, bounded fragments, selection merging, conditional directives and JSON result projection. The framework exposes experimental authenticated read-only GraphQL for its existing project and item models. Full GraphQL remains work in progress. The CLI also exports GraphQL SDL, OpenAPI, JSON Schema and the agent manifest offline, and a single verification script runs all build and regression gates.
+The six-library workspace now includes `transfusion_graphql`, a bounded query parser, built-in scalar and list variable binding with defaults and explicit null coercion, declarative validation, generated SDL, schema-derived `__typename`, named operation selection, bounded fragments, selection merging, conditional directives and JSON result projection. The framework exposes experimental authenticated read-only GraphQL for its existing project and item models. Full GraphQL remains work in progress. The CLI also exports GraphQL SDL, OpenAPI, JSON Schema and the agent manifest offline, and a single verification script runs all build and regression gates.
 
 ## P1 progress
 
@@ -16,7 +16,8 @@ The six-library workspace now includes `transfusion_graphql`, a bounded query pa
 - [x] Multiple named operations, concrete named/inline fragments, selection merging, and document-wide schema validation.
 - [x] Conditional directives on fields and fragments, including Boolean variables and directive-aware selection merging.
 - [x] All five built-in scalar types, typed argument rules, defaults, explicit null and strict Unicode handling.
-- [ ] List, enum and input object coercion.
+- [x] Bounded nested list input coercion, nested variable references and type compatibility.
+- [ ] Enum and input object coercion.
 - [ ] Introspection and abstract type support.
 - [ ] Expanded conformance and malformed-input gates.
 

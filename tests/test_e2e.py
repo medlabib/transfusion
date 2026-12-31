@@ -800,7 +800,7 @@ def test_graphql_read_only_schema_projection_and_security():
             st, _, data = jreq(base, "POST", "/graphql",
                                {"query": "query List($n: Int){ items(limit: $n) { id } }"}, auth)
             assert st == 200 and data == {"data": {"items": [{"id": item["id"]}]}}
-            for variables in ({}, {"id": 1, "n": 21}, {"id": 1, "n": None}, {"id": "1"}, {"id": None}, {"id": 1, "unused": 2}):
+            for variables in ({}, {"id": 1, "n": 21}, {"id": 1, "n": None}, {"id": 1, "n": [1]}, {"id": "1"}, {"id": None}, {"id": 1, "unused": 2}):
                 st, _, data = jreq(base, "POST", "/graphql", {"query": query, "variables": variables}, auth)
                 assert st == 400 and "errors" in data
             st, _, data = jreq(base, "POST", "/graphql",
@@ -810,7 +810,7 @@ def test_graphql_read_only_schema_projection_and_security():
             for query in (
                 "{ projects { password_hash } }", "{ items }", "{ item { title } }",
                 "{ items(limit: 21) { id } }", "{ items(offset: -1) { id } }",
-                "{ items(limit: null) { id } }", "{ items(limit: 1.0) { id } }",
+                "{ items(limit: null) { id } }", "{ items(limit: 1.0) { id } }", "{ items(limit: [1]) { id } }",
                 "{ items(limit: 2147483648) { id } }",
                 "{ items(limit: 99999999999999999999999999) { id } }",
                 "{ item(id: 1 extra: 2) { title } }", "{ items { title { id } } }",
