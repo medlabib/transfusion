@@ -26,7 +26,7 @@ test "parse named query aliases nested fields and integer arguments" {
 test "reject unsupported syntax and enforce budgets" {
     let invalid = [
         "", "{}", "{ x() }", "{ x(a: 1 a: 2) }", "{ x(a: 01) }",
-        "{ x(a: 2147483648) }", "{ x(a: 1.5) }",
+        "{ x(a: 1.) }", "{ x(a: 1e+) }",
         "{ x: a x: b }", "mutation { x }", "{ x @skip(if: 1) }",
         "{ ...Fragment }", "query X($$n: Int) { x }", "{x} {y}",
         "{a{b{c{d{e{f{g}}}}}}}", "{x(a: 1foo)}",
@@ -82,7 +82,7 @@ test "reject invalid variable definitions and inputs" {
     let docs = [
         "query Q($$n: Int!) { x(n: $$n) }",
         "query Q($$n: Int = 1, $$n: Int = 2) { x(n: $$n) }",
-        "query Q($$n: String) { x(n: $$n) }",
+        "query Q($$n: Unknown) { x(n: $$n) }",
         "query Q($$n: Int = 1) { x(n: $$other) }",
         "query Q($$n: Int = 1) { x }",
         "query Q() { x }",
@@ -238,4 +238,110 @@ test "directives do not circumvent variable or schema validation" {
     assert typed.fields[0].included
     assert parse_request("{\"query\":\"query Q($$v: Boolean!) { x @include(if: $$v) }\",\"variables\":{\"v\":1}}") is .Err(_)
     assert parse_request("{\"query\":\"query Q($$v: Boolean!) { x @include(if: $$v) }\",\"variables\":{\"v\":null}}") is .Err(_)
+}
+
+test "scalar arguments coerce all five built-ins and distinguish null from omission" {
+    let rules: Vec<ArgumentRule> = [
+        ArgumentRule { name: "text", scalar_type: "String", required: true },
+        ArgumentRule { name: "ratio", scalar_type: "Float", required: true },
+        ArgumentRule { name: "id", scalar_type: "ID", required: true },
+        ArgumentRule { name: "enabled", scalar_type: "Boolean", required: true },
+        ArgumentRule { name: "opt", scalar_type: "String", scalar_default: .Some(ScalarValue { kind: "String", text: "fallback" }) },
+        ArgumentRule { name: "count", required: true, default_value: .Some(3i64), min: 1i64, max: 10i64 },
+    ]
+    let schema: Vec<FieldRule> = [FieldRule { parent_type: "Query", name: "echo", output_type: "String", arguments: rules.clone() }]
+    let .Ok(q) = parse("{ echo(text: \"hi\\nthere\", ratio: -1.25e2, id: 999999999999999999999, enabled: true, opt: null) }") else { assert false; return }
+    assert validate(q, schema, "Query") is .None
+    let .Ok(.Some(text)) = argument_value(q.fields[0], rules[0]) else { assert false; return }
+    assert text.kind == "String" && text.text == "hi\nthere"
+    let .Ok(.Some(ratio)) = argument_value(q.fields[0], rules[1]) else { assert false; return }
+    assert ratio.kind == "Float" && ratio.number == -125.0f64
+    let .Ok(.Some(id)) = argument_value(q.fields[0], rules[2]) else { assert false; return }
+    assert id.kind == "ID" && id.text == "999999999999999999999"
+    let .Ok(.Some(enabled)) = argument_value(q.fields[0], rules[3]) else { assert false; return }
+    assert enabled.kind == "Boolean" && enabled.integer == 1i64
+    let .Ok(.Some(opt)) = argument_value(q.fields[0], rules[4]) else { assert false; return }
+    assert opt.kind == "Null"
+    let .Ok(.Some(count)) = argument_value(q.fields[0], rules[5]) else { assert false; return }
+    assert count.kind == "Int" && count.integer == 3i64
+    let .Ok(omitted) = parse("{ echo(text: \"hello\", ratio: 2, id: \"abc\", enabled: false) }") else { assert false; return }
+    assert validate(omitted, schema, "Query") is .None
+    let .Ok(.Some(fallback)) = argument_value(omitted.fields[0], rules[4]) else { assert false; return }
+    assert fallback.text == "fallback"
+    let .Ok(sdl) = schema_sdl(schema, "Query", []) else { assert false; return }
+    assert sdl == "type Query {\n  echo(text: String!, ratio: Float!, id: ID!, enabled: Boolean!, opt: String = \"fallback\", count: Int! = 3): String\n}\n"
+}
+
+test "JSON scalar variables and defaults enforce declared positions" {
+    let schema: Vec<FieldRule> = [FieldRule { parent_type: "Query", name: "x", arguments: [
+        ArgumentRule { name: "s", scalar_type: "String", required: true },
+        ArgumentRule { name: "f", scalar_type: "Float", required: true },
+        ArgumentRule { name: "id", scalar_type: "ID", required: true },
+        ArgumentRule { name: "n", required: true, default_value: .Some(2i64) },
+        ArgumentRule { name: "b", scalar_type: "Boolean" },
+    ] }]
+    let raw = "{\"query\":\"query Q($$s: String!, $$f: Float!, $$id: ID!, $$n: Int, $$b: Boolean = null) { x(s: $$s, f: $$f, id: $$id, n: $$n, b: $$b) }\",\"variables\":{\"s\":\"A\\u263A\",\"f\":1.5,\"id\":9223372036854775808,\"n\":3.0}}"
+    let .Ok(q) = parse_request(raw) else { assert false; return }
+    assert validate(q, schema, "Query") is .None
+    let .Ok(.Some(s)) = argument_value(q.fields[0], schema[0].arguments[0]) else { assert false; return }
+    assert s.text == "A☺"
+    let .Ok(.Some(id)) = argument_value(q.fields[0], schema[0].arguments[2]) else { assert false; return }
+    assert id.text == "9223372036854775808"
+    assert argument(q.fields[0], "n") == .Some(3i64)
+    let .Ok(.Some(b)) = argument_value(q.fields[0], schema[0].arguments[4]) else { assert false; return }
+    assert b.kind == "Null"
+    let .Ok(defaults) = parse("query Q($$s: String! = \"hi\", $$f: Float! = 2, $$id: ID! = 42) { x(s: $$s, f: $$f, id: $$id) }") else { assert false; return }
+    assert validate(defaults, schema, "Query") is .None
+    let .Ok(wrong) = parse("query Q($$s: ID! = \"hi\", $$f: Int! = 2, $$id: ID! = 42) { x(s: $$s, f: $$f, id: $$id) }") else { assert false; return }
+    assert validate(wrong, schema, "Query") is .Some(_)
+    let .Ok(nullable) = parse("query Q($$s: String = \"hi\", $$n: Int = null) { x(s: $$s, f: 1, id: 1, n: $$n) }") else { assert false; return }
+    assert validate(nullable, schema, "Query") is .Some(_)
+    let .Ok(none) = parse("query Q($$n: Int) { x(s: \"hi\", f: 1, id: 1, n: $$n) }") else { assert false; return }
+    assert validate(none, schema, "Query") is .None
+}
+
+test "reject invalid scalar inputs and null in non-null positions" {
+    let rules: Vec<FieldRule> = [FieldRule { parent_type: "Query", name: "x", arguments: [ArgumentRule { name: "n", required: true, default_value: .Some(1i64) }] }]
+    let bad = ["{ x(n: 2147483648) }", "{ x(n: 999999999999999999999999) }", "{ x(n: 1.0) }", "{ x(n: null) }", "{ x(n: \"1\") }"]
+    for i: u64 in 0..bad.len() {
+        let .Ok(q) = parse(bad[i]) else { assert false; return }
+        assert validate(q, rules, "Query") is .Some(_)
+    }
+    let malformed = [
+        "{ x(n: +1) }", "{ x(n: 01) }", "{ x(n: 1e) }", "{ x(n: 2e9999) }",
+        "{ x(n: \"bad\\q\") }", "{ x(n: \"line\nline\") }",
+        "query Q($$n: Int = 10000000000) { x(n: $$n) }",
+        "query Q($$n: String! = null) { x(n: $$n) }",
+        "query Q($$v: Boolean = null) { x @include(if: $$v) }",
+        "{ x(n: 1) x(n: 2) }", "{ x(n: \"a\") x(n: \"b\") }",
+    ]
+    for i: u64 in 0..malformed.len() { assert parse(malformed[i]) is .Err(_) }
+    assert parse_request("{\"query\":\"query Q($$v: Boolean = true) { x @include(if: $$v) }\",\"variables\":{\"v\":null}}") is .Err(_)
+    assert parse_request("{\"query\":\"query Q($$n: Int!) { x(n: $$n) }\",\"variables\":{\"n\":null}}") is .Err(_)
+    assert parse_request("{\"query\":\"query Q($$n: Int!) { x(n: $$n) }\",\"variables\":{\"n\":1.5}}") is .Err(_)
+}
+
+test "GraphQL quoted and block string normalization and Unicode escapes" {
+    let rule = ArgumentRule { name: "s", scalar_type: "String" }
+    let .Ok(q) = parse("{ x(s: \"\\u{1F600} \\u{22} \\u{5C} \\uD83D\\uDE03\") }") else { assert false; return }
+    let .Ok(.Some(v)) = argument_value(q.fields[0], rule) else { assert false; return }
+    assert v.text == "😀 \" \\ 😃"
+    let .Ok(block) = parse("{ x(s: \"\"\"\r\n    line 1\r      line 2\n    line 3\r\n  \"\"\") }") else { assert false; return }
+    let .Ok(.Some(b)) = argument_value(block.fields[0], rule) else { assert false; return }
+    assert b.text == "line 1\n  line 2\nline 3"
+    let .Ok(escaped) = parse("{ x(s: \"\"\"a\\\"\"\"b\"\"\") }") else { assert false; return }
+    let .Ok(.Some(e)) = argument_value(escaped.fields[0], rule) else { assert false; return }
+    assert e.text == "a\"\"\"b"
+    let .Ok(empty) = parse("{ x(s: \"\"\"\n  \n\"\"\") }") else { assert false; return }
+    let .Ok(.Some(n)) = argument_value(empty.fields[0], rule) else { assert false; return }
+    assert n.text == ""
+    let invalid = [
+        "{ x(s: \"\\u{}\") }", "{ x(s: \"\\u{D800}\") }", "{ x(s: \"\\u{110000}\") }",
+        "{ x(s: \"\\u{000000001}\") }", "{ x(s: \"\\uD800\") }", "{ x(s: \"\"\"unterminated) }"
+    ]
+    for i: u64 in 0..invalid.len() { assert parse(invalid[i]) is .Err(_) }
+    assert parse("{ x(s: \"\"\"\"\"\") }") is .Ok(_)
+    assert parse_request("{\"query\":\"query Q($$s: String!) { x(s: $$s) }\",\"variables\":{\"s\":\"\\uD800\"}}") is .Err(_)
+    assert parse_request("{\"query\":\"{ x(s: \\\"\\uDC00\\\") }\"}") is .Err(_)
+    assert parse_request("{\"query\":\"query Q($$s: String!) { x(s: $$s) }\",\"variables\":{\"s\":\"\\uD83D\\uDE00\"}}") is .Ok(_)
 }

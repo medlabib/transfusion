@@ -699,7 +699,7 @@ def test_graphql_read_only_schema_projection_and_security():
             assert req(base, "GET", "/graphql/schema")[0] == 401
             st, _, sdl = req(base, "GET", "/graphql/schema", headers=auth)
             assert st == 200 and "type Query" in sdl and "type Item" in sdl
-            assert "projects(limit: Int = 20, offset: Int = 0): [Project!]!" in sdl and "scalar Long" in sdl
+            assert "projects(limit: Int! = 20, offset: Int! = 0): [Project!]!" in sdl and "scalar Long" in sdl
             offline = subprocess.run([str(BIN), "schema", "graphql"], cwd=tmp, env=env,
                                      check=True, capture_output=True, text=True)
             assert offline.stdout == sdl
@@ -731,6 +731,7 @@ def test_graphql_read_only_schema_projection_and_security():
                 ("{ __typename projects { __typename id name } items { title project_id } }", None),
                 ("query Compare($id: Int!, $n: Int = 2) { p: project(id: $id) { name } i: items(limit: $n){ id } }", {"id": proj["id"]}),
                 ("query Page($offset: Int) { projects(offset: $offset){ slug } }", None),
+                ("query Page($offset: Int) { projects(offset: $offset){ slug } }", {"offset": 0.0}),
                 ("{ missing: item(id: 999) { id } items(offset: 1) { id } }", None),
             ]
             reference_cases.extend([
@@ -799,7 +800,7 @@ def test_graphql_read_only_schema_projection_and_security():
             st, _, data = jreq(base, "POST", "/graphql",
                                {"query": "query List($n: Int){ items(limit: $n) { id } }"}, auth)
             assert st == 200 and data == {"data": {"items": [{"id": item["id"]}]}}
-            for variables in ({}, {"id": 1, "n": 21}, {"id": "1"}, {"id": None}, {"id": 1, "unused": 2}):
+            for variables in ({}, {"id": 1, "n": 21}, {"id": 1, "n": None}, {"id": "1"}, {"id": None}, {"id": 1, "unused": 2}):
                 st, _, data = jreq(base, "POST", "/graphql", {"query": query, "variables": variables}, auth)
                 assert st == 400 and "errors" in data
             st, _, data = jreq(base, "POST", "/graphql",
@@ -809,6 +810,9 @@ def test_graphql_read_only_schema_projection_and_security():
             for query in (
                 "{ projects { password_hash } }", "{ items }", "{ item { title } }",
                 "{ items(limit: 21) { id } }", "{ items(offset: -1) { id } }",
+                "{ items(limit: null) { id } }", "{ items(limit: 1.0) { id } }",
+                "{ items(limit: 2147483648) { id } }",
+                "{ items(limit: 99999999999999999999999999) { id } }",
                 "{ item(id: 1 extra: 2) { title } }", "{ items { title { id } } }",
                 "{ items @skip(if: true) { secret } }",
                 "{ items(limit: true) { id } }",

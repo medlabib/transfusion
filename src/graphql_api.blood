@@ -15,8 +15,8 @@ fn gql_error(status: u16, message: str) -> GraphqlReply {
 
 pub fn graphql_rules() -> Vec<transfusion_graphql.FieldRule> {
     let paging: Vec<transfusion_graphql.ArgumentRule> = [
-        transfusion_graphql.ArgumentRule { name: "limit", min: 1i64, max: 20i64, default_value: .Some(GQL_DEFAULT_LIMIT) },
-        transfusion_graphql.ArgumentRule { name: "offset", min: 0i64, max: 10000i64, default_value: .Some(GQL_DEFAULT_OFFSET) },
+        transfusion_graphql.ArgumentRule { name: "limit", min: 1i64, max: 20i64, required: true, default_value: .Some(GQL_DEFAULT_LIMIT) },
+        transfusion_graphql.ArgumentRule { name: "offset", min: 0i64, max: 10000i64, required: true, default_value: .Some(GQL_DEFAULT_OFFSET) },
     ]
     let id: Vec<transfusion_graphql.ArgumentRule> = [
         transfusion_graphql.ArgumentRule { name: "id", min: 1i64, max: 2147483647i64, required: true },

@@ -6,12 +6,22 @@ pub const MAX_FIELDS: u64 = 64u64
 pub const MAX_DEPTH: u64 = 6u64
 pub const MAX_ARGUMENTS: u64 = 8u64
 pub const MAX_VARIABLES: u64 = 16u64
+pub const MAX_INPUT_STRING_BYTES: u64 = 4096u64
 pub const MAX_OPERATIONS: u64 = 8u64
 pub const MAX_FRAGMENTS: u64 = 16u64
 pub const MAX_DOCUMENT_NODES: u64 = 256u64
 pub const MAX_EXPANSION_STEPS: u64 = 256u64
 pub const MAX_PROJECTION_NODES: u64 = 4096u64
 pub const MAX_PROJECTION_BYTES: u64 = 1048576u64
+
+/// A typed, coerced GraphQL scalar. Int and Boolean use integer; String and
+/// ID use text; Float uses number; Null is distinct from omission.
+pub struct ScalarValue {
+    pub kind: str
+    pub integer: i64 = 0i64
+    pub text: str = ""
+    pub number: f64 = 0.0f64
+}
 
 pub struct Argument {
     pub name: str
@@ -21,25 +31,27 @@ pub struct Argument {
     pub variable: str = ""
     pub nullable_without_default: bool = false
     pub scalar_type: str = "Int"
+    pub scalar: Option<ScalarValue> = .None
 }
 
 pub struct VariableInput {
     pub name: str
-    pub value: i64
+    pub value: i64 = 0i64
     /// Int by default; Boolean uses 0 (false) or 1 (true).
     pub scalar_type: str = "Int"
+    pub scalar: Option<ScalarValue> = .None
 }
 
 struct VariableDefinition {
     name: str
     required: bool
     scalar_type: str
-    default_value: Option<i64>
+    default_value: Option<ScalarValue>
 }
 
 struct Variable {
     name: str
-    value: Option<i64>
+    value: Option<ScalarValue>
     scalar_type: str
     nullable_without_default: bool
 }
@@ -112,6 +124,8 @@ fn skip(mut p: Parser) {
         let c = b[p.pos]
         if c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == ',' {
             p.pos += 1u64
+        } else if c == 239u8 && p.pos + 2u64 < b.len() && b[p.pos + 1u64] == 187u8 && b[p.pos + 2u64] == 191u8 {
+            p.pos += 3u64
         } else if c == '#' {
             while p.pos < b.len() && b[p.pos] != '\n' && b[p.pos] != '\r' { p.pos += 1u64 }
         } else {
@@ -142,7 +156,8 @@ fn read_name(mut p: Parser) -> Option<str> {
     .Some(p.input[start..p.pos].clone())
 }
 
-fn read_int(mut p: Parser) -> Option<i64> {
+/// Scan a GraphQL numeric token, including fraction and exponent.
+fn read_number(mut p: Parser) -> Option<ScalarValue> {
     skip(mut p)
     let b: [u8] = p.input
     let start = p.pos
@@ -151,22 +166,302 @@ fn read_int(mut p: Parser) -> Option<i64> {
     let first = p.pos
     while p.pos < b.len() && digit(b[p.pos]) { p.pos += 1u64 }
     if b[first] == '0' && p.pos - first > 1u64 { return .None }
+    let floating = false
+    if p.pos < b.len() && b[p.pos] == '.' {
+        floating = true
+        p.pos += 1u64
+        let fraction = p.pos
+        while p.pos < b.len() && digit(b[p.pos]) { p.pos += 1u64 }
+        if p.pos == fraction { return .None }
+    }
+    if p.pos < b.len() && (b[p.pos] == 'e' || b[p.pos] == 'E') {
+        floating = true
+        p.pos += 1u64
+        if p.pos < b.len() && (b[p.pos] == '+' || b[p.pos] == '-') { p.pos += 1u64 }
+        let exponent = p.pos
+        while p.pos < b.len() && digit(b[p.pos]) { p.pos += 1u64 }
+        if p.pos == exponent { return .None }
+    }
     if p.pos < b.len() && (name_start(b[p.pos]) || b[p.pos] == '.') { return .None }
-    let n = std.num.parse_i64(p.input[start..p.pos].clone()) catch { _ => return .None }
+    if p.pos - start > 128u64 { return .None }
+    let token = p.input[start..p.pos].clone()
+    if floating {
+        let n = std.num.parse_f64(token) catch { _ => return .None }
+        if !std.f64.is_finite(n) { return .None }
+        return .Some(ScalarValue { kind: "Float", number: n, text: move token })
+    }
+    // Keep the literal token for ID input and exact selection comparison.
+    // Int range checks belong to coercion, not lexical analysis.
+    let n = std.num.parse_i64(token) catch { _ => 0i64 }
+    .Some(ScalarValue { kind: "Int", integer: n, text: move token })
+}
+
+fn triple_quote(b: [u8], pos: u64) -> bool {
+    pos + 3u64 <= b.len() && b[pos] == '"' && b[pos + 1u64] == '"' && b[pos + 2u64] == '"'
+}
+
+fn indentation(line: str) -> u64 {
+    let b: [u8] = line
+    let i = 0u64
+    while i < b.len() && (b[i] == ' ' || b[i] == '\t') { i += 1u64 }
+    i
+}
+
+fn normalize_block_string(raw: str) -> Option<str> {
+    let lines = std.text.split(raw, "\n")
+    let common = raw.len()
+    for i: u64 in 1u64..lines.len() {
+        let n = indentation(lines[i])
+        if n < lines[i].len() && n < common { common = n }
+    }
+    for i: u64 in 1u64..lines.len() {
+        let n = if common < lines[i].len() { common } else { lines[i].len() }
+        lines[i] = lines[i][n..lines[i].len()].clone()
+    }
+    let start = 0u64
+    let end = lines.len()
+    while start < end && indentation(lines[start]) == lines[start].len() { start += 1u64 }
+    while end > start && indentation(lines[end - 1u64]) == lines[end - 1u64].len() { end -= 1u64 }
+    let out = std.bytes.Bytes.new()
+    for i: u64 in start..end {
+        if i > start { out.push_byte('\n') }
+        out.push_str(lines[i])
+    }
+    if out.len() > MAX_INPUT_STRING_BYTES { return .None }
+    .Some(out.to_str() catch { _ => return .None })
+}
+
+fn read_block_string(mut p: Parser) -> Option<str> {
+    let b: [u8] = p.input
+    p.pos += 3u64
+    let raw = std.bytes.Bytes.new()
+    while p.pos < b.len() {
+        if triple_quote(b, p.pos) {
+            p.pos += 3u64
+            let value = raw.to_str() catch { _ => return .None }
+            return normalize_block_string(value)
+        }
+        let c = b[p.pos]
+        p.pos += 1u64
+        if c == '\\' && triple_quote(b, p.pos) {
+            raw.push_str("\"\"\"")
+            p.pos += 3u64
+        } else if c == '\r' {
+            if p.pos < b.len() && b[p.pos] == '\n' { p.pos += 1u64 }
+            raw.push_byte('\n')
+        } else {
+            raw.push_byte(c)
+        }
+    }
+    .None
+}
+
+fn hex_digit(c: u8) -> Option<u32> {
+    if c >= '0' && c <= '9' { return .Some((c - '0').to_u32()) }
+    if c >= 'a' && c <= 'f' { return .Some((c - 'a').to_u32() + 10u32) }
+    if c >= 'A' && c <= 'F' { return .Some((c - 'A').to_u32() + 10u32) }
+    .None
+}
+
+fn read_braced_unicode(mut p: Parser) -> Option<u32> {
+    let b: [u8] = p.input
+    p.pos += 2u64 // u{
+    let start = p.pos
+    let cp = 0u32
+    while p.pos < b.len() && b[p.pos] != '}' {
+        if p.pos - start >= 8u64 { return .None }
+        let .Some(d) = hex_digit(b[p.pos]) else { return .None }
+        cp = cp * 16u32 + d
+        p.pos += 1u64
+        if cp > 1114111u32 { return .None }
+    }
+    if p.pos == start || p.pos >= b.len() || (cp >= 55296u32 && cp <= 57343u32) { return .None }
+    p.pos += 1u64
+    .Some(cp)
+}
+
+fn read_fixed_code(mut p: Parser) -> Option<u32> {
+    let b: [u8] = p.input
+    if p.pos + 5u64 > b.len() || b[p.pos] != 'u' { return .None }
+    p.pos += 1u64
+    let value = 0u32
+    for i: u64 in 0..4u64 {
+        let .Some(d) = hex_digit(b[p.pos]) else { return .None }
+        value = value * 16u32 + d
+        p.pos += 1u64
+    }
+    .Some(value)
+}
+
+fn read_fixed_unicode(mut p: Parser) -> Option<u32> {
+    let .Some(cp) = read_fixed_code(mut p) else { return .None }
+    if cp >= 56320u32 && cp <= 57343u32 { return .None }
+    if cp < 55296u32 || cp > 56319u32 { return .Some(cp) }
+    let b: [u8] = p.input
+    if p.pos >= b.len() || b[p.pos] != '\\' { return .None }
+    p.pos += 1u64
+    let .Some(low) = read_fixed_code(mut p) else { return .None }
+    if low < 56320u32 || low > 57343u32 { return .None }
+    .Some(65536u32 + (cp - 55296u32) * 1024u32 + low - 56320u32)
+}
+
+// The std JSON cursor may replace an unmatched surrogate. GraphQL requires
+// Unicode scalar strings, so reject such escapes before decoding the envelope.
+fn valid_json_unicode(raw: str) -> bool {
+    let p = Parser { input: raw.clone(), pos: 0u64 }
+    let b: [u8] = p.input
+    let in_string = false
+    while p.pos < b.len() {
+        let c = b[p.pos]
+        p.pos += 1u64
+        if c == '"' { in_string = !in_string }
+        else if in_string && c == '\\' {
+            if p.pos >= b.len() { return false }
+            if b[p.pos] == 'u' {
+                if read_fixed_unicode(mut p) is .None { return false }
+            } else { p.pos += 1u64 }
+        }
+    }
+    !in_string
+}
+
+fn read_string(mut p: Parser) -> Option<str> {
+    skip(mut p)
+    let b: [u8] = p.input
+    if p.pos >= b.len() || b[p.pos] != '"' { return .None }
+    if triple_quote(b, p.pos) { return read_block_string(mut p) }
+    p.pos += 1u64
+    let raw = std.bytes.Bytes.new()
+    raw.push_byte('"')
+    while p.pos < b.len() {
+        let c = b[p.pos]
+        p.pos += 1u64
+        if c == '"' {
+            raw.push_byte(c)
+            let token = raw.to_str() catch { _ => return .None }
+            let bytes: [u8] = token
+            let stream = std.json.Cursor.new(bytes)
+            let .Some(cur) = (stream.next_doc() catch { _ => return .None }) else { return .None }
+            if !stream.at_end() { return .None }
+            let value = cur.as_str() catch { _ => return .None }
+            if value.len() > MAX_INPUT_STRING_BYTES { return .None }
+            return .Some(move value)
+        }
+        if c == '\n' || c == '\r' { return .None }
+        if c < 32u8 {
+            let escaped = quote(std.text.from_scalar(c.to_u32()))
+            raw.push_str_range(escaped, 1u64, escaped.len() - 2u64)
+            continue
+        }
+        if c == '\\' {
+            if p.pos >= b.len() { return .None }
+            if b[p.pos] == 'u' {
+                let unicode = if p.pos + 1u64 < b.len() && b[p.pos + 1u64] == '{' {
+                    read_braced_unicode(mut p)
+                } else { read_fixed_unicode(mut p) }
+                let .Some(cp) = unicode else { return .None }
+                // Encode the scalar using the JSON string escaper so quotes,
+                // backslashes and control characters cannot change boundaries.
+                let escaped = quote(std.text.from_scalar(cp))
+                raw.push_str_range(escaped, 1u64, escaped.len() - 2u64)
+            } else {
+                raw.push_byte(c)
+                raw.push_byte(b[p.pos])
+                p.pos += 1u64
+            }
+        } else {
+            raw.push_byte(c)
+        }
+    }
+    .None
+}
+
+fn read_scalar(mut p: Parser) -> Option<ScalarValue> {
+    if peek(mut p) == '"' {
+        let .Some(value) = read_string(mut p) else { return .None }
+        return .Some(ScalarValue { kind: "String", text: move value })
+    }
+    if name_start(peek(mut p)) {
+        let n = read_name(mut p) ?? ""
+        if n == "true" { return .Some(ScalarValue { kind: "Boolean", integer: 1i64 }) }
+        if n == "false" { return .Some(ScalarValue { kind: "Boolean" }) }
+        if n == "null" { return .Some(ScalarValue { kind: "Null" }) }
+        return .None
+    }
+    read_number(mut p)
+}
+
+fn integer_token(value: ScalarValue) -> str {
+    if value.text.is_empty() { return "${value.integer}" }
+    value.text.clone()
+}
+
+fn int_value(value: ScalarValue) -> Option<i64> {
+    if value.kind != "Int" { return .None }
+    let token = integer_token(value)
+    if !valid_integer_token(token) { return .None }
+    let n = std.num.parse_i64(token) catch { _ => return .None }
     if n < -2147483648i64 || n > 2147483647i64 { return .None }
     .Some(n)
 }
 
+fn valid_integer_token(token: str) -> bool {
+    if token.is_empty() || token.len() > 128u64 { return false }
+    let b: [u8] = token
+    let start = if b[0] == '-' { 1u64 } else { 0u64 }
+    if start >= b.len() || (b[start] == '0' && b.len() > start + 1u64) { return false }
+    for i: u64 in start..b.len() { if !digit(b[i]) { return false } }
+    true
+}
 
-fn read_scalar(mut p: Parser) -> Option<(str, i64)> {
-    if name_start(peek(mut p)) {
-        let n = read_name(mut p) ?? ""
-        if n == "true" { return .Some(("Boolean", 1i64)) }
-        if n == "false" { return .Some(("Boolean", 0i64)) }
-        return .None
+fn coerce_scalar(value: ScalarValue, target: str) -> Option<ScalarValue> {
+    if value.kind == "Null" { return .Some(ScalarValue { kind: "Null" }) }
+    if target == "Int" {
+        let .Some(n) = int_value(value) else { return .None }
+        return .Some(ScalarValue { kind: "Int", integer: n })
     }
-    let .Some(n) = read_int(mut p) else { return .None }
-    .Some(("Int", n))
+    if target == "Boolean" {
+        if value.kind != "Boolean" || (value.integer != 0i64 && value.integer != 1i64) { return .None }
+        return .Some(ScalarValue { kind: "Boolean", integer: value.integer })
+    }
+    if target == "String" {
+        if value.kind != "String" || value.text.len() > MAX_INPUT_STRING_BYTES { return .None }
+        return .Some(ScalarValue { kind: "String", text: value.text.clone() })
+    }
+    if target == "Float" {
+        let n = if value.kind == "Int" {
+            let token = integer_token(value)
+            if !valid_integer_token(token) { return .None }
+            std.num.parse_f64(token) catch { _ => return .None }
+        } else if value.kind == "Float" { value.number } else { return .None }
+        if !std.f64.is_finite(n) { return .None }
+        return .Some(ScalarValue { kind: "Float", number: n })
+    }
+    if target == "ID" {
+        let text = if value.kind == "Int" {
+            let token = integer_token(value)
+            if !valid_integer_token(token) { return .None }
+            move token
+        } else if value.kind == "String" || value.kind == "ID" { value.text.clone() } else { return .None }
+        if text.len() > MAX_INPUT_STRING_BYTES { return .None }
+        return .Some(ScalarValue { kind: "ID", text: move text })
+    }
+    .None
+}
+
+fn non_null(value: Option<ScalarValue>) -> bool {
+    if value is .Some(s) { return s.kind != "Null" }
+    false
+}
+
+fn input_scalar(input: VariableInput) -> ScalarValue {
+    input.scalar.clone() ?? ScalarValue { kind: input.scalar_type.clone(), integer: input.value }
+}
+
+/// Prefer the typed member, while keeping legacy integer arguments usable.
+fn raw_argument(arg: Argument) -> Option<ScalarValue> {
+    if !arg.present { return .None }
+    .Some(arg.scalar.clone() ?? ScalarValue { kind: arg.scalar_type.clone(), integer: arg.value })
 }
 
 fn read_variable_definitions(mut p: Parser) -> Result<Vec<VariableDefinition>, str> {
@@ -181,12 +476,13 @@ fn read_variable_definitions(mut p: Parser) -> Result<Vec<VariableDefinition>, s
         }
         if !take(mut p, ':') { return .Err("expected variable type") }
         let scalar_type = read_name(mut p) ?? ""
-        if scalar_type != "Int" && scalar_type != "Boolean" { return .Err("only Int and Boolean variable types are supported") }
+        if !builtin_scalar(scalar_type) { return .Err("unsupported variable type") }
         let required = take(mut p, '!')
-        let default_value: Option<i64> = if take(mut p, '=') {
-            let .Some((kind, n)) = read_scalar(mut p) else { return .Err("invalid scalar variable default") }
-            if kind != scalar_type { return .Err("variable default type mismatch") }
-            .Some(n)
+        let default_value: Option<ScalarValue> = if take(mut p, '=') {
+            let .Some(raw) = read_scalar(mut p) else { return .Err("invalid scalar variable default") }
+            let .Some(v) = coerce_scalar(raw, scalar_type) else { return .Err("variable default type mismatch") }
+            if required && v.kind == "Null" { return .Err("non-null variable default cannot be null") }
+            .Some(move v)
         } else { .None }
         vars.push(VariableDefinition { name: move name, required: required, scalar_type: move scalar_type, default_value: default_value })
     }
@@ -198,15 +494,15 @@ fn bind_variables(definitions: Vec<VariableDefinition>, supplied: Vec<VariableIn
     let vars = Vec.new<Variable>()
     for i: u64 in 0..definitions.len() {
         let d = definitions[i]
-        let value = d.default_value
+        let value = d.default_value.clone()
         for j: u64 in 0..supplied.len() {
             if supplied[j].name == d.name {
-                if supplied[j].scalar_type != d.scalar_type { return .Err("variable type mismatch: ${d.name}") }
-                value = .Some(supplied[j].value)
+                let .Some(v) = coerce_scalar(input_scalar(supplied[j]), d.scalar_type) else { return .Err("variable type mismatch: ${d.name}") }
+                value = .Some(move v)
             }
         }
-        if d.required && value is .None { return .Err("missing required variable: ${d.name}") }
-        vars.push(Variable { name: d.name.clone(), value: value, scalar_type: d.scalar_type.clone(), nullable_without_default: !d.required && d.default_value is .None })
+        if d.required && !non_null(value) { return .Err("missing or null required variable: ${d.name}") }
+        vars.push(Variable { name: d.name.clone(), value: move value, scalar_type: d.scalar_type.clone(), nullable_without_default: !d.required && !non_null(d.default_value) })
     }
     for i: u64 in 0..supplied.len() {
         let known = false
@@ -232,8 +528,8 @@ fn read_arguments(mut p: Parser) -> Result<Vec<Argument>, str> {
             let .Some(var_name) = read_name(mut p) else { return .Err("expected variable name") }
             args.push(Argument { name: move name, value: 0i64, present: false, variable: move var_name })
         } else {
-            let .Some((kind, value)) = read_scalar(mut p) else { return .Err("expected supported scalar literal or variable") }
-            args.push(Argument { name: move name, value: value, scalar_type: move kind })
+            let .Some(value) = read_scalar(mut p) else { return .Err("expected supported scalar literal or variable") }
+            args.push(Argument { name: move name, value: value.integer, scalar_type: value.kind.clone(), scalar: .Some(move value) })
         }
     }
     if args.is_empty() { return .Err("empty argument list") }
@@ -326,12 +622,22 @@ fn read_set(mut p: Parser, mut nodes: Vec<Selection>, parent: u64, depth: u64, m
     .None
 }
 
+fn same_scalar(a: Option<ScalarValue>, b: Option<ScalarValue>) -> bool {
+    if a is .Some(x) {
+        if b is .Some(y) {
+            return x.kind == y.kind && x.integer == y.integer && x.text == y.text && x.number == y.number
+        }
+        return false
+    }
+    b is .None
+}
+
 fn same_arguments(a: Vec<Argument>, b: Vec<Argument>) -> bool {
     if a.len() != b.len() { return false }
     for i: u64 in 0..a.len() {
         let found = false
         for j: u64 in 0..b.len() {
-            if a[i].name == b[j].name && a[i].variable == b[j].variable && a[i].value == b[j].value && a[i].present == b[j].present && a[i].scalar_type == b[j].scalar_type {
+            if a[i].name == b[j].name && a[i].variable == b[j].variable && a[i].value == b[j].value && a[i].present == b[j].present && a[i].scalar_type == b[j].scalar_type && same_scalar(a[i].scalar, b[j].scalar) {
                 found = true
                 break
             }
@@ -435,7 +741,7 @@ fn check_variable_references(fields: Vec<Field>, defs: Vec<VariableDefinition>) 
                 let found = false
                 for k: u64 in 0..defs.len() {
                     if defs[k].name != name { continue }
-                    if defs[k].scalar_type != "Boolean" || (!defs[k].required && defs[k].default_value is .None) {
+                    if defs[k].scalar_type != "Boolean" || (!defs[k].required && !non_null(defs[k].default_value)) {
                         return .Some("directive if requires a non-null Boolean variable or Boolean default")
                     }
                     found = true
@@ -471,7 +777,8 @@ fn bind_fields(fields: Vec<Field>, vars: Vec<Variable>) -> Result<Vec<Field>, st
             for k: u64 in 0..vars.len() {
                 let v = vars[k]
                 if v.name == arg.variable {
-                    args.push(Argument { name: arg.name.clone(), value: v.value ?? 0i64, present: v.value is .Some(_), variable: arg.variable.clone(), nullable_without_default: v.nullable_without_default, scalar_type: v.scalar_type.clone() })
+                    let value = if v.value is .Some(s) { s.integer } else { 0i64 }
+                    args.push(Argument { name: arg.name.clone(), value: value, present: v.value is .Some(_), variable: arg.variable.clone(), nullable_without_default: v.nullable_without_default, scalar_type: v.scalar_type.clone(), scalar: v.value.clone() })
                     found = true
                     break
                 }
@@ -490,7 +797,10 @@ fn bind_fields(fields: Vec<Field>, vars: Vec<Variable>) -> Result<Vec<Field>, st
                     for k: u64 in 0..vars.len() {
                         if vars[k].name != guard.condition.variable { continue }
                         found = true
-                        if vars[k].value is .Some(v) { value = v } else { path_included = false }
+                        if vars[k].value is .Some(v) {
+                            if v.kind == "Null" { return .Err("directive if cannot be null") }
+                            value = v.integer
+                        } else { path_included = false }
                         break
                     }
                     if !found { return .Err("undefined directive variable") }
@@ -518,11 +828,9 @@ pub fn parse_operation(input: str, operation_name: str, supplied: Vec<VariableIn
     if input.len() > MAX_QUERY_BYTES { return .Err("query byte limit exceeded") }
     if supplied.len() > MAX_VARIABLES { return .Err("variable budget exceeded") }
     for i: u64 in 0..supplied.len() {
-        if supplied[i].scalar_type == "Boolean" {
-            if supplied[i].value != 0i64 && supplied[i].value != 1i64 { return .Err("invalid Boolean variable") }
-        } else if supplied[i].scalar_type != "Int" || supplied[i].value < -2147483648i64 || supplied[i].value > 2147483647i64 {
-            return .Err("invalid Int variable")
-        }
+        let v = input_scalar(supplied[i])
+        if v.kind != "Null" && v.kind != "Int" && coerce_scalar(v, v.kind) is .None { return .Err("invalid variable value") }
+        if v.kind == "Int" && !valid_integer_token(integer_token(v)) { return .Err("invalid integer variable") }
         for j: u64 in 0..i {
             if supplied[j].name == supplied[i].name { return .Err("duplicate supplied variable") }
         }
@@ -592,7 +900,7 @@ pub fn parse_operation(input: str, operation_name: str, supplied: Vec<VariableIn
             let symbolic = Vec.new<Variable>()
             for j: u64 in 0..definitions.len() {
                 let def = definitions[j]
-                symbolic.push(Variable { name: def.name.clone(), value: .None, scalar_type: def.scalar_type.clone(), nullable_without_default: !def.required && def.default_value is .None })
+                symbolic.push(Variable { name: def.name.clone(), value: .None, scalar_type: def.scalar_type.clone(), nullable_without_default: !def.required && !non_null(def.default_value) })
             }
             let checked = match bind_fields(fields, symbolic) {
                 .Ok(v) => move v,
@@ -621,7 +929,9 @@ pub fn parse_operation(input: str, operation_name: str, supplied: Vec<VariableIn
 
 pub fn argument(field: Field, name: str) -> Option<i64> {
     for i: u64 in 0..field.arguments.len() {
-        if field.arguments[i].name == name && field.arguments[i].present && field.arguments[i].scalar_type == "Int" { return .Some(field.arguments[i].value) }
+        if field.arguments[i].name == name && field.arguments[i].scalar_type == "Int" {
+            if raw_argument(field.arguments[i]) is .Some(v) { return int_value(v) }
+        }
     }
     .None
 }
@@ -729,10 +1039,53 @@ pub fn project_with_types(query: Query, parent: u64, raw: str, types: Vec<str>) 
 /// Declarative allowlist for query validation. An empty child type means scalar.
 pub struct ArgumentRule {
     pub name: str
-    pub min: i64
-    pub max: i64
+    pub min: i64 = -2147483648i64
+    pub max: i64 = 2147483647i64
     pub required: bool = false
     pub default_value: Option<i64> = .None
+    pub scalar_type: str = "Int"
+    pub scalar_default: Option<ScalarValue> = .None
+}
+
+fn rule_default(rule: ArgumentRule) -> Option<ScalarValue> {
+    if rule.scalar_default is .Some(v) { return .Some(v.clone()) }
+    if rule.default_value is .Some(i) { return .Some(ScalarValue { kind: "Int", integer: i }) }
+    .None
+}
+
+fn checked_value(value: ScalarValue, rule: ArgumentRule) -> Result<ScalarValue, str> {
+    if value.kind == "Null" {
+        if rule.required { return .Err("required argument cannot be null: ${rule.name}") }
+        return .Ok(value.clone())
+    }
+    let .Some(coerced) = coerce_scalar(value, rule.scalar_type) else { return .Err("argument type mismatch: ${rule.name}") }
+    if coerced.kind == "Int" && (coerced.integer < rule.min || coerced.integer > rule.max) { return .Err("argument out of range: ${rule.name}") }
+    .Ok(move coerced)
+}
+
+/// Resolve an argument using its declared type and default. None is omission;
+/// Some(Null) is an explicit null value, which never activates a default.
+pub fn argument_value(field: Field, rule: ArgumentRule) -> Result<Option<ScalarValue>, str> {
+    let raw = rule_default(rule)
+    for i: u64 in 0..field.arguments.len() {
+        let arg = field.arguments[i]
+        if arg.name != rule.name { continue }
+        if !arg.variable.is_empty() {
+            if arg.scalar_type != rule.scalar_type { return .Err("variable argument type mismatch: ${arg.name}") }
+            if rule.required && !non_null(rule_default(rule)) && arg.nullable_without_default { return .Err("nullable variable cannot supply required argument: ${arg.name}") }
+        }
+        if raw_argument(arg) is .Some(v) { raw = .Some(move v) }
+        break
+    }
+    if raw is .Some(v) {
+        let value = match checked_value(v, rule) {
+            .Ok(s) => move s,
+            .Err(e) => return .Err(move e),
+        }
+        return .Ok(.Some(move value))
+    }
+    if rule.required { return .Err("required argument: ${rule.name}") }
+    .Ok(.None)
 }
 
 pub struct FieldRule {
@@ -792,26 +1145,29 @@ fn validate_fields(query: Query, rules: Vec<FieldRule>, root_type: str, symbolic
                 let known = false
                 for a: u64 in 0..rule.arguments.len() {
                     let ar = rule.arguments[a]
-                    if ar.name == arg.name {
-                        known = true
-                        if arg.scalar_type != "Int" { return .Err("argument requires Int: ${arg.name}") }
-                        if ar.required && ar.default_value is .None && arg.nullable_without_default { return .Err("nullable variable cannot supply required argument: ${arg.name}") }
-                        if arg.present && (arg.value < ar.min || arg.value > ar.max) { return .Err("argument out of range: ${arg.name}") }
+                    if ar.name != arg.name { continue }
+                    known = true
+                    if !arg.variable.is_empty() {
+                        if arg.scalar_type != ar.scalar_type { return .Err("variable argument type mismatch: ${arg.name}") }
+                        if ar.required && !non_null(rule_default(ar)) && arg.nullable_without_default { return .Err("nullable variable cannot supply required argument: ${arg.name}") }
                     }
+                    if raw_argument(arg) is .Some(v) {
+                        if checked_value(v, ar) is .Err(e) { return .Err(move e) }
+                    }
+                    break
                 }
                 if !known { return .Err("unknown argument: ${arg.name}") }
             }
             for a: u64 in 0..rule.arguments.len() {
                 let ar = rule.arguments[a]
-                if ar.required && ar.default_value is .None && argument(field, ar.name) is .None {
+                if symbolic {
                     let declared = false
-                    if symbolic {
-                        for k: u64 in 0..field.arguments.len() {
-                            if field.arguments[k].name == ar.name && !field.arguments[k].variable.is_empty() { declared = true; break }
-                        }
+                    for k: u64 in 0..field.arguments.len() {
+                        if field.arguments[k].name == ar.name && !field.arguments[k].variable.is_empty() { declared = true; break }
                     }
-                    if !declared { return .Err("required argument: ${ar.name}") }
+                    if declared { continue }
                 }
+                if argument_value(field, ar) is .Err(e) { return .Err(move e) }
             }
             types.push(rule.child_type.clone())
             break
@@ -851,7 +1207,7 @@ fn sdl_named_type(raw: str) -> Option<(str, bool)> {
 }
 
 /// Render an SDL schema from the same rules used by query validation.
-/// This subset describes named scalars and object/list fields, with Int arguments.
+/// This subset describes named scalars and object/list fields with scalar arguments.
 pub fn schema_sdl(rules: Vec<FieldRule>, root_type: str, custom_scalars: Vec<str>) -> Result<str, str> {
     let out = std.bytes.Bytes.new()
     let parents = Vec.new<str>()
@@ -912,16 +1268,20 @@ pub fn schema_sdl(rules: Vec<FieldRule>, root_type: str, custom_scalars: Vec<str
                 out.push_str("(")
                 for a: u64 in 0..rule.arguments.len() {
                     let arg = rule.arguments[a]
-                    if !sdl_name(arg.name) || arg.min > arg.max || arg.min < -2147483648i64 || arg.max > 2147483647i64 { return .Err("invalid SDL argument rule") }
+                    if !sdl_name(arg.name) || !builtin_scalar(arg.scalar_type) || arg.min > arg.max || arg.min < -2147483648i64 || arg.max > 2147483647i64 { return .Err("invalid SDL argument rule") }
+                    if arg.default_value is .Some(_) && arg.scalar_default is .Some(_) { return .Err("ambiguous SDL argument default") }
                     for k: u64 in 0..a {
                         if rule.arguments[k].name == arg.name { return .Err("duplicate SDL argument") }
                     }
                     if a > 0u64 { out.push_str(", ") }
-                    out.push_str("${arg.name}: Int")
+                    out.push_str("${arg.name}: ${arg.scalar_type}")
                     if arg.required { out.push_str("!") }
-                    if arg.default_value is .Some(d) {
-                        if d < arg.min || d > arg.max || d < -2147483648i64 || d > 2147483647i64 { return .Err("invalid SDL argument default") }
-                        out.push_str(" = ${d}")
+                    if rule_default(arg) is .Some(d) {
+                        let v = match checked_value(d, arg) {
+                            .Ok(s) => move s,
+                            .Err(e) => return .Err(move e),
+                        }
+                        out.push_str(" = ${scalar_literal(v)}")
                     }
                 }
                 out.push_str(")")
@@ -933,10 +1293,46 @@ pub fn schema_sdl(rules: Vec<FieldRule>, root_type: str, custom_scalars: Vec<str
     .Ok(out.to_str() ?? "")
 }
 
+fn scalar_literal(value: ScalarValue) -> str {
+    if value.kind == "Null" { return "null" }
+    if value.kind == "Boolean" { return if value.integer == 1i64 { "true" } else { "false" } }
+    if value.kind == "String" || value.kind == "ID" { return quote(value.text) }
+    if value.kind == "Int" { return "${value.integer}" }
+    let out = ""
+    std.text.push_f64_shortest(mut out, value.number)
+    out
+}
+
+fn json_scalar(cur: std.json.Cursor) -> Option<ScalarValue> {
+    let kind = cur.kind() catch { _ => return .None }
+    if kind is .Null { return .Some(ScalarValue { kind: "Null" }) }
+    if kind is .Str {
+        let text = cur.as_str() catch { _ => return .None }
+        if text.len() > MAX_INPUT_STRING_BYTES { return .None }
+        return .Some(ScalarValue { kind: "String", text: move text })
+    }
+    let raw = cur.raw() catch { _ => return .None }
+    let token = std.text.from_utf8_slice(raw) catch { _ => return .None }
+    if kind is .Bool { return .Some(ScalarValue { kind: "Boolean", integer: if token == "true" { 1i64 } else { 0i64 } }) }
+    if !(kind is .Number) { return .None }
+    let p = Parser { input: move token, pos: 0u64 }
+    let .Some(value) = read_number(mut p) else { return .None }
+    if p.pos != p.input.len() { return .None }
+    // JSON has a single numeric type; exactly integral finite values in the
+    // safe integer range can supply an Int or ID variable.
+    if value.kind == "Int" && value.text == "-0" { return .Some(ScalarValue { kind: "Int" }) }
+    if value.kind == "Float" && value.number >= -9007199254740991.0f64 && value.number <= 9007199254740991.0f64 {
+        let n = value.number.to_i64()
+        if n.to_f64() == value.number { return .Some(ScalarValue { kind: "Int", integer: n }) }
+    }
+    .Some(move value)
+}
+
 /// Accept a single JSON request object. Reject ambiguous duplicate keys, batch
 /// requests, trailing documents, and invalid variable values.
 pub fn parse_request(raw: str) -> Result<Query, str> {
     if raw.len() > 32768u64 { return .Err("request byte limit exceeded") }
+    if !valid_json_unicode(raw) { return .Err("invalid JSON Unicode escape") }
     let bytes: [u8] = raw
     let stream = std.json.Cursor.new(bytes)
     let .Some(cur) = (stream.next_doc() catch { _ => return .Err("invalid JSON request") }) else { return .Err("empty JSON request") }
@@ -972,14 +1368,8 @@ pub fn parse_request(raw: str) -> Result<Query, str> {
                         let .Some(v) = (obj.next_field() catch { _ => return .Err("invalid variable object") }) else { break }
                         if supplied.len() >= MAX_VARIABLES { return .Err("variable budget exceeded") }
                         let name = v.key_str() catch { _ => return .Err("invalid variable name") }
-                        let raw = v.value.raw() catch { _ => return .Err("invalid variable value") }
-                        let token = std.text.from_utf8_slice(raw) catch { _ => return .Err("invalid variable UTF-8") }
-                        if token == "true" || token == "false" {
-                            supplied.push(VariableInput { name: move name, value: if token == "true" { 1i64 } else { 0i64 }, scalar_type: "Boolean" })
-                        } else {
-                            let value = v.value.as_i64() catch { _ => return .Err("variable value must be Int or Boolean") }
-                            supplied.push(VariableInput { name: move name, value: value })
-                        }
+                        let .Some(value) = json_scalar(v.value) else { return .Err("variable value must be a supported scalar") }
+                        supplied.push(VariableInput { name: move name, scalar: .Some(move value) })
                     }
                 }
             },
