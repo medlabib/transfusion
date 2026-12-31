@@ -1,8 +1,8 @@
 Package {
-    name: "dracula"
+    name: "transfusion"
     version: "0.3.0"
     src: "src"
-    entry: "dracula.main"
+    entry: "transfusion.main"
     caps: [.Env, .Fs, .Net, .Stdio, .Clock, .Random, .Process, .Scheduler]
     test_caps: [.Env, .Fs, .Clock, .Random, .Stdio]
     ffi: Ffi {}

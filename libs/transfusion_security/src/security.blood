@@ -397,8 +397,8 @@ pub fn is_sensitive_key(key: str) -> bool {
         || k == "authorization" || k == "cookie" || k == "set-cookie" || k == "api_key"
         || k == "x-api-key" || k == "x-csrf-token" || k == "private_key" || k == "encryption_key"
         || k == "jwt_secret" || k == "access_token" || k == "refresh_token" || k == "id_token"
-        || k == "dracula_api_key" || k == "dracula_jwt_secret" || k == "dracula_encryption_key"
-        || k == "dracula_redis_password" || k == "dracula_session" || k == "password_hash"
+        || k == "transfusion_api_key" || k == "transfusion_jwt_secret" || k == "transfusion_encryption_key"
+        || k == "transfusion_redis_password" || k == "transfusion_session" || k == "password_hash"
         || k == "database_url" || k == "redis_url" || k == "client_secret"
         || k == "totp_secret" || k == "recovery_code" {
         return true

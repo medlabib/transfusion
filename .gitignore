@@ -1,6 +1,6 @@
 # Compiled binaries & Blood caches
-/dracula
-/dracula-bin
+/transfusion
+/transfusion-bin
 *.db
 *.db-wal
 *.db-shm

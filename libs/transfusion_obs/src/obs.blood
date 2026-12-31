@@ -29,8 +29,8 @@ fn is_secret_log_key(k: str) -> bool {
         || low == "authorization" || low == "cookie" || low == "set-cookie" || low == "api_key"
         || low == "x-api-key" || low == "x-csrf-token" || low == "private_key" || low == "encryption_key"
         || low == "jwt_secret" || low == "access_token" || low == "refresh_token" || low == "id_token"
-        || low == "dracula_api_key" || low == "dracula_jwt_secret" || low == "dracula_encryption_key"
-        || low == "dracula_redis_password" || low == "dracula_session" || low == "password_hash"
+        || low == "transfusion_api_key" || low == "transfusion_jwt_secret" || low == "transfusion_encryption_key"
+        || low == "transfusion_redis_password" || low == "transfusion_session" || low == "password_hash"
         || low == "database_url" || low == "redis_url" || low == "client_secret"
         || low == "totp_secret" || low == "recovery_code" {
         return true

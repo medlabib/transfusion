@@ -1,5 +1,5 @@
 /// SQLite (bsqlite) database lifecycle, ORM-driven migrations, audit log, idempotency store, and TTL pruning.
-namespace dracula
+namespace transfusion
 
 pub const SCHEMA_VERSION: i64 = 4i64
 
@@ -56,7 +56,7 @@ pub fn cell_opt_i64(row: view bsqlite.OutRow, col: u64) -> Option<i64> {
 
 pub fn table_has_column(mut db: bsqlite.Database, table: str, col: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
     let allowed = match table {
-        "items" | "projects" | "dracula_users" | "dracula_sessions" | "dracula_jobs" | "dracula_audit" | "dracula_idempotency" => true,
+        "items" | "projects" | "transfusion_users" | "transfusion_sessions" | "transfusion_jobs" | "transfusion_audit" | "transfusion_idempotency" => true,
         _ => false,
     }
     if !allowed { return false }
@@ -71,7 +71,7 @@ pub fn table_has_column(mut db: bsqlite.Database, table: str, col: str) -> bool 
 
 pub fn count_table(mut db: bsqlite.Database, table: str) -> i64 needs { std.sys.Fs } {
     let allowed = match table {
-        "items" | "projects" | "dracula_users" | "dracula_sessions" | "dracula_jobs" | "dracula_audit" | "dracula_idempotency" => true,
+        "items" | "projects" | "transfusion_users" | "transfusion_sessions" | "transfusion_jobs" | "transfusion_audit" | "transfusion_idempotency" => true,
         _ => false,
     }
     if !allowed { return 0i64 }
@@ -80,9 +80,9 @@ pub fn count_table(mut db: bsqlite.Database, table: str) -> i64 needs { std.sys.
 }
 
 pub fn current_schema_version(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
-    let check = db.query("SELECT name FROM sqlite_master WHERE type='table' AND name='dracula_migrations'")?
+    let check = db.query("SELECT name FROM sqlite_master WHERE type='table' AND name='transfusion_migrations'")?
     if check.is_empty() { return 0i64 }
-    let rs = db.query("SELECT COALESCE(MAX(version), 0) FROM dracula_migrations")?
+    let rs = db.query("SELECT COALESCE(MAX(version), 0) FROM transfusion_migrations")?
     if rs.get(0u64) is .Some(row) {
         cell_i64(row, 0u64)
     } else {
@@ -98,16 +98,16 @@ pub fn migrate(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs, std.sys.Cloc
     let jobs_ddl = jobs_model().create_table_sql()
     db.transaction_immediate() { tx =>
         let _ = tx.exec(
-            "CREATE TABLE IF NOT EXISTS dracula_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at INTEGER NOT NULL);"
+            "CREATE TABLE IF NOT EXISTS transfusion_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at INTEGER NOT NULL);"
         )?
         let ver = current_schema_version(mut tx)?
         let applied: i64 = 0i64
         if ver < 1i64 {
             let _ = tx.exec(
-                "CREATE TABLE IF NOT EXISTS dracula_audit (id INTEGER PRIMARY KEY AUTOINCREMENT, request_id TEXT NOT NULL, actor TEXT NOT NULL, action TEXT NOT NULL, resource TEXT NOT NULL, target_id TEXT NOT NULL, dry_run INTEGER NOT NULL, status INTEGER NOT NULL, created_at INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS dracula_idempotency (key TEXT PRIMARY KEY, method TEXT NOT NULL, path TEXT NOT NULL, body_hash TEXT NOT NULL, status INTEGER NOT NULL, body TEXT NOT NULL, created_at INTEGER NOT NULL);"
+                "CREATE TABLE IF NOT EXISTS transfusion_audit (id INTEGER PRIMARY KEY AUTOINCREMENT, request_id TEXT NOT NULL, actor TEXT NOT NULL, action TEXT NOT NULL, resource TEXT NOT NULL, target_id TEXT NOT NULL, dry_run INTEGER NOT NULL, status INTEGER NOT NULL, created_at INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS transfusion_idempotency (key TEXT PRIMARY KEY, method TEXT NOT NULL, path TEXT NOT NULL, body_hash TEXT NOT NULL, status INTEGER NOT NULL, body TEXT NOT NULL, created_at INTEGER NOT NULL);"
             )?
             let _ = tx.exec_params(
-                "INSERT INTO dracula_migrations (version, name, applied_at) VALUES (?, ?, ?)",
+                "INSERT INTO transfusion_migrations (version, name, applied_at) VALUES (?, ?, ?)",
                 [.Int(1i64), .Text(std.bytes.of_str("001_core_tables")), .Int(now)],
             )?
             applied += 1i64
@@ -117,7 +117,7 @@ pub fn migrate(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs, std.sys.Cloc
                 "CREATE TABLE IF NOT EXISTS items (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'open', priority INTEGER NOT NULL DEFAULT 3, notes TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS idx_items_status_priority ON items(status, priority);"
             )?
             let _ = tx.exec_params(
-                "INSERT INTO dracula_migrations (version, name, applied_at) VALUES (?, ?, ?)",
+                "INSERT INTO transfusion_migrations (version, name, applied_at) VALUES (?, ?, ?)",
                 [.Int(2i64), .Text(std.bytes.of_str("002_items_model")), .Int(now)],
             )?
             applied += 1i64
@@ -131,17 +131,17 @@ pub fn migrate(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs, std.sys.Cloc
                 let _ = tx.exec("ALTER TABLE items ADD COLUMN project_id INTEGER REFERENCES projects(id) ON DELETE SET NULL; CREATE INDEX IF NOT EXISTS idx_items_project ON items(project_id);")?
             }
             let _ = tx.exec_params(
-                "INSERT INTO dracula_migrations (version, name, applied_at) VALUES (?, ?, ?)",
+                "INSERT INTO transfusion_migrations (version, name, applied_at) VALUES (?, ?, ?)",
                 [.Int(3i64), .Text(std.bytes.of_str("003_full_batteries")), .Int(now)],
             )?
             applied += 1i64
         }
         if ver < 4i64 {
             let _ = tx.exec(
-                "CREATE TABLE IF NOT EXISTS dracula_revoked_jtis (jti TEXT PRIMARY KEY, expires_at INTEGER NOT NULL);"
+                "CREATE TABLE IF NOT EXISTS transfusion_revoked_jtis (jti TEXT PRIMARY KEY, expires_at INTEGER NOT NULL);"
             )?
             let _ = tx.exec_params(
-                "INSERT INTO dracula_migrations (version, name, applied_at) VALUES (?, ?, ?)",
+                "INSERT INTO transfusion_migrations (version, name, applied_at) VALUES (?, ?, ?)",
                 [.Int(4i64), .Text(std.bytes.of_str("004_revoked_jtis")), .Int(now)],
             )?
             applied += 1i64
@@ -162,7 +162,7 @@ pub fn record_audit(
 ) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     let now = unix_now_s()
     let _ = db.exec_params(
-        "INSERT INTO dracula_audit (request_id, actor, action, resource, target_id, dry_run, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO transfusion_audit (request_id, actor, action, resource, target_id, dry_run, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         [
             .Text(std.bytes.of_str(request_id)),
             .Text(std.bytes.of_str(actor)),
@@ -191,13 +191,13 @@ pub fn lookup_idempotency(
     ttl_s: i64,
 ) -> Option<CachedReply> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     let rs = db.query_params(
-        "SELECT method, path, body_hash, status, body, created_at FROM dracula_idempotency WHERE key = ?",
+        "SELECT method, path, body_hash, status, body, created_at FROM transfusion_idempotency WHERE key = ?",
         [.Text(std.bytes.of_str(key))],
     )?
     if rs.get(0u64) is .Some(row) {
         let created_at = cell_i64(row, 5u64)
         if ttl_s > 0i64 && created_at < unix_now_s() - ttl_s {
-            let _ = try db.exec_params("DELETE FROM dracula_idempotency WHERE key = ?", [.Text(std.bytes.of_str(key))])
+            let _ = try db.exec_params("DELETE FROM transfusion_idempotency WHERE key = ?", [.Text(std.bytes.of_str(key))])
             return .None
         }
         let m = cell_str(row, 0u64)
@@ -226,7 +226,7 @@ pub fn save_idempotency(
 ) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     let now = unix_now_s()
     let _ = db.exec_params(
-        "INSERT OR IGNORE INTO dracula_idempotency (key, method, path, body_hash, status, body, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        "INSERT OR IGNORE INTO transfusion_idempotency (key, method, path, body_hash, status, body, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
         [
             .Text(std.bytes.of_str(key)),
             .Text(std.bytes.of_str(method)),
@@ -241,19 +241,19 @@ pub fn save_idempotency(
 
 pub fn prune_idempotency(mut db: bsqlite.Database, ttl_s: i64) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     let cutoff = unix_now_s() - ttl_s
-    db.exec_params("DELETE FROM dracula_idempotency WHERE created_at < ?", [.Int(cutoff)])?
+    db.exec_params("DELETE FROM transfusion_idempotency WHERE created_at < ?", [.Int(cutoff)])?
 }
 
 pub fn prune_sessions(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     let now = unix_now_s()
-    let _ = db.exec_params("DELETE FROM dracula_revoked_jtis WHERE expires_at <= ?", [.Int(now)])?
-    db.exec_params("DELETE FROM dracula_sessions WHERE expires_at <= ?", [.Int(now)])?
+    let _ = db.exec_params("DELETE FROM transfusion_revoked_jtis WHERE expires_at <= ?", [.Int(now)])?
+    db.exec_params("DELETE FROM transfusion_sessions WHERE expires_at <= ?", [.Int(now)])?
 }
 
 pub fn revoke_jti(mut db: bsqlite.Database, jti: str, expires_at: i64) needs { std.sys.Fs } {
     if jti.is_empty() { return }
     let _ = try db.exec_params(
-        "INSERT OR IGNORE INTO dracula_revoked_jtis (jti, expires_at) VALUES (?, ?)",
+        "INSERT OR IGNORE INTO transfusion_revoked_jtis (jti, expires_at) VALUES (?, ?)",
         [.Text(std.bytes.of_str(jti)), .Int(expires_at)],
     )
 }
@@ -261,7 +261,7 @@ pub fn revoke_jti(mut db: bsqlite.Database, jti: str, expires_at: i64) needs { s
 pub fn is_jti_revoked(mut db: bsqlite.Database, jti: str) -> bool needs { std.sys.Fs } {
     if jti.is_empty() { return false }
     let rs = db.query_params(
-        "SELECT 1 FROM dracula_revoked_jtis WHERE jti = ? LIMIT 1",
+        "SELECT 1 FROM transfusion_revoked_jtis WHERE jti = ? LIMIT 1",
         [.Text(std.bytes.of_str(jti))],
     ) catch { _ => return true }
     !rs.is_empty()
@@ -270,7 +270,7 @@ pub fn is_jti_revoked(mut db: bsqlite.Database, jti: str) -> bool needs { std.sy
 pub fn list_audit_json(mut db: bsqlite.Database, limit: u64) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
     let capped: i64 = if limit == 0u64 { 50i64 } else if limit > 200u64 { 200i64 } else { limit.to_i64() }
     let rs = db.query_params(
-        "SELECT id, request_id, actor, action, resource, target_id, dry_run, status, created_at FROM dracula_audit ORDER BY id DESC LIMIT ?",
+        "SELECT id, request_id, actor, action, resource, target_id, dry_run, status, created_at FROM transfusion_audit ORDER BY id DESC LIMIT ?",
         [.Int(capped)],
     )?
     let out = std.bytes.Bytes.new()

@@ -1,5 +1,5 @@
 /// Projects model CRUD (parent relation for items.project_id FK) using orm.blood QuerySet.
-namespace dracula
+namespace transfusion
 
 @derive(std.Json)
 pub struct CreateProjectInput {

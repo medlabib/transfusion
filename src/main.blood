@@ -1,5 +1,5 @@
-/// Dracula CLI entrypoint: serve, migrate, check, routes, createsuperuser, jobs, mcp --stdio, doctor.
-namespace dracula
+/// Transfusion CLI entrypoint: serve, migrate, check, routes, createsuperuser, jobs, mcp --stdio, doctor.
+namespace transfusion
 
 const MAX_STDIO_LINE_BYTES: u64 = 1048576u64
 
@@ -33,7 +33,7 @@ fn println_out(s: str) needs { std.sys.Stdio } {
     let _ = try std.sys.Stdio.write_out(b)
 }
 
-fn apply_cli_overrides(mut cfg: DraculaConfig, args: [str]) -> Result<CliFlags, str> {
+fn apply_cli_overrides(mut cfg: TransfusionConfig, args: [str]) -> Result<CliFlags, str> {
     let flags = CliFlags { stdio: false, port_set: false, username: "", password: "", role: "admin", subcmd: "" }
     let i: u64 = 1u64
     while i < args.len() {
@@ -158,7 +158,7 @@ fn run_mcp_stdio(mut db: bsqlite.Database) needs { std.sys.Fs, std.sys.Clock, st
 }
 
 fn usage() -> str {
-    "dracula ${VERSION} (Transfusion) — agent-first batteries-included backend in Blood\n\nCommands:\n  serve [--host H] [--port P] [--db PATH] [--dev] [--tls-cert CERT --tls-key KEY]\n  redis-serve [--host H] [--port P] [--aof PATH]\n  migrate [--db PATH]\n  check [--db PATH]\n  createsuperuser --username U [--password P] [--role admin|user|agent] [--db PATH]\n  jobs list|run [--db PATH]\n  routes\n  mcp --stdio [--db PATH]\n  doctor\n"
+    "transfusion ${VERSION} (Transfusion) — agent-first batteries-included backend in Blood\n\nCommands:\n  serve [--host H] [--port P] [--db PATH] [--dev] [--tls-cert CERT --tls-key KEY]\n  redis-serve [--host H] [--port P] [--aof PATH]\n  migrate [--db PATH]\n  check [--db PATH]\n  createsuperuser --username U [--password P] [--role admin|user|agent] [--db PATH]\n  jobs list|run [--db PATH]\n  routes\n  mcp --stdio [--db PATH]\n  doctor\n"
 }
 
 fn fail_exit(msg: str) needs { std.sys.Stdio, std.sys.Process } {
@@ -180,7 +180,7 @@ pub fn main() {
         }
         let cfg = load_config() catch {
             _ => {
-                fail_exit("failed to load configuration (check dracula.toml / .env / DRACULA_*)")
+                fail_exit("failed to load configuration (check transfusion.toml / .env / TRANSFUSION_*)")
                 return
             },
         }
@@ -206,11 +206,11 @@ pub fn main() {
                 let rport = if flags.port_set { cfg.port } else { cfg.redis_port }
                 let rpass = cfg.redis_password.clone()
                 if rpass.is_empty() && cfg.host != "127.0.0.1" && cfg.host != "localhost" {
-                    fail_exit("DRACULA_REDIS_PASSWORD is required when binding redis-serve to non-loopback host ${cfg.host}")
+                    fail_exit("TRANSFUSION_REDIS_PASSWORD is required when binding redis-serve to non-loopback host ${cfg.host}")
                     return
                 }
                 if rpass.is_empty() {
-                    std.sys.Stdio.eprintln("warning: DRACULA_REDIS_PASSWORD not set; redis-serve running without AUTH on loopback")
+                    std.sys.Stdio.eprintln("warning: TRANSFUSION_REDIS_PASSWORD not set; redis-serve running without AUTH on loopback")
                 }
                 let listener = match (try http.listen_on(addr, rport)) {
                     .Ok(fd) => fd,
@@ -243,14 +243,14 @@ pub fn main() {
                     "not configured"
                 }
                 let redis_status = if !cfg.redis_url.is_empty() {
-                    "configured (embedded RESP2 via 'dracula redis-serve'; external driver compile-verified)"
+                    "configured (embedded RESP2 via 'transfusion redis-serve'; external driver compile-verified)"
                 } else {
-                    "embedded RESP2 available ('dracula redis-serve')"
+                    "embedded RESP2 available ('transfusion redis-serve')"
                 }
                 let auth_mode = if !cfg.require_auth {
                     "disabled (--dev)"
                 } else if cfg.api_key.is_empty() {
-                    "missing DRACULA_API_KEY (required by 'dracula serve')"
+                    "missing TRANSFUSION_API_KEY (required by 'transfusion serve')"
                 } else {
                     "bearer + session/csrf"
                 }
@@ -259,7 +259,7 @@ pub fn main() {
                 } else {
                     "disabled"
                 }
-                println_out("dracula:     ${VERSION} (transfusion)")
+                println_out("transfusion:     ${VERSION} (transfusion)")
                 println_out("host:        ${cfg.host}:${cfg.port}")
                 println_out("db:          ${cfg.db_path} -> ${db_status}")
                 println_out("postgres:    ${pg_status}")
@@ -297,7 +297,7 @@ pub fn main() {
                         if ver >= SCHEMA_VERSION {
                             println_out("check: ok (db=${cfg.db_path}, schema_version=${ver})")
                         } else {
-                            fail_exit("schema_version=${ver}, expected >= ${SCHEMA_VERSION} (run 'dracula migrate')")
+                            fail_exit("schema_version=${ver}, expected >= ${SCHEMA_VERSION} (run 'transfusion migrate')")
                         }
                     },
                     .Err(_) => fail_exit("could not open database ${cfg.db_path}"),
@@ -307,10 +307,10 @@ pub fn main() {
                 let pw = if !flags.password.is_empty() {
                     flags.password
                 } else {
-                    std.sys.Env.var("DRACULA_ADMIN_PASSWORD") ?? ""
+                    std.sys.Env.var("TRANSFUSION_ADMIN_PASSWORD") ?? ""
                 }
                 if flags.username.is_empty() || pw.is_empty() {
-                    fail_exit("provide --username and --password (or DRACULA_ADMIN_PASSWORD)")
+                    fail_exit("provide --username and --password (or TRANSFUSION_ADMIN_PASSWORD)")
                     return
                 }
                 match (try open_db(cfg.db_path)) {
@@ -357,7 +357,7 @@ pub fn main() {
             },
             "mcp" => {
                 if !flags.stdio {
-                    fail_exit("mcp requires --stdio (or use POST /mcp while running 'dracula serve')")
+                    fail_exit("mcp requires --stdio (or use POST /mcp while running 'transfusion serve')")
                 }
                 match (try open_db(cfg.db_path)) {
                     .Ok(db) => {
@@ -375,7 +375,7 @@ pub fn main() {
             },
             "serve" => {
                 if cfg.require_auth && cfg.api_key.is_empty() {
-                    fail_exit("DRACULA_API_KEY is required when require_auth=true (pass --dev for local unauthenticated mode)")
+                    fail_exit("TRANSFUSION_API_KEY is required when require_auth=true (pass --dev for local unauthenticated mode)")
                 }
                 if !cfg.require_auth {
                     std.sys.Stdio.eprintln("warning: auth disabled (--dev / require_auth=false)")
@@ -417,18 +417,18 @@ pub fn main() {
                         }
                         defer std.sys.Net.close_quiet(move listener)
                         let actual_port = std.sys.Net.local_port(listener) catch { _ => cfg.port }
-                        let app = DraculaApp.new(move db, move cfg) catch {
+                        let app = TransfusionApp.new(move db, move cfg) catch {
                             _ => {
                                 fail_exit("failed to initialize rate limiter or cache")
                                 return
                             },
                         }
-                        defer DraculaApp.close(move app)
+                        defer TransfusionApp.close(move app)
                         if use_tls {
                             std.sys.Stdio.eprintln("warning: pkg/tls is unaudited; use Caddy/nginx for production TLS")
-                            std.sys.Stdio.eprintln("dracula ${VERSION} listening on https://${app.cfg.host}:${actual_port} (db=${app.cfg.db_path})")
+                            std.sys.Stdio.eprintln("transfusion ${VERSION} listening on https://${app.cfg.host}:${actual_port} (db=${app.cfg.db_path})")
                             try {
-                                serve_dracula_tls(listener, mut app, app.cfg.tls_cert.clone(), app.cfg.tls_key.clone(), 1048576u64)?
+                                serve_transfusion_tls(listener, mut app, app.cfg.tls_cert.clone(), app.cfg.tls_key.clone(), 1048576u64)?
                             } catch {
                                 std.sys.IoError { .. } => fail_exit("TLS I/O error reading cert/key PEM files"),
                                 tls.ServerConfigError.BadChain { fault, depth } => fail_exit("TLS certificate chain rejected at depth ${depth}: ${std.text.show(fault)}"),
@@ -442,8 +442,8 @@ pub fn main() {
                                 tls.ServerConfigError.BadName => fail_exit("TLS identity name or ALPN entry is invalid"),
                             }
                         } else {
-                            std.sys.Stdio.eprintln("dracula ${VERSION} listening on http://${app.cfg.host}:${actual_port} (db=${app.cfg.db_path})")
-                            if (try serve_dracula(listener, mut app, 1048576u64)) is .Err(_) {
+                            std.sys.Stdio.eprintln("transfusion ${VERSION} listening on http://${app.cfg.host}:${actual_port} (db=${app.cfg.db_path})")
+                            if (try serve_transfusion(listener, mut app, 1048576u64)) is .Err(_) {
                                 fail_exit("HTTP server failed")
                             }
                         }

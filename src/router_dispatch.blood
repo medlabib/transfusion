@@ -1,13 +1,13 @@
 /// Unified request dispatcher: rate limiting, Bearer/session auth, CSRF, LRU/TTL cache,
 /// REST CRUD (projects, items, jobs, audit, auth), Admin HTML UI, and MCP JSON-RPC 2.0.
-namespace dracula
+namespace transfusion
 
 const MAX_IDEMPOTENCY_KEY_LEN: u64 = 128u64
 const QUERY_CACHE_TTL_NS: u64 = 10_000_000_000u64
 
-pub linear struct DraculaApp {
+pub linear struct TransfusionApp {
     pub db: bsqlite.Database
-    pub cfg: DraculaConfig
+    pub cfg: TransfusionConfig
     pub seq: u64
     pub limiter: ratelimit.KeyedLimiter<str>
     pub query_cache: cache.Cache<str, str>
@@ -15,7 +15,7 @@ pub linear struct DraculaApp {
     pub last_tick_ns: u64
 }
 
-pub fn DraculaApp.new(move db: bsqlite.Database, move cfg: DraculaConfig) -> DraculaApp needs { std.sys.Fs } fails { ratelimit.Error, cache.Error } {
+pub fn TransfusionApp.new(move db: bsqlite.Database, move cfg: TransfusionConfig) -> TransfusionApp needs { std.sys.Fs } fails { ratelimit.Error, cache.Error } {
     let lim_cfg = ratelimit.KeyedConfig {
         rate: ratelimit.Rate.per_minute(cfg.rate_limit_rpm),
         burst: cfg.rate_limit_burst,
@@ -37,7 +37,7 @@ pub fn DraculaApp.new(move db: bsqlite.Database, move cfg: DraculaConfig) -> Dra
             fail e
         },
     }
-    DraculaApp {
+    TransfusionApp {
         db: move db,
         cfg: move cfg,
         seq: 0u64,
@@ -48,8 +48,8 @@ pub fn DraculaApp.new(move db: bsqlite.Database, move cfg: DraculaConfig) -> Dra
     }
 }
 
-pub fn DraculaApp.close(move app: DraculaApp) needs { std.sys.Fs } {
-    let DraculaApp { db, cfg: _, seq: _, limiter: _, query_cache: _, metrics: _, last_tick_ns: _ } = app
+pub fn TransfusionApp.close(move app: TransfusionApp) needs { std.sys.Fs } {
+    let TransfusionApp { db, cfg: _, seq: _, limiter: _, query_cache: _, metrics: _, last_tick_ns: _ } = app
     bsqlite.Database.close(move db)
 }
 
@@ -131,7 +131,7 @@ fn parse_admin_action_id(path: str, prefix: str, suffix: str) -> Option<i64> {
 }
 
 fn dry_run_header_flag(rx: [u8], head: http.RequestHead) -> Option<bool> {
-    if header_opt(rx, head, "X-Dracula-Dry-Run") is .Some(hv) {
+    if header_opt(rx, head, "X-Transfusion-Dry-Run") is .Some(hv) {
         let low = std.text.ascii_lower_str(hv.trim())
         if low == "1" || low == "true" { return .Some(true) }
         if low == "0" || low == "false" { return .Some(false) }
@@ -178,7 +178,7 @@ fn query_param_raw(query: str, name: str) -> str {
     ""
 }
 
-fn resolve_auth(mut h: DraculaApp, rx: [u8], head: http.RequestHead) -> AuthResult needs { std.sys.Fs, std.sys.Clock } {
+fn resolve_auth(mut h: TransfusionApp, rx: [u8], head: http.RequestHead) -> AuthResult needs { std.sys.Fs, std.sys.Clock } {
     if header_opt(rx, head, "Authorization") is .Some(ah) {
         let br = check_bearer(h.cfg, .Some(ah.clone()))
         if br.ok { return br }
@@ -205,7 +205,7 @@ fn resolve_auth(mut h: DraculaApp, rx: [u8], head: http.RequestHead) -> AuthResu
 }
 
 fn handle_api_mutation(
-    mut h: DraculaApp,
+    mut h: TransfusionApp,
     resource: str,
     op: str,
     item_id: i64,
@@ -225,7 +225,7 @@ fn handle_api_mutation(
     let dry_run = match parse_dry_run_flag(rx, head, query) {
         .Some(b) => b,
         .None => {
-            write_json_response(mut tx, 400u16, error_envelope("invalid_dry_run", "invalid dry_run query or X-Dracula-Dry-Run header", "Use 1, true, 0, or false.", false, request_id), request_id, false, date, close)
+            write_json_response(mut tx, 400u16, error_envelope("invalid_dry_run", "invalid dry_run query or X-Transfusion-Dry-Run header", "Use 1, true, 0, or false.", false, request_id), request_id, false, date, close)
             return
         },
     }
@@ -263,7 +263,7 @@ fn handle_api_mutation(
     write_json_response(mut tx, r.status, r.body, request_id, false, date, close)
 }
 
-fn check_rate_limit(mut h: DraculaApp, peer_key: str, request_id: str, date: [u8], close: bool, mut tx: std.bytes.Bytes) -> bool needs { std.sys.Clock } {
+fn check_rate_limit(mut h: TransfusionApp, peer_key: str, request_id: str, date: [u8], close: bool, mut tx: std.bytes.Bytes) -> bool needs { std.sys.Clock } {
     let now_ns = std.sys.Clock.now()
     let allowed = h.limiter.allow(peer_key, now_ns) catch { _ => false }
     if !allowed {
@@ -283,7 +283,7 @@ fn check_rate_limit(mut h: DraculaApp, peer_key: str, request_id: str, date: [u8
     true
 }
 
-pub fn check_request_head(mut h: DraculaApp, head: http.RequestHead, rx: [u8], peer_key: str, date: [u8], mut tx: std.bytes.Bytes) -> bool needs { std.sys.Fs, std.sys.Clock } {
+pub fn check_request_head(mut h: TransfusionApp, head: http.RequestHead, rx: [u8], peer_key: str, date: [u8], mut tx: std.bytes.Bytes) -> bool needs { std.sys.Fs, std.sys.Clock } {
     let (path, _) = target_path_query(rx, head)
     if head.method is .Get && path == "/health" { return true }
     if !check_rate_limit(mut h, peer_key, "req_rl", date, true, mut tx) { return false }
@@ -295,7 +295,7 @@ pub fn check_request_head(mut h: DraculaApp, head: http.RequestHead, rx: [u8], p
         if check_bearer(h.cfg, .Some(ah.clone())).ok { return true }
         if check_jwt_bearer(mut h.db, h.cfg, .Some(ah)) is .Some(_) { return true }
         h.metrics.observe_request(401u16, 0u64)
-        write_json_response(mut tx, 401u16, error_envelope("unauthorized", "invalid Bearer or JWT token", "Send 'Authorization: Bearer <DRACULA_API_KEY|JWT>'.", false, "req_auth"), "req_auth", false, date, true)
+        write_json_response(mut tx, 401u16, error_envelope("unauthorized", "invalid Bearer or JWT token", "Send 'Authorization: Bearer <TRANSFUSION_API_KEY|JWT>'.", false, "req_auth"), "req_auth", false, date, true)
         return false
     }
     if cookie_value(header_opt(rx, head, "Cookie"), session_cookie_name(h.cfg.cookie_secure)) is .Some(_) {
@@ -307,7 +307,7 @@ pub fn check_request_head(mut h: DraculaApp, head: http.RequestHead, rx: [u8], p
 }
 
 fn handle_admin_route(
-    mut h: DraculaApp,
+    mut h: TransfusionApp,
     m: http.Method,
     path: str,
     query: str,
@@ -359,7 +359,7 @@ fn handle_admin_route(
             let uname = form.lookup("username") ?? ""
             let pw = form.lookup("password") ?? ""
             let .Some(u) = authenticate_user(mut h.db, uname, pw) else {
-                let _ = try record_audit(mut h.db, request_id, uname, "admin.login_failed", "dracula_sessions", "", false, 401u16)
+                let _ = try record_audit(mut h.db, request_id, uname, "admin.login_failed", "transfusion_sessions", "", false, 401u16)
                 let tok = random_token_hex(24u64) catch {
                     _ => {
                         write_html_response(mut tx, 500u16, "<h1>500 Internal Server Error</h1><p>CSPRNG failure.</p>", request_id, [], date, close)
@@ -373,7 +373,7 @@ fn handle_admin_route(
                 write_html_response(mut tx, 500u16, render_login_page(expected, "Session creation failed."), request_id, [], date, close)
                 return
             }
-            let _ = try record_audit(mut h.db, request_id, u.1, "admin.login", "dracula_sessions", "${u.0}", false, 200u16)
+            let _ = try record_audit(mut h.db, request_id, u.1, "admin.login", "transfusion_sessions", "${u.0}", false, 200u16)
             write_redirect(mut tx, "/admin", request_id, [("Set-Cookie", make_session_cookie(raw_s, h.cfg.session_ttl_s, h.cfg.cookie_secure)), ("Set-Cookie", make_csrf_cookie(csrf_s, h.cfg.session_ttl_s, h.cfg.cookie_secure))], date, close)
             return
         }
@@ -390,7 +390,7 @@ fn handle_admin_route(
 
     if m is .Post && path == "/admin/logout" {
         delete_session(mut h.db, auth.session_hash)
-        let _ = try record_audit(mut h.db, request_id, auth.actor, "admin.logout", "dracula_sessions", "", false, 303u16)
+        let _ = try record_audit(mut h.db, request_id, auth.actor, "admin.logout", "transfusion_sessions", "", false, 303u16)
         write_redirect(mut tx, "/admin/login", request_id, [("Set-Cookie", clear_session_cookie(h.cfg.cookie_secure)), ("Set-Cookie", clear_csrf_cookie(h.cfg.cookie_secure))], date, close)
         return
     }
@@ -513,7 +513,7 @@ fn handle_admin_route(
             return
         }
         let _ = run_due_jobs(mut h.db, h.cfg.idempotency_ttl_s, true)
-        let _ = try record_audit(mut h.db, request_id, auth.actor, "admin.run_jobs", "dracula_jobs", "", false, 303u16)
+        let _ = try record_audit(mut h.db, request_id, auth.actor, "admin.run_jobs", "transfusion_jobs", "", false, 303u16)
         write_redirect(mut tx, "/admin/jobs", request_id, [], date, close)
         return
     }
@@ -540,7 +540,7 @@ fn handle_admin_route(
             let role = form.lookup("role") ?? "user"
             match create_user(mut h.db, uname, pw, role) {
                 .Ok(uid) => {
-                    let _ = try record_audit(mut h.db, request_id, auth.actor, "admin.create_user", "dracula_users", "${uid}", false, 303u16)
+                    let _ = try record_audit(mut h.db, request_id, auth.actor, "admin.create_user", "transfusion_users", "${uid}", false, 303u16)
                     write_redirect(mut tx, "/admin/users", request_id, [], date, close)
                 },
                 .Err(msg) => write_html_response(mut tx, 400u16, render_users_page(mut h.db, auth.actor, auth.csrf_token, msg), request_id, [], date, close),
@@ -557,7 +557,7 @@ fn handle_admin_route(
             let act_s = (form.lookup("active") ?? "0").trim()
             let want_active = act_s == "1"
             let ok = set_user_active(mut h.db, uid, want_active)
-            let _ = try record_audit(mut h.db, request_id, auth.actor, "admin.toggle_user", "dracula_users", "${uid}", false, if ok { 303u16 } else { 404u16 })
+            let _ = try record_audit(mut h.db, request_id, auth.actor, "admin.toggle_user", "transfusion_users", "${uid}", false, if ok { 303u16 } else { 404u16 })
             write_redirect(mut tx, "/admin/users", request_id, [], date, close)
             return
         }
@@ -604,7 +604,7 @@ fn splice_cors_headers(mut tx: std.bytes.Bytes, headers: [(str, str)]) {
 }
 
 pub fn handle_request(
-    mut h: DraculaApp,
+    mut h: TransfusionApp,
     head: http.RequestHead,
     rx: [u8],
     body_span: std.bytes.Span,
@@ -625,7 +625,7 @@ pub fn handle_request(
 }
 
 fn dispatch_request(
-    mut h: DraculaApp,
+    mut h: TransfusionApp,
     head: http.RequestHead,
     rx: [u8],
     body_span: std.bytes.Span,
@@ -647,7 +647,7 @@ fn dispatch_request(
         return
     }
     if m is .Get && path == "/health" {
-        write_json_response(mut tx, 200u16, "{\"status\":\"ok\",\"service\":\"dracula\",\"version\":\"${VERSION}\"}", request_id, false, date, close)
+        write_json_response(mut tx, 200u16, "{\"status\":\"ok\",\"service\":\"transfusion\",\"version\":\"${VERSION}\"}", request_id, false, date, close)
         return
     }
     if m is .Get && path == "/ready" {
@@ -655,7 +655,7 @@ fn dispatch_request(
         if ver >= SCHEMA_VERSION {
             write_json_response(mut tx, 200u16, "{\"status\":\"ready\",\"schema_version\":${ver}}", request_id, false, date, close)
         } else {
-            write_json_response(mut tx, 503u16, error_envelope("not_ready", "schema version ${ver} behind ${SCHEMA_VERSION}", "Run 'dracula migrate'.", true, request_id), request_id, false, date, close)
+            write_json_response(mut tx, 503u16, error_envelope("not_ready", "schema version ${ver} behind ${SCHEMA_VERSION}", "Run 'transfusion migrate'.", true, request_id), request_id, false, date, close)
         }
         return
     }
@@ -679,10 +679,10 @@ fn dispatch_request(
 
     if m is .Get && path == "/metrics" {
         if !h.cfg.public_metrics && (!auth.ok || (auth.role != "admin" && auth.role != "agent")) {
-            write_json_response(mut tx, 403u16, error_envelope("forbidden", "metrics require admin or agent auth", "Set DRACULA_PUBLIC_METRICS=true or send Bearer token.", false, request_id), request_id, false, date, close)
+            write_json_response(mut tx, 403u16, error_envelope("forbidden", "metrics require admin or agent auth", "Set TRANSFUSION_PUBLIC_METRICS=true or send Bearer token.", false, request_id), request_id, false, date, close)
             return
         }
-        let body = h.metrics.render_prometheus("dracula")
+        let body = h.metrics.render_prometheus("transfusion")
         write_full_response(mut tx, 200u16, "text/plain; version=0.0.4; charset=utf-8", body, request_id, [], date, close)
         return
     }
@@ -710,16 +710,16 @@ fn dispatch_request(
         let u_s = vd.get_str("username") ?? ""
         let p_s = vd.get_str("password") ?? ""
         let .Some(u) = authenticate_user(mut h.db, u_s, p_s) else {
-            let _ = try record_audit(mut h.db, request_id, u_s, "auth.login_failed", "dracula_sessions", "", false, 401u16)
+            let _ = try record_audit(mut h.db, request_id, u_s, "auth.login_failed", "transfusion_sessions", "", false, 401u16)
             if h.cfg.json_logs {
                 transfusion_obs.log_event(.Warn, request_id, "auth.login_failed", [("username", u_s)])
             }
-            write_json_response(mut tx, 401u16, error_envelope("invalid_credentials", "invalid username or password", "Check username/password or run 'dracula createsuperuser'.", false, request_id), request_id, false, date, close)
+            write_json_response(mut tx, 401u16, error_envelope("invalid_credentials", "invalid username or password", "Check username/password or run 'transfusion createsuperuser'.", false, request_id), request_id, false, date, close)
             return
         }
         if path == "/api/v1/auth/token" {
             let .Some(jwt_tok) = issue_jwt_for_user(h.cfg, u.1, u.2) else {
-                write_json_response(mut tx, 503u16, error_envelope("jwt_disabled", "DRACULA_JWT_SECRET (>=32 bytes) is not configured", "Set DRACULA_JWT_SECRET to enable HS256 JWT issuance.", false, request_id), request_id, false, date, close)
+                write_json_response(mut tx, 503u16, error_envelope("jwt_disabled", "TRANSFUSION_JWT_SECRET (>=32 bytes) is not configured", "Set TRANSFUSION_JWT_SECRET to enable HS256 JWT issuance.", false, request_id), request_id, false, date, close)
                 return
             }
             let _ = try record_audit(mut h.db, request_id, u.1, "auth.jwt_issued", "jwt", "${u.0}", false, 200u16)
@@ -734,7 +734,7 @@ fn dispatch_request(
             write_json_response(mut tx, 500u16, error_envelope("db_error", "could not create session", "Retry.", true, request_id), request_id, false, date, close)
             return
         }
-        let _ = try record_audit(mut h.db, request_id, u.1, "auth.login", "dracula_sessions", "${u.0}", false, 200u16)
+        let _ = try record_audit(mut h.db, request_id, u.1, "auth.login", "transfusion_sessions", "${u.0}", false, 200u16)
         if h.cfg.json_logs {
             transfusion_obs.log_event(.Info, request_id, "auth.login", [("username", u.1.clone()), ("role", u.2.clone())])
         }
@@ -753,7 +753,7 @@ fn dispatch_request(
     }
 
     if !auth.ok {
-        write_json_response(mut tx, 401u16, error_envelope("unauthorized", "missing or invalid credentials", "Send 'Authorization: Bearer <DRACULA_API_KEY|JWT>' or sign in via /api/v1/auth/login.", false, request_id), request_id, false, date, close)
+        write_json_response(mut tx, 401u16, error_envelope("unauthorized", "missing or invalid credentials", "Send 'Authorization: Bearer <TRANSFUSION_API_KEY|JWT>' or sign in via /api/v1/auth/login.", false, request_id), request_id, false, date, close)
         return
     }
 
@@ -776,7 +776,7 @@ fn dispatch_request(
     if m is .Post && path == "/api/v1/auth/logout" {
         if auth.is_session { delete_session(mut h.db, auth.session_hash) }
         if !auth.jwt_jti.is_empty() { revoke_jti(mut h.db, auth.jwt_jti, auth.jwt_exp) }
-        let _ = try record_audit(mut h.db, request_id, auth.actor, "auth.logout", if !auth.jwt_jti.is_empty() { "jwt" } else { "dracula_sessions" }, "", false, 200u16)
+        let _ = try record_audit(mut h.db, request_id, auth.actor, "auth.logout", if !auth.jwt_jti.is_empty() { "jwt" } else { "transfusion_sessions" }, "", false, 200u16)
         write_full_response(mut tx, 200u16, "application/json; charset=utf-8", "{\"logged_out\":true}", request_id, [("Set-Cookie", clear_session_cookie(h.cfg.cookie_secure)), ("Set-Cookie", clear_csrf_cookie(h.cfg.cookie_secure))], date, close)
         return
     }
@@ -814,7 +814,7 @@ fn dispatch_request(
             return
         }
         let r = enqueue_job(mut h.db, body_str, request_id)
-        let _ = try record_audit(mut h.db, request_id, auth.actor, "enqueue_job", "dracula_jobs", r.target_id, false, r.status)
+        let _ = try record_audit(mut h.db, request_id, auth.actor, "enqueue_job", "transfusion_jobs", r.target_id, false, r.status)
         write_json_response(mut tx, r.status, r.body, request_id, false, date, close)
         return
     }
@@ -824,7 +824,7 @@ fn dispatch_request(
             return
         }
         let sum = run_due_jobs(mut h.db, h.cfg.idempotency_ttl_s, true)
-        let _ = try record_audit(mut h.db, request_id, auth.actor, "run_jobs", "dracula_jobs", "", false, 200u16)
+        let _ = try record_audit(mut h.db, request_id, auth.actor, "run_jobs", "transfusion_jobs", "", false, 200u16)
         write_json_response(mut tx, 200u16, job_summary_json(sum), request_id, false, date, close)
         return
     }
@@ -838,7 +838,7 @@ fn dispatch_request(
             return
         }
         if h.cfg.encryption_key.len() != 64u64 {
-            write_json_response(mut tx, 503u16, error_envelope("encryption_disabled", "DRACULA_ENCRYPTION_KEY (64 hex chars) not configured", "Set a 32-byte hex DRACULA_ENCRYPTION_KEY.", false, request_id), request_id, false, date, close)
+            write_json_response(mut tx, 503u16, error_envelope("encryption_disabled", "TRANSFUSION_ENCRYPTION_KEY (64 hex chars) not configured", "Set a 32-byte hex TRANSFUSION_ENCRYPTION_KEY.", false, request_id), request_id, false, date, close)
             return
         }
         let cb: [u8] = body_str
@@ -859,7 +859,7 @@ fn dispatch_request(
                 return
             },
         }
-        let aad = aad_opt ?? "dracula.api"
+        let aad = aad_opt ?? "transfusion.api"
         if aad.len() > 1024u64 {
             write_json_response(mut tx, 400u16, error_envelope("invalid_json", "aad exceeds 1024 bytes", "Shorten aad.", false, request_id), request_id, false, date, close)
             return
@@ -874,7 +874,7 @@ fn dispatch_request(
                 return
             }
             let .Some(kr) = derive_api_crypto_keyring(h.cfg) else {
-                write_json_response(mut tx, 500u16, error_envelope("crypto_error", "invalid keyring configuration", "Check DRACULA_ENCRYPTION_KEY hex.", false, request_id), request_id, false, date, close)
+                write_json_response(mut tx, 500u16, error_envelope("crypto_error", "invalid keyring configuration", "Check TRANSFUSION_ENCRYPTION_KEY hex.", false, request_id), request_id, false, date, close)
                 return
             }
             let aad_b: [u8] = aad
@@ -900,7 +900,7 @@ fn dispatch_request(
             return
         }
         let .Some(kr) = derive_api_crypto_keyring(h.cfg) else {
-            write_json_response(mut tx, 500u16, error_envelope("crypto_error", "invalid keyring configuration", "Check DRACULA_ENCRYPTION_KEY hex.", false, request_id), request_id, false, date, close)
+            write_json_response(mut tx, 500u16, error_envelope("crypto_error", "invalid keyring configuration", "Check TRANSFUSION_ENCRYPTION_KEY hex.", false, request_id), request_id, false, date, close)
             return
         }
         let aad_b: [u8] = aad
@@ -928,7 +928,7 @@ fn dispatch_request(
     }
     if m is .Get && path == "/api/v1/projects" {
         let .Some(header_dry) = dry_run_header_flag(rx, head) else {
-            write_json_response(mut tx, 400u16, error_envelope("invalid_dry_run", "invalid X-Dracula-Dry-Run header", "Use 1, true, 0, or false.", false, request_id), request_id, false, date, close)
+            write_json_response(mut tx, 400u16, error_envelope("invalid_dry_run", "invalid X-Transfusion-Dry-Run header", "Use 1, true, 0, or false.", false, request_id), request_id, false, date, close)
             return
         }
         let is_dry = match parse_dry_run_flag(rx, head, query) { .Some(b) => b, .None => header_dry }
@@ -975,7 +975,7 @@ fn dispatch_request(
     }
     if m is .Get && path == "/api/v1/items" {
         let .Some(header_dry) = dry_run_header_flag(rx, head) else {
-            write_json_response(mut tx, 400u16, error_envelope("invalid_dry_run", "invalid X-Dracula-Dry-Run header", "Use 1, true, 0, or false.", false, request_id), request_id, false, date, close)
+            write_json_response(mut tx, 400u16, error_envelope("invalid_dry_run", "invalid X-Transfusion-Dry-Run header", "Use 1, true, 0, or false.", false, request_id), request_id, false, date, close)
             return
         }
         let is_dry = match parse_dry_run_flag(rx, head, query) { .Some(b) => b, .None => header_dry }

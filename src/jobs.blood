@@ -1,5 +1,5 @@
 /// Background job queue, cron scheduling (pkg/schedule), and automatic TTL cleanup.
-namespace dracula
+namespace transfusion
 
 @derive(std.Json)
 pub struct CreateJobInput {
@@ -41,17 +41,17 @@ pub fn ensure_default_jobs(mut db: bsqlite.Database) needs { std.sys.Fs, std.sys
     let sess_next = match validate_cron("*/15 * * * *") { .Ok(ts) => ts, .Err(_) => now + 900i64 }
     try {
         db.transaction_immediate() { tx =>
-            let has_idem = tx.query("SELECT id FROM dracula_jobs WHERE name = 'prune_idempotency' LIMIT 1")?
+            let has_idem = tx.query("SELECT id FROM transfusion_jobs WHERE name = 'prune_idempotency' LIMIT 1")?
             if has_idem.is_empty() {
                 let _ = tx.exec_params(
-                    "INSERT INTO dracula_jobs (name, cron_expr, payload, status, attempts, max_attempts, next_run_at, last_error, created_at, updated_at) VALUES ('prune_idempotency', '0 * * * *', '{}', 'pending', 0, 3, ?, '', ?, ?)",
+                    "INSERT INTO transfusion_jobs (name, cron_expr, payload, status, attempts, max_attempts, next_run_at, last_error, created_at, updated_at) VALUES ('prune_idempotency', '0 * * * *', '{}', 'pending', 0, 3, ?, '', ?, ?)",
                     [.Int(idem_next), .Int(now), .Int(now)],
                 )?
             }
-            let has_sess = tx.query("SELECT id FROM dracula_jobs WHERE name = 'prune_sessions' LIMIT 1")?
+            let has_sess = tx.query("SELECT id FROM transfusion_jobs WHERE name = 'prune_sessions' LIMIT 1")?
             if has_sess.is_empty() {
                 let _ = tx.exec_params(
-                    "INSERT INTO dracula_jobs (name, cron_expr, payload, status, attempts, max_attempts, next_run_at, last_error, created_at, updated_at) VALUES ('prune_sessions', '*/15 * * * *', '{}', 'pending', 0, 3, ?, '', ?, ?)",
+                    "INSERT INTO transfusion_jobs (name, cron_expr, payload, status, attempts, max_attempts, next_run_at, last_error, created_at, updated_at) VALUES ('prune_sessions', '*/15 * * * *', '{}', 'pending', 0, 3, ?, '', ?, ?)",
                     [.Int(sess_next), .Int(now), .Int(now)],
                 )?
             }
@@ -105,7 +105,7 @@ pub fn enqueue_job(mut db: bsqlite.Database, body_json: str, request_id: str) ->
     }
     let now = unix_now_s()
     let rs = db.returning_params(
-        "INSERT INTO dracula_jobs (name, cron_expr, payload, status, attempts, max_attempts, next_run_at, last_error, created_at, updated_at) VALUES (?, ?, ?, 'pending', 0, ?, ?, '', ?, ?) RETURNING id, name, cron_expr, payload, status, attempts, max_attempts, next_run_at, last_error, created_at, updated_at",
+        "INSERT INTO transfusion_jobs (name, cron_expr, payload, status, attempts, max_attempts, next_run_at, last_error, created_at, updated_at) VALUES (?, ?, ?, 'pending', 0, ?, ?, '', ?, ?) RETURNING id, name, cron_expr, payload, status, attempts, max_attempts, next_run_at, last_error, created_at, updated_at",
         [
             .Text(std.bytes.of_str(name)),
             .Text(std.bytes.of_str(cron)),
@@ -180,9 +180,9 @@ pub fn run_due_jobs(mut db: bsqlite.Database, idempotency_ttl_s: i64, force: boo
     let now = unix_now_s()
     let summary = JobRunSummary { executed: 0u64, succeeded: 0u64, failed: 0u64, pruned_idempotency: 0i64, pruned_sessions: 0i64 }
     let rs = if force {
-        db.query("SELECT id, name, cron_expr, attempts, max_attempts FROM dracula_jobs WHERE status = 'pending' ORDER BY id ASC LIMIT 50") catch { _ => return summary }
+        db.query("SELECT id, name, cron_expr, attempts, max_attempts FROM transfusion_jobs WHERE status = 'pending' ORDER BY id ASC LIMIT 50") catch { _ => return summary }
     } else {
-        db.query_params("SELECT id, name, cron_expr, attempts, max_attempts FROM dracula_jobs WHERE status = 'pending' AND next_run_at <= ? ORDER BY next_run_at ASC LIMIT 50", [.Int(now)]) catch { _ => return summary }
+        db.query_params("SELECT id, name, cron_expr, attempts, max_attempts FROM transfusion_jobs WHERE status = 'pending' AND next_run_at <= ? ORDER BY next_run_at ASC LIMIT 50", [.Int(now)]) catch { _ => return summary }
     }
     for i: u64 in 0..rs.len() {
         let .Some(row) = rs.get(i) else { continue }
@@ -194,7 +194,7 @@ pub fn run_due_jobs(mut db: bsqlite.Database, idempotency_ttl_s: i64, force: boo
         let claimed = try {
             db.transaction_immediate() { tx =>
                 let ch = tx.exec_params(
-                    "UPDATE dracula_jobs SET status = 'running', attempts = attempts + 1, updated_at = ? WHERE id = ? AND status = 'pending'",
+                    "UPDATE transfusion_jobs SET status = 'running', attempts = attempts + 1, updated_at = ? WHERE id = ? AND status = 'pending'",
                     [.Int(now), .Int(job_id)],
                 )?
                 ch > 0i64
@@ -223,12 +223,12 @@ pub fn run_due_jobs(mut db: bsqlite.Database, idempotency_ttl_s: i64, force: boo
             if !cron.trim().is_empty() {
                 let next_s = match validate_cron(cron) { .Ok(ts) => ts, .Err(_) => now + 3600i64 }
                 let _ = try db.exec_params(
-                    "UPDATE dracula_jobs SET status = 'pending', attempts = 0, next_run_at = ?, last_error = '', updated_at = ? WHERE id = ?",
+                    "UPDATE transfusion_jobs SET status = 'pending', attempts = 0, next_run_at = ?, last_error = '', updated_at = ? WHERE id = ?",
                     [.Int(next_s), .Int(now), .Int(job_id)],
                 )
             } else {
                 let _ = try db.exec_params(
-                    "UPDATE dracula_jobs SET status = 'done', attempts = ?, last_error = '', updated_at = ? WHERE id = ?",
+                    "UPDATE transfusion_jobs SET status = 'done', attempts = ?, last_error = '', updated_at = ? WHERE id = ?",
                     [.Int(attempts), .Int(now), .Int(job_id)],
                 )
             }
@@ -238,7 +238,7 @@ pub fn run_due_jobs(mut db: bsqlite.Database, idempotency_ttl_s: i64, force: boo
             let shift: i64 = if attempts > 10i64 { 10i64 } else { attempts }
             let backoff: i64 = 15i64 * (1i64 << shift)
             let _ = try db.exec_params(
-                "UPDATE dracula_jobs SET status = ?, attempts = ?, next_run_at = ?, last_error = ?, updated_at = ? WHERE id = ?",
+                "UPDATE transfusion_jobs SET status = ?, attempts = ?, next_run_at = ?, last_error = ?, updated_at = ? WHERE id = ?",
                 [.Text(std.bytes.of_str(next_st)), .Int(attempts), .Int(now + backoff), .Text(std.bytes.of_str(err_msg)), .Int(now), .Int(job_id)],
             )
         }

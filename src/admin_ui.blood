@@ -1,5 +1,5 @@
 /// Server-rendered Django-style Admin UI with pkg/html escaping and CSRF-protected forms.
-namespace dracula
+namespace transfusion
 
 fn admin_css() -> str {
     "*{box-sizing:border-box}body{margin:0;background:#14151c;color:#e6e8f0;font:14px/1.5 -apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif}a{color:#f07178;text-decoration:none}a:hover{text-decoration:underline}header{background:#1d1f2a;border-bottom:1px solid #2d3042;padding:12px 24px;display:flex;align-items:center;gap:20px;flex-wrap:wrap}.brand{font-weight:700;color:#fff;letter-spacing:.4px}.brand span{color:#c0394b}nav{display:flex;gap:16px;flex:1;font-size:13px}.wrap{max-width:1080px;margin:28px auto;padding:0 20px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:14px;margin-bottom:24px}.card{background:#1d1f2a;border:1px solid #2d3042;border-radius:8px;padding:16px}.stat{font-size:26px;font-weight:700;color:#fff}.label{font-size:12px;color:#9aa0b8;text-transform:uppercase;letter-spacing:.5px}h1{font-size:22px;margin:0 0 16px}h2{font-size:16px;margin:20px 0 10px}table{width:100%;border-collapse:collapse;background:#1d1f2a;border:1px solid #2d3042;border-radius:8px;overflow:hidden}th,td{padding:10px 12px;border-bottom:1px solid #282b3b;text-align:left;vertical-align:top;font-size:13px}th{background:#232635;color:#aeb4cc;font-weight:600}tr:last-child td{border-bottom:0}.badge{display:inline-block;padding:2px 8px;border-radius:99px;font-size:11px;font-weight:600;background:#2b2f45;color:#d6dcf2}.badge.open{background:#1e3a5f;color:#93c5fd}.badge.in_progress{background:#4a3516;color:#fcd34d}.badge.done{background:#193c2e;color:#86efac}.badge.failed{background:#4a1d24;color:#fca5a5}form.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:16px}input,select{background:#12131a;border:1px solid #353952;color:#e6e8f0;padding:8px 10px;border-radius:6px;font-size:13px}button{background:#c0394b;color:#fff;border:0;border-radius:6px;padding:8px 14px;font-weight:600;font-size:13px;cursor:pointer}button.ghost{background:#2b2f45;color:#dce0ee}button.small{padding:4px 9px;font-size:12px}.err{background:#3d1820;border:1px solid #7f2938;color:#fecaca;padding:10px 12px;border-radius:6px;margin-bottom:14px}.login-box{max-width:380px;margin:80px auto}.login-box input{width:100%;margin-bottom:10px}.mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px}.inline{display:inline}"
@@ -10,11 +10,11 @@ fn page_layout(title: str, user_name: str, csrf_token: str, content: str) -> str
     let out = std.bytes.Bytes.new()
     out.push_str("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>")
     out.push_str(t)
-    out.push_str(" — Dracula Admin</title><style>")
+    out.push_str(" — Transfusion Admin</title><style>")
     out.push_str(admin_css())
     out.push_str("</style></head><body>")
     if !user_name.is_empty() {
-        out.push_str("<header><div class=\"brand\"><span>Dracula</span> Admin</div><nav><a href=\"/admin\">Dashboard</a><a href=\"/admin/projects\">Projects</a><a href=\"/admin/items\">Items</a><a href=\"/admin/jobs\">Jobs</a><a href=\"/admin/audit\">Audit</a><a href=\"/admin/users\">Users</a><a href=\"/openapi.json\">OpenAPI</a></nav><span class=\"mono\">")
+        out.push_str("<header><div class=\"brand\"><span>Transfusion</span> Admin</div><nav><a href=\"/admin\">Dashboard</a><a href=\"/admin/projects\">Projects</a><a href=\"/admin/items\">Items</a><a href=\"/admin/jobs\">Jobs</a><a href=\"/admin/audit\">Audit</a><a href=\"/admin/users\">Users</a><a href=\"/openapi.json\">OpenAPI</a></nav><span class=\"mono\">")
         out.push_str(html.escape_text(user_name))
         out.push_str("</span><form method=\"post\" action=\"/admin/logout\" class=\"inline\"><input type=\"hidden\" name=\"csrf_token\" value=\"")
         out.push_str(html.escape_attr(csrf_token))
@@ -28,7 +28,7 @@ fn page_layout(title: str, user_name: str, csrf_token: str, content: str) -> str
 
 pub fn render_login_page(csrf_token: str, err_msg: str) -> str {
     let out = std.bytes.Bytes.new()
-    out.push_str("<div class=\"card login-box\"><h1><span>Dracula</span> Sign In</h1>")
+    out.push_str("<div class=\"card login-box\"><h1><span>Transfusion</span> Sign In</h1>")
     if !err_msg.is_empty() {
         out.push_str("<div class=\"err\">")
         out.push_str(html.escape_text(err_msg))
@@ -43,12 +43,12 @@ pub fn render_login_page(csrf_token: str, err_msg: str) -> str {
 pub fn render_dashboard(mut db: bsqlite.Database, user_name: str, csrf_token: str, cache_len: u64) -> str needs { std.sys.Fs } {
     let items_n = count_table(mut db, "items")
     let proj_n = count_table(mut db, "projects")
-    let users_n = count_table(mut db, "dracula_users")
-    let sess_n = count_table(mut db, "dracula_sessions")
-    let jobs_n = count_table(mut db, "dracula_jobs")
-    let audit_n = count_table(mut db, "dracula_audit")
-    let idem_n = count_table(mut db, "dracula_idempotency")
-    let body = "<h1>Dashboard</h1><div class=\"grid\"><div class=\"card\"><div class=\"label\">Projects</div><div class=\"stat\">${proj_n}</div><a href=\"/admin/projects\">Manage</a></div><div class=\"card\"><div class=\"label\">Items</div><div class=\"stat\">${items_n}</div><a href=\"/admin/items\">Manage</a></div><div class=\"card\"><div class=\"label\">Jobs</div><div class=\"stat\">${jobs_n}</div><a href=\"/admin/jobs\">Inspect</a></div><div class=\"card\"><div class=\"label\">Audit Events</div><div class=\"stat\">${audit_n}</div><a href=\"/admin/audit\">View log</a></div><div class=\"card\"><div class=\"label\">Users</div><div class=\"stat\">${users_n}</div><a href=\"/admin/users\">Manage</a></div><div class=\"card\"><div class=\"label\">Sessions</div><div class=\"stat\">${sess_n}</div></div><div class=\"card\"><div class=\"label\">Idempotency Keys</div><div class=\"stat\">${idem_n}</div></div><div class=\"card\"><div class=\"label\">Cached Queries</div><div class=\"stat\">${cache_len}</div></div></div><div class=\"card\"><h2>Agent Discovery</h2><p class=\"mono\"><a href=\"/.well-known/agent.json\">/.well-known/agent.json</a> &middot; <a href=\"/openapi.json\">/openapi.json</a> &middot; POST /mcp &middot; <span class=\"badge\">Dracula ${VERSION}</span></p></div>"
+    let users_n = count_table(mut db, "transfusion_users")
+    let sess_n = count_table(mut db, "transfusion_sessions")
+    let jobs_n = count_table(mut db, "transfusion_jobs")
+    let audit_n = count_table(mut db, "transfusion_audit")
+    let idem_n = count_table(mut db, "transfusion_idempotency")
+    let body = "<h1>Dashboard</h1><div class=\"grid\"><div class=\"card\"><div class=\"label\">Projects</div><div class=\"stat\">${proj_n}</div><a href=\"/admin/projects\">Manage</a></div><div class=\"card\"><div class=\"label\">Items</div><div class=\"stat\">${items_n}</div><a href=\"/admin/items\">Manage</a></div><div class=\"card\"><div class=\"label\">Jobs</div><div class=\"stat\">${jobs_n}</div><a href=\"/admin/jobs\">Inspect</a></div><div class=\"card\"><div class=\"label\">Audit Events</div><div class=\"stat\">${audit_n}</div><a href=\"/admin/audit\">View log</a></div><div class=\"card\"><div class=\"label\">Users</div><div class=\"stat\">${users_n}</div><a href=\"/admin/users\">Manage</a></div><div class=\"card\"><div class=\"label\">Sessions</div><div class=\"stat\">${sess_n}</div></div><div class=\"card\"><div class=\"label\">Idempotency Keys</div><div class=\"stat\">${idem_n}</div></div><div class=\"card\"><div class=\"label\">Cached Queries</div><div class=\"stat\">${cache_len}</div></div></div><div class=\"card\"><h2>Agent Discovery</h2><p class=\"mono\"><a href=\"/.well-known/agent.json\">/.well-known/agent.json</a> &middot; <a href=\"/openapi.json\">/openapi.json</a> &middot; POST /mcp &middot; <span class=\"badge\">Transfusion ${VERSION}</span></p></div>"
     page_layout("Dashboard", user_name, csrf_token, body)
 }
 
@@ -146,7 +146,7 @@ pub fn render_jobs_page(mut db: bsqlite.Database, user_name: str, csrf_token: st
     out.push_str("<h1>Background Jobs</h1><form method=\"post\" action=\"/admin/jobs/run\" class=\"row\"><input type=\"hidden\" name=\"csrf_token\" value=\"")
     out.push_str(html.escape_attr(csrf_token))
     out.push_str("\"><button type=\"submit\">Run due jobs &amp; TTL prune now</button></form><table><thead><tr><th>ID</th><th>Name</th><th>Cron</th><th>Status</th><th>Attempts</th><th>Last Error</th></tr></thead><tbody>")
-    let rs = db.query("SELECT id, name, cron_expr, status, attempts, max_attempts, last_error FROM dracula_jobs ORDER BY id DESC LIMIT 100") catch { _ => return page_layout("Jobs", user_name, csrf_token, "<div class=\"err\">DB error</div>") }
+    let rs = db.query("SELECT id, name, cron_expr, status, attempts, max_attempts, last_error FROM transfusion_jobs ORDER BY id DESC LIMIT 100") catch { _ => return page_layout("Jobs", user_name, csrf_token, "<div class=\"err\">DB error</div>") }
     for i: u64 in 0..rs.len() {
         let .Some(row) = rs.get(i) else { continue }
         let st = cell_str(row, 3u64)
@@ -169,7 +169,7 @@ pub fn render_jobs_page(mut db: bsqlite.Database, user_name: str, csrf_token: st
 pub fn render_audit_page(mut db: bsqlite.Database, user_name: str, csrf_token: str) -> str needs { std.sys.Fs } {
     let out = std.bytes.Bytes.new()
     out.push_str("<h1>Audit Log</h1><table><thead><tr><th>ID</th><th>Actor</th><th>Action</th><th>Resource</th><th>Target</th><th>Dry Run</th><th>Status</th><th>Request ID</th></tr></thead><tbody>")
-    let rs = db.query("SELECT id, actor, action, resource, target_id, dry_run, status, request_id FROM dracula_audit ORDER BY id DESC LIMIT 100") catch { _ => return page_layout("Audit", user_name, csrf_token, "<div class=\"err\">DB error</div>") }
+    let rs = db.query("SELECT id, actor, action, resource, target_id, dry_run, status, request_id FROM transfusion_audit ORDER BY id DESC LIMIT 100") catch { _ => return page_layout("Audit", user_name, csrf_token, "<div class=\"err\">DB error</div>") }
     for i: u64 in 0..rs.len() {
         let .Some(row) = rs.get(i) else { continue }
         out.push_str("<tr><td class=\"mono\">${cell_i64(row, 0u64)}</td><td>")
@@ -201,7 +201,7 @@ pub fn render_users_page(mut db: bsqlite.Database, user_name: str, csrf_token: s
     out.push_str("<form method=\"post\" action=\"/admin/users\" class=\"row\"><input type=\"hidden\" name=\"csrf_token\" value=\"")
     out.push_str(html.escape_attr(csrf_token))
     out.push_str("\"><input name=\"username\" placeholder=\"username\" required><input type=\"password\" name=\"password\" placeholder=\"password (8+ chars)\" required><select name=\"role\"><option value=\"user\">user</option><option value=\"agent\">agent</option><option value=\"admin\">admin</option></select><button type=\"submit\">Create user</button></form><table><thead><tr><th>ID</th><th>Username</th><th>Role</th><th>Active</th><th>Action</th></tr></thead><tbody>")
-    let rs = db.query("SELECT id, username, role, is_active FROM dracula_users ORDER BY id ASC LIMIT 100") catch { _ => return page_layout("Users", user_name, csrf_token, "<div class=\"err\">DB error</div>") }
+    let rs = db.query("SELECT id, username, role, is_active FROM transfusion_users ORDER BY id ASC LIMIT 100") catch { _ => return page_layout("Users", user_name, csrf_token, "<div class=\"err\">DB error</div>") }
     for i: u64 in 0..rs.len() {
         let .Some(row) = rs.get(i) else { continue }
         let uid = cell_i64(row, 0u64)

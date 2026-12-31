@@ -1,9 +1,9 @@
 /// CSRF protection (double-submit cookie + per-session token, constant-time verify, Origin check)
 /// and cookie/form parsing helpers.
-namespace dracula
+namespace transfusion
 
-pub const SESSION_COOKIE: str = "dracula_session"
-pub const CSRF_COOKIE: str = "dracula_csrf"
+pub const SESSION_COOKIE: str = "transfusion_session"
+pub const CSRF_COOKIE: str = "transfusion_csrf"
 
 pub fn random_token_hex(n_bytes: u64) -> str needs { std.sys.Random } fails { std.os.Errno } {
     let raw = std.sys.Random.bytes(n_bytes)?

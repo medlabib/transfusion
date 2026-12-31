@@ -1,5 +1,5 @@
 /// Django-style `items` model CRUD backed by orm.blood QuerySet, bsqlite, and blood-anything query_spec.
-namespace dracula
+namespace transfusion
 
 const MAX_NOTES_BYTES: u64 = 16384u64
 
@@ -119,7 +119,7 @@ pub fn items_list(
     let rs = db.query_params(plan.sql, plan.params.view_of()) catch {
         _ => return ModelReply {
             status: 500u16,
-            body: error_envelope("db_error", "query failed", "Retry or inspect dracula check.", true, request_id),
+            body: error_envelope("db_error", "query failed", "Retry or inspect transfusion check.", true, request_id),
             target_id: "",
         },
     }
@@ -241,7 +241,7 @@ pub fn items_create(
         let tid = "${cell_i64(row, 0u64)}"
         ModelReply { status: 201u16, body: row_to_json(row), target_id: move tid }
     } else {
-        ModelReply { status: 500u16, body: error_envelope("db_error", "insert returned no row", "Inspect dracula check.", true, request_id), target_id: "" }
+        ModelReply { status: 500u16, body: error_envelope("db_error", "insert returned no row", "Inspect transfusion check.", true, request_id), target_id: "" }
     }
 }
 

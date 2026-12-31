@@ -1,7 +1,7 @@
 /// Non-blocking std.sys.Poll HTTP/1.1 and opt-in TLS 1.3 reactors with absolute per-phase
 /// deadlines, peer-IP rate-limit keying, listener backpressure, and monotonic job ticking.
 /// Note: Blood's pkg/tls is unaudited; place behind Caddy/nginx for production TLS.
-namespace dracula
+namespace transfusion
 
 const MAX_CONNS: u64 = 64u64
 const MAX_HEAD_BYTES: u64 = 16384u64
@@ -141,7 +141,7 @@ fn queue_err(mut s: ConnSlot, status: u16, code: str, msg: str, hint: str, date:
     s.deadline_ns = now_ns + CONN_TIMEOUT_NS
 }
 
-fn process_slot_rx(mut s: ConnSlot, mut app: DraculaApp, max_body: u64, limits: http.ConnLimits, date: [u8], now_ns: u64) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+fn process_slot_rx(mut s: ConnSlot, mut app: TransfusionApp, max_body: u64, limits: http.ConnLimits, date: [u8], now_ns: u64) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     loop {
         if s.has_tx { return true }
         let head_end = match find_header_end_from(s.rx.view_of(), s.scan_from) {
@@ -222,7 +222,7 @@ fn process_slot_rx(mut s: ConnSlot, mut app: DraculaApp, max_body: u64, limits: 
     }
 }
 
-fn tick_scheduler(mut app: DraculaApp, now_ns: u64) needs { std.sys.Fs, std.sys.Clock } {
+fn tick_scheduler(mut app: TransfusionApp, now_ns: u64) needs { std.sys.Fs, std.sys.Clock } {
     if now_ns >= app.last_tick_ns && now_ns - app.last_tick_ns >= SCHEDULER_INTERVAL_NS {
         let _ = run_due_jobs(mut app.db, app.cfg.idempotency_ttl_s, false)
         let _ = app.limiter.retain_recent(now_ns)
@@ -232,7 +232,7 @@ fn tick_scheduler(mut app: DraculaApp, now_ns: u64) needs { std.sys.Fs, std.sys.
 
 /// Non-blocking std.sys.Poll server supporting up to 64 concurrent keep-alive sockets,
 /// absolute per-phase deadlines, peer-IP rate limiting, listener backpressure, and job ticking.
-pub fn serve_dracula(listener: std.os.Fd, mut app: DraculaApp, max_body: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc } fails { std.sys.IoError } {
+pub fn serve_transfusion(listener: std.os.Fd, mut app: TransfusionApp, max_body: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc } fails { std.sys.IoError } {
     let safe_max_body = if max_body > std.u32.MAX.to_u64() { std.u32.MAX.to_u64() } else { max_body }
     let limits = http.ConnLimits { max_head: MAX_HEAD_BYTES, max_headers: 64u64, max_body: safe_max_body }
     std.sys.Net.set_nonblocking(listener, true)?
@@ -446,7 +446,7 @@ fn drain_tls_open(
 
 fn process_tls_slot(
     move s: TlsConnSlot,
-    mut app: DraculaApp,
+    mut app: TransfusionApp,
     max_body: u64,
     limits: http.ConnLimits,
     date: [u8],
@@ -764,7 +764,7 @@ fn process_tls_slot(
 
 /// Non-blocking opt-in TLS 1.3 server using std.sys.Poll and Blood's pkg/tls
 /// (unaudited; recommended for local dev/testing only).
-pub fn serve_dracula_tls(listener: std.os.Fd, mut app: DraculaApp, cert_path: str, key_path: str, max_body: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc } fails { std.sys.IoError, tls.ServerConfigError } {
+pub fn serve_transfusion_tls(listener: std.os.Fd, mut app: TransfusionApp, cert_path: str, key_path: str, max_body: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc } fails { std.sys.IoError, tls.ServerConfigError } {
     let chain_pem = std.sys.Fs.read(cert_path)?
     let key_pem = std.sys.Fs.read(key_path)?
     let ident_res = try tls.ServerIdentity.from_pem(chain_pem.view_of(), key_pem.view_of(), [])

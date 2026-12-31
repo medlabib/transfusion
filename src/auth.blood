@@ -1,5 +1,5 @@
 /// Bearer API key authentication (constant-time) and public route allowlist.
-namespace dracula
+namespace transfusion
 
 pub struct AuthResult {
     pub ok: bool
@@ -12,7 +12,7 @@ pub struct AuthResult {
     pub jwt_exp: i64 = 0i64
 }
 
-pub fn check_bearer(cfg: DraculaConfig, auth_header: Option<str>) -> AuthResult {
+pub fn check_bearer(cfg: TransfusionConfig, auth_header: Option<str>) -> AuthResult {
     if !cfg.require_auth {
         return AuthResult { ok: true, actor: "dev", role: "admin", is_session: false, csrf_token: "", session_hash: "" }
     }

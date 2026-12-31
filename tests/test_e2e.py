@@ -16,12 +16,12 @@ import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-BIN = Path(os.environ.get("DRACULA_BIN", str(ROOT / "dracula")))
-API_KEY = "test-dracula-secret-key"
+BIN = Path(os.environ.get("TRANSFUSION_BIN", str(ROOT / "transfusion")))
+API_KEY = "test-transfusion-secret-key"
 
 
 def clean_env(**extra: str) -> dict[str, str]:
-    env = {k: v for k, v in os.environ.items() if not k.startswith("DRACULA_")}
+    env = {k: v for k, v in os.environ.items() if not k.startswith("TRANSFUSION_")}
     env.update(extra)
     return env
 
@@ -130,32 +130,32 @@ def test_cli_exit_codes_config_precedence_users_and_jobs():
         jl = subprocess.run([str(BIN), "jobs", "list", "--db", db], cwd=tmp, env=env, capture_output=True, text=True, check=True)
         assert "prune_idempotency" in jl.stdout and "prune_sessions" in jl.stdout
 
-        # Precedence: process env > .env (DRACULA_*) > dracula.toml > defaults.
-        (Path(tmp) / "dracula.toml").write_text('host = "127.0.0.1"\nport = "9999"\ndb_path = "toml.db"\napi_key = "toml-key"\n')
-        (Path(tmp) / ".env").write_text("DRACULA_PORT=7777\n")
+        # Precedence: process env > .env (TRANSFUSION_*) > transfusion.toml > defaults.
+        (Path(tmp) / "transfusion.toml").write_text('host = "127.0.0.1"\nport = "9999"\ndb_path = "toml.db"\napi_key = "toml-key"\n')
+        (Path(tmp) / ".env").write_text("TRANSFUSION_PORT=7777\n")
         doc_dotenv = subprocess.run([str(BIN), "doctor"], cwd=tmp, env=env, capture_output=True, text=True, check=True)
         assert "127.0.0.1:7777" in doc_dotenv.stdout
 
-        env_override = clean_env(DRACULA_HOST="127.0.0.1", DRACULA_PORT="4321", DRACULA_DB_PATH=db, DRACULA_API_KEY="env-key")
+        env_override = clean_env(TRANSFUSION_HOST="127.0.0.1", TRANSFUSION_PORT="4321", TRANSFUSION_DB_PATH=db, TRANSFUSION_API_KEY="env-key")
         doc_env = subprocess.run([str(BIN), "doctor"], cwd=tmp, env=env_override, capture_output=True, text=True, check=True)
         assert "127.0.0.1:4321" in doc_env.stdout and db in doc_env.stdout and "ports/query_spec" in doc_env.stdout
 
         # Invalid boolean, port, encryption key, or short JWT secret fails fast instead of falling back silently.
-        assert subprocess.run([str(BIN), "doctor"], cwd=tmp, env=clean_env(DRACULA_PORT="99999"), capture_output=True, text=True).returncode != 0
-        assert subprocess.run([str(BIN), "doctor"], cwd=tmp, env=clean_env(DRACULA_COOKIE_SECURE="tru"), capture_output=True, text=True).returncode != 0
-        assert subprocess.run([str(BIN), "doctor"], cwd=tmp, env=clean_env(DRACULA_ENCRYPTION_KEY="z" * 64), capture_output=True, text=True).returncode != 0
-        assert subprocess.run([str(BIN), "doctor"], cwd=tmp, env=clean_env(DRACULA_JWT_SECRET="short"), capture_output=True, text=True).returncode != 0
-        (Path(tmp) / "dracula.toml").unlink()
+        assert subprocess.run([str(BIN), "doctor"], cwd=tmp, env=clean_env(TRANSFUSION_PORT="99999"), capture_output=True, text=True).returncode != 0
+        assert subprocess.run([str(BIN), "doctor"], cwd=tmp, env=clean_env(TRANSFUSION_COOKIE_SECURE="tru"), capture_output=True, text=True).returncode != 0
+        assert subprocess.run([str(BIN), "doctor"], cwd=tmp, env=clean_env(TRANSFUSION_ENCRYPTION_KEY="z" * 64), capture_output=True, text=True).returncode != 0
+        assert subprocess.run([str(BIN), "doctor"], cwd=tmp, env=clean_env(TRANSFUSION_JWT_SECRET="short"), capture_output=True, text=True).returncode != 0
+        (Path(tmp) / "transfusion.toml").unlink()
         (Path(tmp) / ".env").unlink()
         refused = subprocess.run([str(BIN), "serve", "--port", "0", "--db", db], cwd=tmp, env=env, capture_output=True, text=True)
-        assert refused.returncode != 0 and "DRACULA_API_KEY is required" in refused.stderr
+        assert refused.returncode != 0 and "TRANSFUSION_API_KEY is required" in refused.stderr
 
 
 def test_live_http_full_batteries_admin_csrf_rbac_and_poll_concurrency():
     assert BIN.exists(), f"missing binary at {BIN}"
     with tempfile.TemporaryDirectory() as tmp:
         db = str(Path(tmp) / "live.db")
-        env = clean_env(DRACULA_API_KEY=API_KEY)
+        env = clean_env(TRANSFUSION_API_KEY=API_KEY)
         subprocess.run([str(BIN), "createsuperuser", "--db", db, "--username", "admin", "--password", "castle-pass-9", "--role", "admin"], cwd=tmp, env=env, check=True, capture_output=True)
         subprocess.run([str(BIN), "createsuperuser", "--db", db, "--username", "alice", "--password", "alice-pass-99", "--role", "user"], cwd=tmp, env=env, check=True, capture_output=True)
         proc = subprocess.Popen(
@@ -191,8 +191,8 @@ def test_live_http_full_batteries_admin_csrf_rbac_and_poll_concurrency():
             assert st == 200 and listed1["count"] == 0 and h1.get("x-cache") == "MISS"
             st, h2, listed2 = jreq(base, "GET", "/api/v1/items", headers=auth)
             assert st == 200 and listed2["count"] == 0 and h2.get("x-cache") == "HIT"
-            # Invalid X-Dracula-Dry-Run header returns 400.
-            st_bd, _, _ = jreq(base, "GET", "/api/v1/items", headers={**auth, "X-Dracula-Dry-Run": "maybe"})
+            # Invalid X-Transfusion-Dry-Run header returns 400.
+            st_bd, _, _ = jreq(base, "GET", "/api/v1/items", headers={**auth, "X-Transfusion-Dry-Run": "maybe"})
             assert st_bd == 400
 
             idem = {**auth, "Idempotency-Key": "item-1"}
@@ -250,7 +250,7 @@ def test_live_http_full_batteries_admin_csrf_rbac_and_poll_concurrency():
 
             # HTML Admin UI pages render escaped content, enforce CSRF, and accept valid form POST.
             st, _, dash_html = req(base, "GET", "/admin", opener=opener)
-            assert st == 200 and "Dracula" in dash_html and "Projects" in dash_html
+            assert st == 200 and "Transfusion" in dash_html and "Projects" in dash_html
             st, _, items_html = req(base, "GET", "/admin/items", opener=opener)
             assert st == 200 and "&lt;script&gt;xss()&lt;/script&gt;" in items_html and "<script>xss()</script>" not in items_html
             st, _, users_html = req(base, "GET", "/admin/users", opener=opener)
@@ -308,7 +308,7 @@ def test_rate_limit_persists_across_reconnects():
     assert BIN.exists(), f"missing binary at {BIN}"
     with tempfile.TemporaryDirectory() as tmp:
         db = str(Path(tmp) / "rl.db")
-        env = clean_env(DRACULA_API_KEY=API_KEY, DRACULA_RATE_LIMIT_RPM="1", DRACULA_RATE_LIMIT_BURST="2")
+        env = clean_env(TRANSFUSION_API_KEY=API_KEY, TRANSFUSION_RATE_LIMIT_RPM="1", TRANSFUSION_RATE_LIMIT_BURST="2")
         proc = subprocess.Popen(
             [str(BIN), "serve", "--host", "127.0.0.1", "--port", "0", "--db", db],
             cwd=tmp, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
@@ -345,7 +345,7 @@ def test_opt_in_tls_https():
             check=True, capture_output=True,
         )
         db = str(Path(tmp) / "tls.db")
-        env = clean_env(DRACULA_API_KEY=API_KEY)
+        env = clean_env(TRANSFUSION_API_KEY=API_KEY)
         subprocess.run([str(BIN), "createsuperuser", "--db", db, "--username", "admin", "--password", "tls-pass-123", "--role", "admin"], cwd=tmp, env=env, check=True, capture_output=True)
         proc = subprocess.Popen(
             [str(BIN), "serve", "--host", "127.0.0.1", "--port", "0", "--db", db, "--tls-cert", cert, "--tls-key", key],
@@ -362,7 +362,7 @@ def test_opt_in_tls_https():
             st, hdrs, login = jreq(base, "POST", "/api/v1/auth/login", {"username": "admin", "password": "tls-pass-123"}, ctx=ctx)
             assert st == 200 and login["csrf_token"]
             sc = hdrs.get("set-cookie", "")
-            assert "__Host-dracula_session=" in sc and "; Secure" in sc
+            assert "__Host-transfusion_session=" in sc and "; Secure" in sc
 
             # Verify POST body and oversized Content-Length rejection over TLS.
             auth = {"Authorization": f"Bearer {API_KEY}"}
@@ -397,7 +397,7 @@ def test_mcp_stdio_and_utf8_chunks():
         msgs = [
             {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
             {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "create_item", "arguments": {"title": "From stdio 🧛", "priority": 3}}},
-            {"jsonrpc": "2.0", "id": 3, "method": "resources/read", "params": {"uri": "dracula://openapi"}},
+            {"jsonrpc": "2.0", "id": 3, "method": "resources/read", "params": {"uri": "transfusion://openapi"}},
         ]
         raw = ("\n".join(json.dumps(m, ensure_ascii=False) for m in msgs) + "\n").encode("utf-8")
         proc = subprocess.Popen([str(BIN), "mcp", "--stdio", "--db", db], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=tmp, env=clean_env())
@@ -488,10 +488,10 @@ def test_v030_transfusion_libraries_and_live_redis():
     with tempfile.TemporaryDirectory() as tmp:
         db = str(Path(tmp) / "v030.db")
         env = clean_env(
-            DRACULA_API_KEY=API_KEY,
-            DRACULA_ENCRYPTION_KEY=enc_key,
-            DRACULA_JWT_SECRET=jwt_secret,
-            DRACULA_CORS_ORIGINS="https://app.example",
+            TRANSFUSION_API_KEY=API_KEY,
+            TRANSFUSION_ENCRYPTION_KEY=enc_key,
+            TRANSFUSION_JWT_SECRET=jwt_secret,
+            TRANSFUSION_CORS_ORIGINS="https://app.example",
         )
         subprocess.run([str(BIN), "createsuperuser", "--db", db, "--username", "admin", "--password", "castle-pass-9", "--role", "admin"], cwd=tmp, env=env, check=True, capture_output=True)
         subprocess.run([str(BIN), "createsuperuser", "--db", db, "--username", "alice", "--password", "alice-pass-99", "--role", "user"], cwd=tmp, env=env, check=True, capture_output=True)
@@ -534,7 +534,7 @@ def test_v030_transfusion_libraries_and_live_redis():
             assert st == 200
             jwt_user_hdr = {"Authorization": f"Bearer {tok_user['access_token']}"}
 
-            forged_none = f"{_b64url(b'{\"alg\":\"none\",\"typ\":\"JWT\"}')}.{_b64url(b'{\"sub\":\"admin\",\"role\":\"admin\",\"iss\":\"dracula\",\"aud\":\"dracula-api\",\"exp\":4102444800}')}."
+            forged_none = f"{_b64url(b'{\"alg\":\"none\",\"typ\":\"JWT\"}')}.{_b64url(b'{\"sub\":\"admin\",\"role\":\"admin\",\"iss\":\"transfusion\",\"aud\":\"transfusion-api\",\"exp\":4102444800}')}."
             assert jreq(base, "GET", "/api/v1/items", headers={"Authorization": f"Bearer {forged_none}"})[0] == 401
             parts = jwt_admin.split(".")
             tampered = f"{parts[0]}.{parts[1]}.{'A' * len(parts[2])}"
@@ -548,9 +548,9 @@ def test_v030_transfusion_libraries_and_live_redis():
             assert jreq(base, "GET", "/api/v1/items", headers=jwt_hdr)[0] == 200
             st, h_m, metrics_txt = req(base, "GET", "/metrics", headers=jwt_hdr)
             assert st == 200 and "text/plain" in h_m.get("content-type", "")
-            assert "http_requests_total{service=\"dracula\"}" in metrics_txt
-            assert "cache_lookups_total{service=\"dracula\",result=\"hit\"} 1" in metrics_txt
-            assert "cache_lookups_total{service=\"dracula\",result=\"miss\"} 1" in metrics_txt
+            assert "http_requests_total{service=\"transfusion\"}" in metrics_txt
+            assert "cache_lookups_total{service=\"transfusion\",result=\"hit\"} 1" in metrics_txt
+            assert "cache_lookups_total{service=\"transfusion\",result=\"miss\"} 1" in metrics_txt
 
             # 6. AEAD envelope encryption/decryption API (HKDF subkey, strict Content-Type/aad).
             assert jreq(base, "POST", "/api/v1/crypto/seal", {"plaintext": "nope"}, jwt_user_hdr)[0] == 403
@@ -573,9 +573,9 @@ def test_v030_transfusion_libraries_and_live_redis():
             except subprocess.TimeoutExpired:
                 proc.kill()
 
-        # 8. Live pure-Blood RESP2 server reading DRACULA_REDIS_PASSWORD from .env, with --aof persistence & AUTH throttle.
+        # 8. Live pure-Blood RESP2 server reading TRANSFUSION_REDIS_PASSWORD from .env, with --aof persistence & AUTH throttle.
         aof_file = str(Path(tmp) / "redis.aof")
-        (Path(tmp) / ".env").write_text("DRACULA_REDIS_PASSWORD=redis-pass-123\n")
+        (Path(tmp) / ".env").write_text("TRANSFUSION_REDIS_PASSWORD=redis-pass-123\n")
         r_env = clean_env()
         rproc = subprocess.Popen(
             [str(BIN), "redis-serve", "--host", "127.0.0.1", "--port", "0", "--aof", aof_file],

@@ -1,5 +1,5 @@
 /// Finite-state model check proving query_parser.blood invariants using Blood's pkg/verify.
-namespace dracula
+namespace transfusion
 
 @derive(Eq, Hash, Show, Copy)
 pub struct QsSpecState {
@@ -105,6 +105,6 @@ impl verify.Model<QsSpecState, QsSpecAction> for QsSpecModel {
 test "verify_model_proves_query_parser_invariants" {
     let model = QsSpecModel { max_filters: 3u64, max_sorts: 2u64 }
     let sp = verify.spec<QsSpecModel, QsSpecState, QsSpecAction>(model)
-    let report = sp.try_explore(.{ name: "dracula_query_parser_invariants", max_states: .Some(128u64), max_depth: .Some(16u64) })
+    let report = sp.try_explore(.{ name: "transfusion_query_parser_invariants", max_states: .Some(128u64), max_depth: .Some(16u64) })
     assert report.verdict is verify.Proof.Proved { .. }
 }

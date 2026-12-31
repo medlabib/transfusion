@@ -1,6 +1,6 @@
 /// Integration glue wiring transfusion_schema, transfusion_crypto, transfusion_security,
-/// and transfusion_obs into Dracula's HTTP, auth, and model paths.
-namespace dracula
+/// and transfusion_obs into Transfusion's HTTP, auth, and model paths.
+namespace transfusion
 
 pub fn project_schema() -> transfusion_schema.Schema {
     transfusion_schema.Schema {
@@ -44,11 +44,11 @@ pub fn schemas_catalog_json() -> str {
 }
 
 /// Derives a dedicated HKDF-SHA256 subkey for the HTTP `/api/v1/crypto/*` endpoints
-/// so they never reuse the raw master `DRACULA_ENCRYPTION_KEY` directly.
-pub fn derive_api_crypto_keyring(cfg: DraculaConfig) -> Option<transfusion_crypto.Keyring> {
+/// so they never reuse the raw master `TRANSFUSION_ENCRYPTION_KEY` directly.
+pub fn derive_api_crypto_keyring(cfg: TransfusionConfig) -> Option<transfusion_crypto.Keyring> {
     if cfg.encryption_key.len() != 64u64 { return .None }
     let master = std.enc.hex_decode_vec(cfg.encryption_key.trim()) catch { _ => return .None }
-    let sub_res = try transfusion_crypto.derive_key32(master.view_of(), "dracula.api.crypto.v1")
+    let sub_res = try transfusion_crypto.derive_key32(master.view_of(), "transfusion.api.crypto.v1")
     std.crypto.Wipe.wipe_in_place(mut master)
     let sub = match sub_res {
         .Ok(k) => k,
@@ -62,15 +62,15 @@ pub fn derive_api_crypto_keyring(cfg: DraculaConfig) -> Option<transfusion_crypt
     }
 }
 
-pub fn issue_jwt_for_user(cfg: DraculaConfig, username: str, role: str) -> Option<str> needs { std.sys.Clock, std.sys.Random } {
+pub fn issue_jwt_for_user(cfg: TransfusionConfig, username: str, role: str) -> Option<str> needs { std.sys.Clock, std.sys.Random } {
     if cfg.jwt_secret.len() < 32u64 { return .None }
     let jti = random_token_hex(16u64) catch { _ => return .None }
     let now = unix_now_s()
     let claims = transfusion_security.JwtClaims {
         sub: username.clone(),
         role: role.clone(),
-        iss: "dracula",
-        aud: "dracula-api",
+        iss: "transfusion",
+        aud: "transfusion-api",
         jti: move jti,
         iat: now,
         nbf: now,
@@ -83,7 +83,7 @@ pub fn issue_jwt_for_user(cfg: DraculaConfig, username: str, role: str) -> Optio
     }
 }
 
-pub fn check_jwt_bearer(mut db: bsqlite.Database, cfg: DraculaConfig, auth_header: Option<str>) -> Option<AuthResult> needs { std.sys.Fs, std.sys.Clock } {
+pub fn check_jwt_bearer(mut db: bsqlite.Database, cfg: TransfusionConfig, auth_header: Option<str>) -> Option<AuthResult> needs { std.sys.Fs, std.sys.Clock } {
     if cfg.jwt_secret.len() < 32u64 { return .None }
     let .Some(h) = auth_header else { return .None }
     if h.len() < 7u64 { return .None }
@@ -92,12 +92,12 @@ pub fn check_jwt_bearer(mut db: bsqlite.Database, cfg: DraculaConfig, auth_heade
     let tok = h[7u64..h.len()].trim()
     if !tok.contains(".") { return .None }
     let sb: [u8] = cfg.jwt_secret
-    let pol = transfusion_security.JwtPolicy { allowed_algs: [.Hs256], issuer: "dracula", audience: "dracula-api", leeway_s: 30i64 }
+    let pol = transfusion_security.JwtPolicy { allowed_algs: [.Hs256], issuer: "transfusion", audience: "transfusion-api", leeway_s: 30i64 }
     let now = unix_now_s()
     let claims = transfusion_security.jwt_verify_hs256(tok, sb, pol, now) catch { _ => return .None }
     if !claims.jti.is_empty() && is_jti_revoked(mut db, claims.jti) { return .None }
     let rs = db.query_params(
-        "SELECT role, is_active FROM dracula_users WHERE username = ?",
+        "SELECT role, is_active FROM transfusion_users WHERE username = ?",
         [.Text(std.bytes.of_str(claims.sub))],
     ) catch { _ => return .None }
     let .Some(row) = rs.get(0u64) else { return .None }
@@ -106,7 +106,7 @@ pub fn check_jwt_bearer(mut db: bsqlite.Database, cfg: DraculaConfig, auth_heade
     .Some(AuthResult { ok: true, actor: claims.sub, role: move live_role, is_session: false, csrf_token: "", session_hash: "", jwt_jti: claims.jti, jwt_exp: claims.exp })
 }
 
-pub fn cors_headers_for(cfg: DraculaConfig, origin_hdr: Option<str>) -> Vec<(str, str)> {
+pub fn cors_headers_for(cfg: TransfusionConfig, origin_hdr: Option<str>) -> Vec<(str, str)> {
     if cfg.cors_origins.is_empty() { return Vec.new<(str, str)>() }
     let allowed = Vec.new<str>()
     let parts = cfg.cors_origins.split(",")

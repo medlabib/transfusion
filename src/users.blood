@@ -1,5 +1,5 @@
 /// Django-style users (Argon2id password hashing), RBAC roles, and opaque DB-backed sessions.
-namespace dracula
+namespace transfusion
 
 // OWASP minimum Argon2id parameters: 19 MiB (19456 KiB), 2 iterations, 1 lane.
 const ARGON2_MEM_KIB: u32 = 19456u32
@@ -75,7 +75,7 @@ pub fn create_user(
     let pw_hash = hash_password(password) catch { _ => return .Err("password hashing failed") }
     let now = unix_now_s()
     let rs = db.returning_params(
-        "INSERT INTO dracula_users (username, password_hash, role, is_active, created_at) VALUES (?, ?, ?, 1, ?) RETURNING id",
+        "INSERT INTO transfusion_users (username, password_hash, role, is_active, created_at) VALUES (?, ?, ?, 1, ?) RETURNING id",
         [.Text(std.bytes.of_str(u)), .Text(std.bytes.of_str(pw_hash)), .Text(std.bytes.of_str(role)), .Int(now)],
     ) catch {
         bsqlite.Error.Constraint => return .Err("username already exists"),
@@ -92,11 +92,11 @@ pub fn set_user_active(mut db: bsqlite.Database, user_id: i64, active: bool) -> 
     try {
         db.transaction_immediate() { tx =>
             let ch = tx.exec_params(
-                "UPDATE dracula_users SET is_active = ? WHERE id = ?",
+                "UPDATE transfusion_users SET is_active = ? WHERE id = ?",
                 [.Int(if active { 1i64 } else { 0i64 }), .Int(user_id)],
             )?
             if !active {
-                let _ = tx.exec_params("DELETE FROM dracula_sessions WHERE user_id = ?", [.Int(user_id)])?
+                let _ = tx.exec_params("DELETE FROM transfusion_sessions WHERE user_id = ?", [.Int(user_id)])?
             }
             ch > 0i64
         }?
@@ -112,7 +112,7 @@ pub fn authenticate_user(
 ) -> Option<(i64, str, str)> needs { std.sys.Fs } {
     if password.len() > MAX_PASSWORD_BYTES { return .None }
     let rs = db.query_params(
-        "SELECT id, username, password_hash, role, is_active FROM dracula_users WHERE username = ?",
+        "SELECT id, username, password_hash, role, is_active FROM transfusion_users WHERE username = ?",
         [.Text(std.bytes.of_str(username.trim()))],
     ) catch { _ => return .None }
     let .Some(row) = rs.get(0u64) else {
@@ -143,7 +143,7 @@ pub fn create_session(
     let now = unix_now_s()
     let exp = now + ttl_s
     let _ = db.exec_params(
-        "INSERT INTO dracula_sessions (token_hash, user_id, username, role, csrf_token, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO transfusion_sessions (token_hash, user_id, username, role, csrf_token, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
         [
             .Text(std.bytes.of_str(tok_hash)),
             .Int(user_id),
@@ -162,12 +162,12 @@ pub fn lookup_session(mut db: bsqlite.Database, raw_token: str) -> Option<Sessio
     let tok_hash = body_sha256_hex(raw_token)
     let now = unix_now_s()
     let rs = db.query_params(
-        "SELECT s.user_id, u.username, u.role, s.csrf_token, s.expires_at, u.is_active FROM dracula_sessions s JOIN dracula_users u ON u.id = s.user_id WHERE s.token_hash = ?",
+        "SELECT s.user_id, u.username, u.role, s.csrf_token, s.expires_at, u.is_active FROM transfusion_sessions s JOIN transfusion_users u ON u.id = s.user_id WHERE s.token_hash = ?",
         [.Text(std.bytes.of_str(tok_hash))],
     ) catch { _ => return .None }
     let .Some(row) = rs.get(0u64) else { return .None }
     if cell_i64(row, 4u64) <= now || cell_i64(row, 5u64) == 0i64 {
-        let _ = try db.exec_params("DELETE FROM dracula_sessions WHERE token_hash = ?", [.Text(std.bytes.of_str(tok_hash))])
+        let _ = try db.exec_params("DELETE FROM transfusion_sessions WHERE token_hash = ?", [.Text(std.bytes.of_str(tok_hash))])
         return .None
     }
     .Some(SessionInfo {
@@ -180,5 +180,5 @@ pub fn lookup_session(mut db: bsqlite.Database, raw_token: str) -> Option<Sessio
 }
 
 pub fn delete_session(mut db: bsqlite.Database, token_hash: str) needs { std.sys.Fs } {
-    let _ = try db.exec_params("DELETE FROM dracula_sessions WHERE token_hash = ?", [.Text(std.bytes.of_str(token_hash))])
+    let _ = try db.exec_params("DELETE FROM transfusion_sessions WHERE token_hash = ?", [.Text(std.bytes.of_str(token_hash))])
 }

@@ -1,5 +1,5 @@
 /// Django-style declarative schema definitions, DDL generator, and fluent QuerySet ORM.
-namespace dracula
+namespace transfusion
 
 @derive(Eq, Show)
 pub enum FieldType {
@@ -352,7 +352,7 @@ pub fn items_model() -> ModelDef {
 
 pub fn users_model() -> ModelDef {
     ModelDef {
-        table: "dracula_users",
+        table: "transfusion_users",
         fields: [
             FieldDef { name: "id", kind: .Integer, primary_key: true, autoincrement: true },
             FieldDef { name: "username", kind: .Text, unique: true },
@@ -361,29 +361,29 @@ pub fn users_model() -> ModelDef {
             FieldDef { name: "is_active", kind: .Bool, default_sql: "1" },
             FieldDef { name: "created_at", kind: .Integer },
         ],
-        index_sql: ["CREATE INDEX IF NOT EXISTS idx_users_role ON dracula_users(role);"],
+        index_sql: ["CREATE INDEX IF NOT EXISTS idx_users_role ON transfusion_users(role);"],
     }
 }
 
 pub fn sessions_model() -> ModelDef {
     ModelDef {
-        table: "dracula_sessions",
+        table: "transfusion_sessions",
         fields: [
             FieldDef { name: "token_hash", kind: .Text, primary_key: true },
-            FieldDef { name: "user_id", kind: .Integer, fk_table: "dracula_users", fk_col: "id", fk_on_delete: "CASCADE" },
+            FieldDef { name: "user_id", kind: .Integer, fk_table: "transfusion_users", fk_col: "id", fk_on_delete: "CASCADE" },
             FieldDef { name: "username", kind: .Text },
             FieldDef { name: "role", kind: .Text },
             FieldDef { name: "csrf_token", kind: .Text },
             FieldDef { name: "expires_at", kind: .Integer },
             FieldDef { name: "created_at", kind: .Integer },
         ],
-        index_sql: ["CREATE INDEX IF NOT EXISTS idx_sessions_expires ON dracula_sessions(expires_at);"],
+        index_sql: ["CREATE INDEX IF NOT EXISTS idx_sessions_expires ON transfusion_sessions(expires_at);"],
     }
 }
 
 pub fn jobs_model() -> ModelDef {
     ModelDef {
-        table: "dracula_jobs",
+        table: "transfusion_jobs",
         fields: [
             FieldDef { name: "id", kind: .Integer, primary_key: true, autoincrement: true },
             FieldDef { name: "name", kind: .Text },
@@ -397,6 +397,6 @@ pub fn jobs_model() -> ModelDef {
             FieldDef { name: "created_at", kind: .Integer },
             FieldDef { name: "updated_at", kind: .Integer },
         ],
-        index_sql: ["CREATE INDEX IF NOT EXISTS idx_jobs_due ON dracula_jobs(status, next_run_at);"],
+        index_sql: ["CREATE INDEX IF NOT EXISTS idx_jobs_due ON transfusion_jobs(status, next_run_at);"],
     }
 }

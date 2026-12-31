@@ -1,7 +1,7 @@
 /// Optional PostgreSQL (sql.pg / pg) and Redis (redis) driver probing helpers.
 /// Runtime default remains embedded SQLite (bsqlite); these adapters compile-verify
 /// against Blood's official pg and redis packages and run live probes when configured.
-namespace dracula
+namespace transfusion
 
 @derive(Eq, Show)
 pub enum DatabaseKind {

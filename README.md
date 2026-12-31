@@ -1,12 +1,12 @@
-# Transfusion and Dracula
+# Transfusion
 
 [Docs](https://transfusion-docs-nsbfaundda-nw.a.run.app/docs) | [Overview site](https://transfusion-docs-nsbfaundda-nw.a.run.app) | [Architecture](docs/architecture.md) | [bloodanything](https://github.com/medlabib/bloodanything) | [Blood](https://github.com/anomalyco/blood) | [Issues](https://github.com/medlabib/transfusion/issues)
 
-Transfusion is five backend libraries written in [Blood](https://github.com/anomalyco/blood) `0.0.28`. Dracula (`0.3.0-alpha`) wires them into one executable modeled on Django: settings, migrations, an ORM, users, CSRF, an HTML admin UI, background jobs, HTTP/1.1, a pure-Blood RESP2 server, and MCP JSON-RPC 2.0 handlers.
+Transfusion (`0.3.0-alpha`) is five backend libraries and a single-binary backend framework written in [Blood](https://github.com/anomalyco/blood) `0.0.28`. It follows Django's layout: settings, migrations, an ORM, users, CSRF, an HTML admin UI, background jobs, HTTP/1.1, a pure-Blood RESP2 server, and MCP JSON-RPC 2.0 handlers.
 
 The query filter parser started in Python ([`ports/query_spec/query_spec.py`](ports/query_spec/query_spec.py)) and was ported to Blood with [medlabib/bloodanything](https://github.com/medlabib/bloodanything).
 
-> Pre-alpha status: Blood's `pkg/tls` package is unaudited and should not face the public internet. Put Caddy, nginx, or a load balancer in front for TLS. The PostgreSQL (`pg`) and external Redis (`redis`) adapters compile against Blood's packages, but runtime traffic currently uses embedded SQLite (`bsqlite`), the in-process LRU cache, or `dracula redis-serve`.
+> Pre-alpha: Transfusion is not for production use. Blood's `pkg/tls` package is unaudited; put Caddy, nginx, or a load balancer in front for TLS. The PostgreSQL (`pg`) and external Redis (`redis`) adapters compile against Blood's packages, while runtime traffic uses embedded SQLite (`bsqlite`), the in-process LRU cache, or `transfusion redis-serve`.
 
 ## Libraries
 
@@ -20,19 +20,19 @@ Each package in [`workspace.blood`](workspace.blood) builds and tests on its own
 | [`libs/transfusion_redis`](libs/transfusion_redis) | `Net`, `Clock`, `Fs` | Streaming RESP2 codec (CRLF sanitization, 4096-node cap), embedded store (strings, hashes, lists, sets, sorted sets, lazy TTL, `EX`/`PX`/`NX`/`XX`, `WRONGTYPE`, safe `i64` arithmetic, glob `KEYS`, opt-in AOF export/replay), and non-blocking `std.sys.Poll` TCP server with constant-time `AUTH`, 3-strike/20-per-10s throttling, listener disarm/re-arm, `EINTR` retries, and per-command flushing. |
 | [`libs/transfusion_obs`](libs/transfusion_obs) | `Clock`, `Stdio` | JSON logger with secret redaction (ignores colliding reserved keys), mutex-free Prometheus registry (`http_requests_total`, `http_responses_total` for `2xx`/`3xx`/`4xx`/`5xx`, `rate_limited_total`, `cache_lookups_total`, `active_connections`, latency histogram) with label escaping, and overflow-safe pagination envelopes. |
 
-## What Dracula includes
+## What the framework includes
 
-Config loading in [`src/config.blood`](src/config.blood) reads defaults, [`dracula.toml`](dracula.toml), `.env`, and `DRACULA_*` variables in this order: process env, `.env` (`DRACULA_*`), `.env` lowercase or `dracula.toml`, then defaults. `DraculaConfig` omits `Show` so secrets are not printed. Invalid ports, booleans, bad hex keys, and short JWT secrets stop startup.
+Config loading in [`src/config.blood`](src/config.blood) reads defaults, [`transfusion.toml`](transfusion.toml), `.env`, and `TRANSFUSION_*` variables in this order: process env, `.env` (`TRANSFUSION_*`), `.env` lowercase or `transfusion.toml`, then defaults. `TransfusionConfig` omits `Show` so secrets are not printed. Invalid ports, booleans, bad hex keys, and short JWT secrets stop startup.
 
-Database access lives in [`src/orm.blood`](src/orm.blood), [`src/db.blood`](src/db.blood), [`src/projects.blood`](src/projects.blood), [`src/models.blood`](src/models.blood), and [`src/db_drivers.blood`](src/db_drivers.blood). `ModelDef` generates table DDL with foreign keys (`items.project_id -> projects.id ON DELETE SET NULL`). `QuerySet` supports `filter`, `exclude`, `order_by`, `limit`, `offset`, `apply_spec`, `all`, `count`, `exists`, and `delete_all` with escaped SQL `LIKE` wildcards. Migrations are transactional up to `v4` (including `dracula_revoked_jtis`) on SQLite 3 (`bsqlite`, WAL mode, `foreign_keys=ON`, random SipHash key per connection). `probe_postgres` and `probe_redis` compile against official packages.
+Database access lives in [`src/orm.blood`](src/orm.blood), [`src/db.blood`](src/db.blood), [`src/projects.blood`](src/projects.blood), [`src/models.blood`](src/models.blood), and [`src/db_drivers.blood`](src/db_drivers.blood). `ModelDef` generates table DDL with foreign keys (`items.project_id -> projects.id ON DELETE SET NULL`). `QuerySet` supports `filter`, `exclude`, `order_by`, `limit`, `offset`, `apply_spec`, `all`, `count`, `exists`, and `delete_all` with escaped SQL `LIKE` wildcards. Migrations are transactional up to `v4` (including `transfusion_revoked_jtis`) on SQLite 3 (`bsqlite`, WAL mode, `foreign_keys=ON`, random SipHash key per connection). `probe_postgres` and `probe_redis` compile against official packages.
 
-Authentication and roles are in [`src/auth.blood`](src/auth.blood), [`src/users.blood`](src/users.blood), and [`src/transfusion_wire.blood`](src/transfusion_wire.blood). Bearer API keys compare in constant time and grant the `agent` role. User passwords use `std.crypto.argon2id` at the [OWASP minimum](https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html) (`19456 KiB`, 2 iterations, 1 lane, 32-byte tag, 1024-byte cap), running a dummy hash check on unknown or inactive accounts. Sessions store SHA-256 hashes of the raw token joined against live `dracula_users.is_active` and `role`, and deactivation revokes sessions in the same transaction. `POST /api/v1/auth/token` issues HS256 JWTs with random 16-byte `jti` values (without trimming password whitespace), verified against `dracula_revoked_jtis` and live user state; `POST /api/v1/auth/logout` revokes active `jti` values immediately. Roles are `admin` (everything including `/admin/users`), `agent` (API CRUD, audit, jobs, `/metrics`, `/api/v1/crypto/*`, MCP), and `user` (read, create, and update projects and items only).
+Authentication and roles are in [`src/auth.blood`](src/auth.blood), [`src/users.blood`](src/users.blood), and [`src/transfusion_wire.blood`](src/transfusion_wire.blood). Bearer API keys compare in constant time and grant the `agent` role. User passwords use `std.crypto.argon2id` at the [OWASP minimum](https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html) (`19456 KiB`, 2 iterations, 1 lane, 32-byte tag, 1024-byte cap), running a dummy hash check on unknown or inactive accounts. Sessions store SHA-256 hashes of the raw token joined against live `transfusion_users.is_active` and `role`, and deactivation revokes sessions in the same transaction. `POST /api/v1/auth/token` issues HS256 JWTs with random 16-byte `jti` values (without trimming password whitespace), verified against `transfusion_revoked_jtis` and live user state; `POST /api/v1/auth/logout` revokes active `jti` values immediately. Roles are `admin` (everything including `/admin/users`), `agent` (API CRUD, audit, jobs, `/metrics`, `/api/v1/crypto/*`, MCP), and `user` (read, create, and update projects and items only).
 
-CSRF, CORS, cookies, and crypto routes live in [`src/csrf.blood`](src/csrf.blood) and [`src/router_dispatch.blood`](src/router_dispatch.blood). `/admin/login` uses a double-submit cookie, unsafe cookie requests check a per-session token plus `Origin`/`Referer` against lowercase `Host`, and cookies use `HttpOnly; SameSite=Lax` (adding `__Host-` and `Secure` with TLS or `cookie_secure = true`). Auth and crypto routes require `application/json`; `/admin/*` requires `application/x-www-form-urlencoded`. `DRACULA_CORS_ORIGINS` applies to `OPTIONS` preflight and `/api/*` responses. `POST /api/v1/crypto/seal` and `/open` derive an isolated HKDF subkey (`dracula.api.crypto.v1`) from `DRACULA_ENCRYPTION_KEY`, cap `aad` (1024 bytes), `plaintext` (64 KiB), and `envelope` (128 KiB), reject non-UTF-8 output, zero plaintext buffers, and write audit rows.
+CSRF, CORS, cookies, and crypto routes live in [`src/csrf.blood`](src/csrf.blood) and [`src/router_dispatch.blood`](src/router_dispatch.blood). `/admin/login` uses a double-submit cookie, unsafe cookie requests check a per-session token plus `Origin`/`Referer` against lowercase `Host`, and cookies use `HttpOnly; SameSite=Lax` (adding `__Host-` and `Secure` with TLS or `cookie_secure = true`). Auth and crypto routes require `application/json`; `/admin/*` requires `application/x-www-form-urlencoded`. `TRANSFUSION_CORS_ORIGINS` applies to `OPTIONS` preflight and `/api/*` responses. `POST /api/v1/crypto/seal` and `/open` derive an isolated HKDF subkey (`transfusion.api.crypto.v1`) from `TRANSFUSION_ENCRYPTION_KEY`, cap `aad` (1024 bytes), `plaintext` (64 KiB), and `envelope` (128 KiB), reject non-UTF-8 output, zero plaintext buffers, and write audit rows.
 
-Observability, discovery, admin HTML, and agents share the same process. `GET /metrics` returns Prometheus text (gated to `admin` and `agent` unless `DRACULA_PUBLIC_METRICS=true`), and `DRACULA_JSON_LOGS=true` logs redacted JSON auth events to stderr. `GET /api/v1/schemas`, `/.well-known/agent.json`, and `/openapi.json` come from [`src/manifest.blood`](src/manifest.blood). [`src/admin_ui.blood`](src/admin_ui.blood) serves escaped HTML pages with `default-src 'self'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'`. [`src/mcp_rpc.blood`](src/mcp_rpc.blood) serves 11 [MCP](https://modelcontextprotocol.io/) tools over `POST /mcp` and `dracula mcp --stdio`.
+Observability, discovery, admin HTML, and agents share the same process. `GET /metrics` returns Prometheus text (gated to `admin` and `agent` unless `TRANSFUSION_PUBLIC_METRICS=true`), and `TRANSFUSION_JSON_LOGS=true` logs redacted JSON auth events to stderr. `GET /api/v1/schemas`, `/.well-known/agent.json`, and `/openapi.json` come from [`src/manifest.blood`](src/manifest.blood). [`src/admin_ui.blood`](src/admin_ui.blood) serves escaped HTML pages with `default-src 'self'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'`. [`src/mcp_rpc.blood`](src/mcp_rpc.blood) serves 11 [MCP](https://modelcontextprotocol.io/) tools over `POST /mcp` and `transfusion mcp --stdio`.
 
-Networking and jobs live in [`src/http_app.blood`](src/http_app.blood), [`libs/transfusion_redis/src/server.blood`](libs/transfusion_redis/src/server.blood), and [`src/jobs.blood`](src/jobs.blood). Both HTTP/1.1 (with opt-in TLS 1.3) and RESP2 run on `std.sys.Poll` reactors capped at 64 concurrent sockets with 15s request/handshake/write deadlines, 60s idle timeout, listener disarm/re-arm at capacity, and `EINTR` retries. Rate limiting keys on `std.os.peer_addr` before auth or body reads and fails closed with `429` on `KeyLimitReached`. Read queries use a 256-entry, 10s LRU cache. Jobs validate cron expressions via `schedule.CronSchedule`, claim atomically, and seed `prune_idempotency` and `prune_sessions` (which also cleans expired `dracula_revoked_jtis`).
+Networking and jobs live in [`src/http_app.blood`](src/http_app.blood), [`libs/transfusion_redis/src/server.blood`](libs/transfusion_redis/src/server.blood), and [`src/jobs.blood`](src/jobs.blood). Both HTTP/1.1 (with opt-in TLS 1.3) and RESP2 run on `std.sys.Poll` reactors capped at 64 concurrent sockets with 15s request/handshake/write deadlines, 60s idle timeout, listener disarm/re-arm at capacity, and `EINTR` retries. Rate limiting keys on `std.os.peer_addr` before auth or body reads and fails closed with `429` on `KeyLimitReached`. Read queries use a 256-entry, 10s LRU cache. Jobs validate cron expressions via `schedule.CronSchedule`, claim atomically, and seed `prune_idempotency` and `prune_sessions` (which also cleans expired `transfusion_revoked_jtis`).
 
 ## Build and run
 
@@ -40,44 +40,44 @@ Building requires Blood `0.0.28` and Clang 16+. [`package.blood`](package.blood)
 
 ```sh
 blood pkg lock
-blood build --release -o dracula
+blood build --release -o transfusion
 ```
 
 Migrate the database, add an admin account, and start the HTTP server:
 
 ```sh
-export DRACULA_API_KEY="dev-secret"
-export DRACULA_JWT_SECRET="$(openssl rand -hex 24)"
-export DRACULA_ENCRYPTION_KEY="$(openssl rand -hex 32)"
-./dracula migrate
-./dracula createsuperuser --username admin --password "change-me-123" --role admin
-./dracula serve --host 127.0.0.1 --port 8000
+export TRANSFUSION_API_KEY="dev-secret"
+export TRANSFUSION_JWT_SECRET="$(openssl rand -hex 24)"
+export TRANSFUSION_ENCRYPTION_KEY="$(openssl rand -hex 32)"
+./transfusion migrate
+./transfusion createsuperuser --username admin --password "change-me-123" --role admin
+./transfusion serve --host 127.0.0.1 --port 8000
 ```
 
-Omitting `--password` makes `createsuperuser` read `DRACULA_ADMIN_PASSWORD` instead, which avoids putting the password in process listings.
+Omitting `--password` makes `createsuperuser` read `TRANSFUSION_ADMIN_PASSWORD` instead, which avoids putting the password in process listings.
 
 Run the embedded RESP2 server (with optional disk AOF snapshot persistence):
 
 ```sh
-export DRACULA_REDIS_PASSWORD="change-me-redis"
-./dracula redis-serve --host 127.0.0.1 --port 6379 --aof redis.aof
+export TRANSFUSION_REDIS_PASSWORD="change-me-redis"
+./transfusion redis-serve --host 127.0.0.1 --port 6379 --aof redis.aof
 ```
 
 CLI commands:
 
 ```text
-dracula serve [--host H] [--port P] [--db PATH] [--dev] [--tls-cert CERT --tls-key KEY]
-dracula redis-serve [--host H] [--port P] [--aof PATH]
-dracula migrate [--db PATH]
-dracula check [--db PATH]
-dracula createsuperuser --username U [--password P] [--role admin|user|agent] [--db PATH]
-dracula jobs list|run [--db PATH]
-dracula routes
-dracula mcp --stdio [--db PATH]
-dracula doctor
+transfusion serve [--host H] [--port P] [--db PATH] [--dev] [--tls-cert CERT --tls-key KEY]
+transfusion redis-serve [--host H] [--port P] [--aof PATH]
+transfusion migrate [--db PATH]
+transfusion check [--db PATH]
+transfusion createsuperuser --username U [--password P] [--role admin|user|agent] [--db PATH]
+transfusion jobs list|run [--db PATH]
+transfusion routes
+transfusion mcp --stdio [--db PATH]
+transfusion doctor
 ```
 
-`redis-serve` defaults to `DRACULA_REDIS_PORT` (`6379`), binds explicit `--port` values directly, and refuses non-loopback binds without `DRACULA_REDIS_PASSWORD`. Bad flags, unknown commands, and config errors exit with status `1`.
+`redis-serve` defaults to `TRANSFUSION_REDIS_PORT` (`6379`), binds explicit `--port` values directly, and refuses non-loopback binds without `TRANSFUSION_REDIS_PASSWORD`. Bad flags, unknown commands, and config errors exit with status `1`.
 
 ## Quick requests
 
@@ -92,31 +92,31 @@ TOKEN=$(curl -s -X POST http://127.0.0.1:8000/api/v1/auth/token \
   -d '{"username":"admin","password":"change-me-123"}' | jq -r .access_token)
 curl -s http://127.0.0.1:8000/metrics -H "Authorization: Bearer $TOKEN"
 
-# Seal and open an AEAD envelope (HKDF subkey dracula.api.crypto.v1)
+# Seal and open an AEAD envelope (HKDF subkey transfusion.api.crypto.v1)
 ENV=$(curl -s -X POST http://127.0.0.1:8000/api/v1/crypto/seal \
-  -H "Authorization: Bearer $DRACULA_API_KEY" \
+  -H "Authorization: Bearer $TRANSFUSION_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{"plaintext":"secret note","aad":"item:1"}' | jq -r .envelope)
 curl -s -X POST http://127.0.0.1:8000/api/v1/crypto/open \
-  -H "Authorization: Bearer $DRACULA_API_KEY" \
+  -H "Authorization: Bearer $TRANSFUSION_API_KEY" \
   -H "Content-Type: application/json" \
   -d "{\"envelope\":\"$ENV\",\"aad\":\"item:1\"}" | jq .
 
 # Create a project and an idempotent item
 curl -s -X POST http://127.0.0.1:8000/api/v1/projects \
-  -H "Authorization: Bearer $DRACULA_API_KEY" \
+  -H "Authorization: Bearer $TRANSFUSION_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{"name":"Castle","slug":"castle","description":"HQ"}' | jq .
 
 curl -s -X POST http://127.0.0.1:8000/api/v1/items \
-  -H "Authorization: Bearer $DRACULA_API_KEY" \
+  -H "Authorization: Bearer $TRANSFUSION_API_KEY" \
   -H "Idempotency-Key: task-001" \
   -H "Content-Type: application/json" \
   -d '{"title":"Check backups","status":"open","priority":4,"project_id":1}' | jq .
 
 # MCP over HTTP (11 tools)
 curl -s -X POST http://127.0.0.1:8000/mcp \
-  -H "Authorization: Bearer $DRACULA_API_KEY" \
+  -H "Authorization: Bearer $TRANSFUSION_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | jq .
 ```
@@ -127,20 +127,20 @@ The HTML admin UI is at `http://127.0.0.1:8000/admin/login`.
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `DRACULA_HOST` / `DRACULA_PORT` | `127.0.0.1` / `8000` | HTTP bind address. |
-| `DRACULA_REDIS_PORT` | `6379` | Default `redis-serve` port (overridden by `--port`). |
-| `DRACULA_REDIS_AOF_PATH` | `""` | Optional AOF snapshot file for `redis-serve` (overridden by `--aof`). |
-| `DRACULA_DB_PATH` / `DRACULA_DATABASE_URL` | `dracula.db` / `""` | SQLite path (PostgreSQL URLs warn and fall back to SQLite). |
-| `DRACULA_REDIS_URL` / `DRACULA_REDIS_PASSWORD` | `""` / `""` | External Redis URL (compile-verified) and `redis-serve` `AUTH` password. |
-| `DRACULA_API_KEY` | `""` | Required when `require_auth=true`; grants `agent` role via Bearer token. |
-| `DRACULA_JWT_SECRET` | `""` | Optional `>= 32` byte secret for HS256 JWTs. |
-| `DRACULA_ENCRYPTION_KEY` | `""` | Optional 64-hex-char (32-byte) key for `/api/v1/crypto/seal\|open`. |
-| `DRACULA_CORS_ORIGINS` | `""` | Comma-separated allowed origins (credentials enabled for exact matches). |
-| `DRACULA_PUBLIC_METRICS` | `false` | Expose `GET /metrics` without `admin` or `agent` auth. |
-| `DRACULA_JSON_LOGS` | `false` | Emit redacted JSON auth events on stderr. |
-| `DRACULA_COOKIE_SECURE` | `false` | Set `__Host-` and `Secure` cookies (auto-enabled with TLS). |
-| `DRACULA_RATE_LIMIT_RPM` / `DRACULA_RATE_LIMIT_BURST` | `600` / `120` | Per-peer-IP token bucket limits. |
-| `DRACULA_SESSION_TTL_S` / `DRACULA_IDEMPOTENCY_TTL_S` | `86400` / `86400` | Session/JWT and idempotency key TTLs in seconds (`60..2592000`). |
+| `TRANSFUSION_HOST` / `TRANSFUSION_PORT` | `127.0.0.1` / `8000` | HTTP bind address. |
+| `TRANSFUSION_REDIS_PORT` | `6379` | Default `redis-serve` port (overridden by `--port`). |
+| `TRANSFUSION_REDIS_AOF_PATH` | `""` | Optional AOF snapshot file for `redis-serve` (overridden by `--aof`). |
+| `TRANSFUSION_DB_PATH` / `TRANSFUSION_DATABASE_URL` | `transfusion.db` / `""` | SQLite path (PostgreSQL URLs warn and fall back to SQLite). |
+| `TRANSFUSION_REDIS_URL` / `TRANSFUSION_REDIS_PASSWORD` | `""` / `""` | External Redis URL (compile-verified) and `redis-serve` `AUTH` password. |
+| `TRANSFUSION_API_KEY` | `""` | Required when `require_auth=true`; grants `agent` role via Bearer token. |
+| `TRANSFUSION_JWT_SECRET` | `""` | Optional `>= 32` byte secret for HS256 JWTs. |
+| `TRANSFUSION_ENCRYPTION_KEY` | `""` | Optional 64-hex-char (32-byte) key for `/api/v1/crypto/seal\|open`. |
+| `TRANSFUSION_CORS_ORIGINS` | `""` | Comma-separated allowed origins (credentials enabled for exact matches). |
+| `TRANSFUSION_PUBLIC_METRICS` | `false` | Expose `GET /metrics` without `admin` or `agent` auth. |
+| `TRANSFUSION_JSON_LOGS` | `false` | Emit redacted JSON auth events on stderr. |
+| `TRANSFUSION_COOKIE_SECURE` | `false` | Set `__Host-` and `Secure` cookies (auto-enabled with TLS). |
+| `TRANSFUSION_RATE_LIMIT_RPM` / `TRANSFUSION_RATE_LIMIT_BURST` | `600` / `120` | Per-peer-IP token bucket limits. |
+| `TRANSFUSION_SESSION_TTL_S` / `TRANSFUSION_IDEMPOTENCY_TTL_S` | `86400` / `86400` | Session/JWT and idempotency key TTLs in seconds (`60..2592000`). |
 
 ## Query parser port
 
@@ -160,14 +160,14 @@ blood test
 python3 -m pytest -q ports/query_spec/test_query_spec.py tests/test_e2e.py
 ```
 
-Latest workspace run on Linux `x86_64` with Blood `0.0.28`: `blood pkg lock` verified 14 dependencies, `blood check --all-errors` returned `ok: check`, `blood test` passed `9/9` (0 failed, 0 skipped, 0 refused), and `pytest` passed `13` tests in `2.56s`. End-to-end tests cover live `dracula redis-serve` with `.env` `AUTH`, 3-strike disconnects, `--aof` replay across restart, CRLF injection, `WRONGTYPE`, overflow guards, JWT `alg:none` rejection and revocation, HKDF `/api/v1/crypto/*`, CORS on `OPTIONS` and `GET`, `/metrics`, `/api/v1/schemas`, TLS 1.3, Admin UI, CSRF, RBAC, rate limits, and MCP stdio/HTTP.
+Latest workspace run on Linux `x86_64` with Blood `0.0.28`: `blood pkg lock` verified 14 dependencies, `blood check --all-errors` returned `ok: check`, `blood test` passed `9/9` (0 failed, 0 skipped, 0 refused), and `pytest` passed `13` tests in `8.90s`. End-to-end tests cover live `transfusion redis-serve` with `.env` `AUTH`, 3-strike disconnects, `--aof` replay across restart, CRLF injection, `WRONGTYPE`, overflow guards, JWT `alg:none` rejection and revocation, HKDF `/api/v1/crypto/*`, CORS on `OPTIONS` and `GET`, `/metrics`, `/api/v1/schemas`, TLS 1.3, Admin UI, CSRF, RBAC, rate limits, and MCP stdio/HTTP.
 
-Loopback benchmarks ran on the unstripped `0.3.0-alpha` release binary with the rate limit raised (200 keep-alive requests for `/health` and cached `HIT`, 100 for uncached `dry_run=1` `MISS`, 15 cold runs for `dracula routes`). Binary size reflects commit `c628f9e`; latency and RSS were recorded just before raising Argon2id to `19456 KiB` and adding `--aof`.
+Loopback benchmarks ran on the unstripped `0.3.0-alpha` release binary with the rate limit raised (200 keep-alive requests for `/health` and cached `HIT`, 100 for uncached `dry_run=1` `MISS`, 15 cold runs for `transfusion routes`). Latency and RSS were recorded prior to the `19456 KiB` Argon2id, `--aof`, and rename patches.
 
 | Metric | Result |
 | --- | ---: |
-| Binary size (`dracula`, unstripped) | `7.35 MiB` (`7,702,944` bytes) |
-| Cold CLI startup (`dracula routes`, p50 / p95) | `3.19 ms` / `5.59 ms` |
+| Binary size (`transfusion`, unstripped) | `7.34 MiB` (`7,698,848` bytes) |
+| Cold CLI startup (`transfusion routes`, p50 / p95) | `3.19 ms` / `5.59 ms` |
 | `GET /health` keep-alive (p50 / p95) | `301.1 µs` / `605.4 µs` |
 | `GET /api/v1/items?limit=10` `X-Cache: HIT` (p50 / p95) | `247.9 µs` / `352.2 µs` |
 | `GET /api/v1/items?limit=10&dry_run=1` `X-Cache: MISS` (p50 / p95) | `281.3 µs` / `570.7 µs` |
@@ -177,7 +177,7 @@ Loopback benchmarks ran on the unstripped `0.3.0-alpha` release binary with the 
 
 Runtime persistence uses SQLite (`bsqlite`) and in-process LRU caching. The `pg` and external `redis` adapters in [`src/db_drivers.blood`](src/db_drivers.blood) only compile-check because no live PostgreSQL or upstream Redis server is present in the test environment.
 
-`dracula redis-serve` stores UTF-8 bulk strings only. Enabling `--aof` rewrites a bounded snapshot file on mutation, which works for small embedded datasets rather than heavy write logs.
+`transfusion redis-serve` stores UTF-8 bulk strings only. Enabling `--aof` rewrites a bounded snapshot file on mutation, which works for small embedded datasets rather than heavy write logs.
 
 Blood's `pkg/tls` is unaudited. TLS handles one HTTP request per connection (`Connection: close`), and OpenSSL leaf certificates must set `basicConstraints=CA:FALSE`.
 

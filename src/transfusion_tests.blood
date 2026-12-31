@@ -1,8 +1,8 @@
-/// Unit and MemFs integration tests for Dracula v0.3.0-alpha batteries.
-namespace dracula
+/// Unit and MemFs integration tests for Transfusion v0.3.0-alpha batteries.
+namespace transfusion
 
-fn test_cfg(api_key: str, require_auth: bool) -> DraculaConfig {
-    DraculaConfig {
+fn test_cfg(api_key: str, require_auth: bool) -> TransfusionConfig {
+    TransfusionConfig {
         host: "127.0.0.1",
         port: 8000u16,
         db_path: "/db",
@@ -45,7 +45,7 @@ test "auth, csrf, cookies, origin, and form parsing" {
     assert is_public_path("/api/v1/auth/login")
     assert !is_public_path("/admin")
 
-    assert cookie_value(.Some("a=1; dracula_session=tok123; b=2"), SESSION_COOKIE) is .Some(v) && v == "tok123"
+    assert cookie_value(.Some("a=1; transfusion_session=tok123; b=2"), SESSION_COOKIE) is .Some(v) && v == "tok123"
     assert cookie_value(.Some("other=1"), SESSION_COOKIE) is .None
     let form = parse_form_urlencoded("name=Hello+World&slug=my%2Dproj&csrf_token=abc123")
     assert (form.lookup("name") ?? "") == "Hello World"
@@ -60,9 +60,9 @@ test "auth, csrf, cookies, origin, and form parsing" {
     assert !verify_csrf("tok-abc", .Some("tok-abc"), .None, .Some("127.0.0.1:8000"), .Some("null"), .None)
     assert !verify_csrf("tok-abc", .Some("tok-abc"), .None, .None, .None, .None)
     assert !verify_csrf("", .Some(""), .None, .None, .None, .None)
-    assert make_session_cookie("abc", 60i64, true).starts_with("__Host-dracula_session=")
-    assert make_csrf_cookie("abc", 60i64, true).starts_with("__Host-dracula_csrf=")
-    assert clear_csrf_cookie(false).starts_with("dracula_csrf=;")
+    assert make_session_cookie("abc", 60i64, true).starts_with("__Host-transfusion_session=")
+    assert make_csrf_cookie("abc", 60i64, true).starts_with("__Host-transfusion_csrf=")
+    assert clear_csrf_cookie(false).starts_with("transfusion_csrf=;")
 }
 
 test "parse_ipv4 and driver detection" {
@@ -76,7 +76,7 @@ test "parse_ipv4 and driver detection" {
 
 test "ORM DDL, QuerySet, migrations v4, Argon2id users, sessions, jobs, TTL prune, Admin XSS escape, and MCP on MemFs" {
     provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
-        let db = bsqlite.Database.open_writer("/dracula_v2_test.db", "")?
+        let db = bsqlite.Database.open_writer("/transfusion_v2_test.db", "")?
         defer bsqlite.Database.close(move db)
         let _ = db.exec("PRAGMA foreign_keys=ON;")?
 
@@ -117,7 +117,7 @@ test "ORM DDL, QuerySet, migrations v4, Argon2id users, sessions, jobs, TTL prun
         assert hit is .Some(h) && !h.mismatch
         let miss = lookup_idempotency(mut db, "idem-1", "POST", "/api/v1/items", body_sha256_hex("body-b"), 3600i64)?
         assert miss is .Some(m) && m.mismatch
-        let _ = db.exec("INSERT INTO dracula_idempotency (key, method, path, body_hash, status, body, created_at) VALUES ('stale-lk', 'POST', '/x', 'h', 200, '{}', 1)")?
+        let _ = db.exec("INSERT INTO transfusion_idempotency (key, method, path, body_hash, status, body, created_at) VALUES ('stale-lk', 'POST', '/x', 'h', 200, '{}', 1)")?
         assert (lookup_idempotency(mut db, "stale-lk", "POST", "/x", "h", 60i64)?) is .None
 
         // Argon2id users, authentication, and SHA-256 hashed DB sessions.
@@ -145,7 +145,7 @@ test "ORM DDL, QuerySet, migrations v4, Argon2id users, sessions, jobs, TTL prun
         assert bad_cron.status == 400u16
         let j1 = enqueue_job(mut db, "{\"name\":\"noop\",\"cron_expr\":\"\"}", "req_j1")
         assert j1.status == 201u16
-        let _ = db.exec("INSERT INTO dracula_idempotency (key, method, path, body_hash, status, body, created_at) VALUES ('old-key', 'POST', '/x', 'h', 200, '{}', 1)")?
+        let _ = db.exec("INSERT INTO transfusion_idempotency (key, method, path, body_hash, status, body, created_at) VALUES ('old-key', 'POST', '/x', 'h', 200, '{}', 1)")?
         let sum = run_due_jobs(mut db, 60i64, true)
         assert sum.executed >= 3u64 && sum.pruned_idempotency == 1i64
 

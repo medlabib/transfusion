@@ -1,5 +1,5 @@
 /// Agent-first JSON helpers, structured error envelopes, and hardened HTTP response writers.
-namespace dracula
+namespace transfusion
 
 pub const VERSION: str = "0.3.0-alpha"
 
@@ -62,7 +62,7 @@ pub fn write_full_response(
         let _ = http.push_header(mut tx, r, "Content-Type", content_type)
     }
     let _ = http.push_header(mut tx, r, "X-Request-Id", request_id)
-    let _ = http.push_header(mut tx, r, "X-Dracula-Version", VERSION)
+    let _ = http.push_header(mut tx, r, "X-Transfusion-Version", VERSION)
     push_security_headers(mut tx, r)
     for i: u64 in 0..extra_headers.len() {
         let _ = http.push_header(mut tx, r, extra_headers[i].0, extra_headers[i].1)

@@ -2,7 +2,9 @@
 
 [README](../README.md) | [Live docs](https://transfusion-docs-nsbfaundda-nw.a.run.app/docs) | [bloodanything](https://github.com/medlabib/bloodanything) | [Blood](https://github.com/anomalyco/blood)
 
-Transfusion is a Blood workspace ([`workspace.blood`](../workspace.blood): `members = [".", "libs/*"]`) with five backend libraries and the Dracula binary. Runtime state is linearly owned by `DraculaApp` (`db`, `cfg`, `seq`, `limiter`, `query_cache`, `metrics`, `last_tick_ns`) with no global mutable singletons and no mutexes.
+> Pre-alpha: Transfusion is not for production use.
+
+Transfusion is a Blood workspace ([`workspace.blood`](../workspace.blood): `members = [".", "libs/*"]`) with five backend libraries and the `transfusion` server binary. Runtime state is linearly owned by `TransfusionApp` (`db`, `cfg`, `seq`, `limiter`, `query_cache`, `metrics`, `last_tick_ns`) with no global mutable singletons and no mutexes.
 
 ```mermaid
 flowchart LR
@@ -32,17 +34,17 @@ flowchart LR
 | [`transfusion_redis`](../libs/transfusion_redis) | [`resp.blood`](../libs/transfusion_redis/src/resp.blood), [`store.blood`](../libs/transfusion_redis/src/store.blood), [`server.blood`](../libs/transfusion_redis/src/server.blood), [`redis_tests.blood`](../libs/transfusion_redis/src/redis_tests.blood) | Streaming RESP2 parser with depth (`8`), array (`1024`), bulk (`1 MiB`), and total node (`4096`) caps plus CRLF sanitization on encode. Store enforces `WRONGTYPE`, safe `i64` arithmetic on `EXPIRE`/`SET EX`/`PX`/`INCR*`, caps, single-allocation `LPUSH`, and `MSET` pre-check. `serve_redis_with_aof` runs on `std.sys.Poll` with constant-time `AUTH`, 3-strike per-connection disconnect and 20/10s global throttling, startup AOF replay and snapshot rewrite (`Fs.write`), listener disarm/re-arm at 64 conns, `EINTR` retries, 15s command deadline, and per-command flushing. |
 | [`transfusion_obs`](../libs/transfusion_obs) | [`obs.blood`](../libs/transfusion_obs/src/obs.blood), [`obs_tests.blood`](../libs/transfusion_obs/src/obs_tests.blood) | Redacted JSON log formatter (skips colliding reserved keys), mutex-free Prometheus registry (`2xx`/`3xx`/`4xx`/`5xx`, `# HELP`/`# TYPE`, label escaping), and overflow-safe pagination envelope. |
 
-### Dracula framework
+### Framework core
 
 | File | Responsibility |
 | --- | --- |
 | [`src/main.blood`](../src/main.blood) | CLI (`serve`, `redis-serve`, `migrate`, `check`, `createsuperuser`, `jobs list\|run`, `routes`, `mcp --stdio`, `doctor`), config warnings, explicit `--port` and `--aof` on `redis-serve` (with non-loopback password check), TLS error reporting, and UTF-8 stdio loop (1 MiB cap). |
-| [`src/config.blood`](../src/config.blood) | Loads defaults, [`dracula.toml`](../dracula.toml), `.env`, and `DRACULA_*` env vars (including `REDIS_PASSWORD`, `REDIS_PORT`, `REDIS_AOF_PATH`). Rejects invalid ports, booleans, non-hex/wrong-length `ENCRYPTION_KEY`, and short `JWT_SECRET`. `DraculaConfig` omits `Show`. |
-| [`src/transfusion_wire.blood`](../src/transfusion_wire.blood) | Integration glue: aligned `Project`/`Item`/`Login` schemas (`trim: false` on password), HKDF subkey (`dracula.api.crypto.v1`) for `/api/v1/crypto/*`, HS256 JWT issuance (random 16-byte `jti`) and checks against `dracula_revoked_jtis` and live `dracula_users`, and CORS headers. |
+| [`src/config.blood`](../src/config.blood) | Loads defaults, [`transfusion.toml`](../transfusion.toml), `.env`, and `TRANSFUSION_*` env vars (including `REDIS_PASSWORD`, `REDIS_PORT`, `REDIS_AOF_PATH`). Rejects invalid ports, booleans, non-hex/wrong-length `ENCRYPTION_KEY`, and short `JWT_SECRET`. `TransfusionConfig` omits `Show`. |
+| [`src/transfusion_wire.blood`](../src/transfusion_wire.blood) | Integration glue: aligned `Project`/`Item`/`Login` schemas (`trim: false` on password), HKDF subkey (`transfusion.api.crypto.v1`) for `/api/v1/crypto/*`, HS256 JWT issuance (random 16-byte `jti`) and checks against `transfusion_revoked_jtis` and live `transfusion_users`, and CORS headers. |
 | [`src/orm.blood`](../src/orm.blood) | `ModelDef` DDL generator and parameterized `QuerySet` with escaped `LIKE` patterns. |
 | [`src/db.blood`](../src/db.blood) | `bsqlite` open (WAL, `foreign_keys=ON`, random `SipKey`), transactional `v1..v4` migrations (`004_revoked_jtis`), audit log, idempotency store, session/JTI pruning, `revoke_jti`, and `is_jti_revoked`. |
 | [`src/db_drivers.blood`](../src/db_drivers.blood) | URL scheme detection and compile-verified `probe_postgres` / `probe_redis` adapters. |
-| [`src/users.blood`](../src/users.blood) | Argon2id hashing (`19456 KiB` OWASP minimum, 2 iters, 1 lane, 1024-byte cap), dummy hash verification, transactional `set_user_active`, and SHA-256-hashed sessions joined against live `dracula_users`. |
+| [`src/users.blood`](../src/users.blood) | Argon2id hashing (`19456 KiB` OWASP minimum, 2 iters, 1 lane, 1024-byte cap), dummy hash verification, transactional `set_user_active`, and SHA-256-hashed sessions joined against live `transfusion_users`. |
 | [`src/auth.blood`](../src/auth.blood) | `AuthResult` (`jwt_jti`/`jwt_exp`), constant-time Bearer API key check, public route allowlist. |
 | [`src/csrf.blood`](../src/csrf.blood) | CSPRNG hex tokens, cookie parser, form decoder, `Origin`/`Referer` vs lowercase `Host`, `__Host-` + `Secure` cookies, logout clearing. |
 | [`src/errors.blood`](../src/errors.blood) | Error envelope (`code`, `message`, `hint`, `retryable`, `request_id`), JSON quoting, response writers, and security headers (CSP, `nosniff`, `DENY`, `same-origin`). |
@@ -54,13 +56,13 @@ flowchart LR
 | [`src/mcp_rpc.blood`](../src/mcp_rpc.blood) | Stateless JSON-RPC 2.0 dispatcher (11 tools, 3 resources) with RBAC and mutation-only cache invalidation. |
 | [`src/manifest.blood`](../src/manifest.blood) | `/.well-known/agent.json`, OpenAPI 3.1, and CLI route table. |
 | [`src/query_parser.blood`](../src/query_parser.blood), [`src/query_verify_tests.blood`](../src/query_verify_tests.blood) | Byte-for-byte [bloodanything](https://github.com/medlabib/bloodanything) port of [`ports/query_spec/query_spec.py`](../ports/query_spec/query_spec.py) and finite-state `verify.spec` check. |
-| [`src/dracula_tests.blood`](../src/dracula_tests.blood) | Unit and `MemFs` integration tests (migrations `v4`, ORM, Argon2id, sessions, CSRF, jobs, XSS escaping, MCP RBAC). |
+| [`src/transfusion_tests.blood`](../src/transfusion_tests.blood) | Unit and `MemFs` integration tests (migrations `v4`, ORM, Argon2id, sessions, CSRF, jobs, XSS escaping, MCP RBAC). |
 
 ## Design notes
 
-Blood's `http.Handler.handle` omits `needs { std.sys.Fs, std.sys.Clock }`. Calling `http.parse_head` and `http.begin_response` directly inside `std.sys.Poll` keeps effects explicit and lets `DraculaApp` own `bsqlite.Database` linearly without locks.
+Blood's `http.Handler.handle` omits `needs { std.sys.Fs, std.sys.Clock }`. Calling `http.parse_head` and `http.begin_response` directly inside `std.sys.Poll` keeps effects explicit and lets `TransfusionApp` own `bsqlite.Database` linearly without locks.
 
-`std.sys.Net.accept_nonblocking` returns only `std.os.Fd`, so Dracula declares `ffi: Ffi {}` with zero custom C symbols to call `std.os.peer_addr(fd)` (`needs { std.os.Libc }`) for peer-IP rate-limit keying.
+`std.sys.Net.accept_nonblocking` returns only `std.os.Fd`, so Transfusion declares `ffi: Ffi {}` with zero custom C symbols to call `std.os.peer_addr(fd)` (`needs { std.os.Libc }`) for peer-IP rate-limit keying.
 
 [`ports/query_spec/query_spec.py`](../ports/query_spec/query_spec.py) was ported with [medlabib/bloodanything](https://github.com/medlabib/bloodanything) and passed `record` (28 cases), `gate --release --verify` (`verify.spec status = proved`), `fuzz --iterations 200 --shrink` (`0` divergences), and `bench` (`8.0 µs` to `1.0 µs`, `8.00x`). [`tests/test_e2e.py`](../tests/test_e2e.py) checks SHA-256 equality with [`src/query_parser.blood`](../src/query_parser.blood).
 
@@ -68,6 +70,6 @@ Blood's `http.Handler.handle` omits `needs { std.sys.Fs, std.sys.Clock }`. Calli
 
 The `v0.2.0-alpha` audit returned `CHANGES_REQUIRED` (7 high, 12 medium, 12 low). Fixes covered peer-IP rate limiting, slowloris deadlines, non-blocking TLS 1.3, `.env` precedence, strict booleans, CSRF/`Origin`/`__Host-` cookies, joined session lookup, transactional deactivation, dummy Argon2id check, atomic job claiming, CSP, and `.gitignore`.
 
-The `v0.3.0-alpha` audit returned `CHANGES_REQUIRED` (8 high, 14 medium, plus low items). Fixes before publishing added `dracula_revoked_jtis` (migration `v4`), logout revocation, live user status/role checks in `check_jwt_bearer`, HKDF subkey derivation for `/api/v1/crypto/*` with strict JSON/`aad`/UTF-8 checks and audit rows, per-key AEAD `alg` pinning with header-bound AAD, buffer wiping on error and return paths, fail-closed `open_field`, domain-separated `blind_index`, and `trim: false` on login passwords. In `transfusion_security`, strict JWT claim parsing, overflow-safe `exp`/`nbf`/`iat`, bounded TOTP skew, `verify_totp_step`, percent-encoded `otpauth_uri`, 80-bit recovery codes, empty-secret/duplicate-`t=` webhook checks, multi-`v1` webhook verification, stricter CORS rules spliced onto `/api/*`, and a unified secret redaction list landed together. `transfusion_schema` gained `forbid_extra` and tighter slug/email/URL checks; `transfusion_redis` gained CRLF sanitization, node caps, `WRONGTYPE`, safe `i64` arithmetic, single-alloc `LPUSH`, `MSET` pre-checks, `FLUSHDB`/`PERSIST` AOF handling, disarm/re-arm, `EINTR` retries, 15s command deadlines, per-command flushing, and `DRACULA_REDIS_PASSWORD` loading; `transfusion_obs` and `http_app.blood` gained Prometheus label escaping, `3xx` counters, `# HELP`/`# TYPE`, overflow-safe `page_envelope`, `EINTR` retries, startup validation for `ENCRYPTION_KEY`/`JWT_SECRET`, `GET`-only `public_metrics`, and removal of `Show` from `DraculaConfig`.
+The `v0.3.0-alpha` audit returned `CHANGES_REQUIRED` (8 high, 14 medium, plus low items). Fixes before publishing added `transfusion_revoked_jtis` (migration `v4`), logout revocation, live user status/role checks in `check_jwt_bearer`, HKDF subkey derivation for `/api/v1/crypto/*` with strict JSON/`aad`/UTF-8 checks and audit rows, per-key AEAD `alg` pinning with header-bound AAD, buffer wiping on error and return paths, fail-closed `open_field`, domain-separated `blind_index`, and `trim: false` on login passwords. In `transfusion_security`, strict JWT claim parsing, overflow-safe `exp`/`nbf`/`iat`, bounded TOTP skew, `verify_totp_step`, percent-encoded `otpauth_uri`, 80-bit recovery codes, empty-secret/duplicate-`t=` webhook checks, multi-`v1` webhook verification, stricter CORS rules spliced onto `/api/*`, and a unified secret redaction list landed together. `transfusion_schema` gained `forbid_extra` and tighter slug/email/URL checks; `transfusion_redis` gained CRLF sanitization, node caps, `WRONGTYPE`, safe `i64` arithmetic, single-alloc `LPUSH`, `MSET` pre-checks, `FLUSHDB`/`PERSIST` AOF handling, disarm/re-arm, `EINTR` retries, 15s command deadlines, per-command flushing, and `TRANSFUSION_REDIS_PASSWORD` loading; `transfusion_obs` and `http_app.blood` gained Prometheus label escaping, `3xx` counters, `# HELP`/`# TYPE`, overflow-safe `page_envelope`, `EINTR` retries, startup validation for `ENCRYPTION_KEY`/`JWT_SECRET`, `GET`-only `public_metrics`, and removal of `Show` from `TransfusionConfig`.
 
 Deferred items are listed under **Known limits** in [README.md](../README.md#known-limits).

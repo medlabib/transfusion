@@ -1,8 +1,8 @@
-/// Settings loaded from defaults, dracula.toml, .env, and DRACULA_* env vars.
-namespace dracula
+/// Settings loaded from defaults, transfusion.toml, .env, and TRANSFUSION_* env vars.
+namespace transfusion
 
 @derive(Eq)
-pub struct DraculaConfig {
+pub struct TransfusionConfig {
     pub host: str
     pub port: u16
     pub db_path: str
@@ -43,11 +43,11 @@ fn snap_opt(snap: config.Snapshot, key: str) -> Option<str> {
     }
 }
 
-// Precedence: process env (stripped UPPERCASE by with_env_prefixed) > .env (verbatim DRACULA_*)
-// > .env lowercase / dracula.toml / defaults (lowercase).
+// Precedence: process env (stripped UPPERCASE by with_env_prefixed) > .env (verbatim TRANSFUSION_*)
+// > .env lowercase / transfusion.toml / defaults (lowercase).
 fn snap_env_or_key(snap: config.Snapshot, env_key: str, lower_key: str, fallback: str) -> str {
     if snap_opt(snap, env_key) is .Some(v) { return v }
-    if snap_opt(snap, "DRACULA_${env_key}") is .Some(v) { return v }
+    if snap_opt(snap, "TRANSFUSION_${env_key}") is .Some(v) { return v }
     if snap_opt(snap, lower_key) is .Some(v) { return v }
     fallback.clone()
 }
@@ -68,12 +68,12 @@ fn parse_u64_cfg(raw: str, key: str, min_v: u64, max_v: u64) -> u64 fails { conf
     v
 }
 
-pub fn load_config() -> DraculaConfig needs { std.sys.Env, std.sys.Fs } fails { config.Error } {
+pub fn load_config() -> TransfusionConfig needs { std.sys.Env, std.sys.Fs } fails { config.Error } {
     let ldr = config.Loader.new()
         .with_defaults([
             ("host", "127.0.0.1"),
             ("port", "8000"),
-            ("db_path", "dracula.db"),
+            ("db_path", "transfusion.db"),
             ("database_url", ""),
             ("redis_url", ""),
             ("redis_port", "6379"),
@@ -94,10 +94,10 @@ pub fn load_config() -> DraculaConfig needs { std.sys.Env, std.sys.Fs } fails { 
             ("public_metrics", "false"),
             ("json_logs", "false"),
         ])
-        .with_toml_file("dracula.toml", true)
+        .with_toml_file("transfusion.toml", true)
         .with_dotenv_file(".env", true)
         .with_env_prefixed(
-            "DRACULA_",
+            "TRANSFUSION_",
             [
                 "HOST", "PORT", "DB_PATH", "DATABASE_URL", "REDIS_URL", "REDIS_PORT",
                 "REDIS_PASSWORD", "REDIS_AOF_PATH",
@@ -111,7 +111,7 @@ pub fn load_config() -> DraculaConfig needs { std.sys.Env, std.sys.Fs } fails { 
     let host = snap_env_or_key(snap, "HOST", "host", "127.0.0.1")
     let port_u64 = parse_u64_cfg(snap_env_or_key(snap, "PORT", "port", "8000"), "port", 0u64, 65535u64)?
     let database_url = snap_env_or_key(snap, "DATABASE_URL", "database_url", "").trim()
-    let raw_db_path = snap_env_or_key(snap, "DB_PATH", "db_path", "dracula.db")
+    let raw_db_path = snap_env_or_key(snap, "DB_PATH", "db_path", "transfusion.db")
     let db_path = if detect_db_kind(database_url) is .Sqlite && !database_url.is_empty() {
         sqlite_path_from_url(database_url, raw_db_path)
     } else {
@@ -157,7 +157,7 @@ pub fn load_config() -> DraculaConfig needs { std.sys.Env, std.sys.Fs } fails { 
     let cors_origins = snap_env_or_key(snap, "CORS_ORIGINS", "cors_origins", "").trim()
     let public_metrics = parse_bool_cfg(snap_env_or_key(snap, "PUBLIC_METRICS", "public_metrics", "false"), "public_metrics")?
     let json_logs = parse_bool_cfg(snap_env_or_key(snap, "JSON_LOGS", "json_logs", "false"), "json_logs")?
-    DraculaConfig {
+    TransfusionConfig {
         host: move host,
         port: port_u64.to_u16(),
         db_path: move db_path,
