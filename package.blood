@@ -22,6 +22,7 @@ Package {
         Dep { name: "transfusion_schema", source: .Path { path: "libs/transfusion_schema" }, caps: [] }
         Dep { name: "transfusion_crypto", source: .Path { path: "libs/transfusion_crypto" }, caps: [.Random, .Clock] }
         Dep { name: "transfusion_security", source: .Path { path: "libs/transfusion_security" }, caps: [.Random, .Clock] }
+        Dep { name: "transfusion_graphql", source: .Path { path: "libs/transfusion_graphql" }, caps: [] }
         Dep { name: "transfusion_obs", source: .Path { path: "libs/transfusion_obs" }, caps: [.Clock, .Stdio] }
         Dep { name: "transfusion_redis", source: .Path { path: "libs/transfusion_redis" }, caps: [.Net, .Clock, .Fs] }
     ]

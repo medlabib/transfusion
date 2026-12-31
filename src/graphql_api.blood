@@ -1,0 +1,110 @@
+/// Authenticated, read-only GraphQL API backed by the existing model repositories.
+namespace transfusion
+
+pub struct GraphqlReply {
+    pub status: u16
+    pub body: str
+}
+
+fn gql_error(status: u16, message: str) -> GraphqlReply {
+    GraphqlReply { status: status, body: transfusion_graphql.error_json(message) }
+}
+
+pub fn graphql_rules() -> Vec<transfusion_graphql.FieldRule> {
+    let paging: Vec<transfusion_graphql.ArgumentRule> = [
+        transfusion_graphql.ArgumentRule { name: "limit", min: 1i64, max: 20i64 },
+        transfusion_graphql.ArgumentRule { name: "offset", min: 0i64, max: 10000i64 },
+    ]
+    let id: Vec<transfusion_graphql.ArgumentRule> = [
+        transfusion_graphql.ArgumentRule { name: "id", min: 1i64, max: 2147483647i64, required: true },
+    ]
+    [
+        transfusion_graphql.FieldRule { parent_type: "Query", name: "projects", child_type: "Project", arguments: paging.clone() },
+        transfusion_graphql.FieldRule { parent_type: "Query", name: "items", child_type: "Item", arguments: paging },
+        transfusion_graphql.FieldRule { parent_type: "Query", name: "project", child_type: "Project", arguments: id.clone() },
+        transfusion_graphql.FieldRule { parent_type: "Query", name: "item", child_type: "Item", arguments: id },
+        transfusion_graphql.FieldRule { parent_type: "Project", name: "id" },
+        transfusion_graphql.FieldRule { parent_type: "Project", name: "name" },
+        transfusion_graphql.FieldRule { parent_type: "Project", name: "slug" },
+        transfusion_graphql.FieldRule { parent_type: "Project", name: "description" },
+        transfusion_graphql.FieldRule { parent_type: "Project", name: "created_at" },
+        transfusion_graphql.FieldRule { parent_type: "Project", name: "updated_at" },
+        transfusion_graphql.FieldRule { parent_type: "Item", name: "id" },
+        transfusion_graphql.FieldRule { parent_type: "Item", name: "title" },
+        transfusion_graphql.FieldRule { parent_type: "Item", name: "status" },
+        transfusion_graphql.FieldRule { parent_type: "Item", name: "priority" },
+        transfusion_graphql.FieldRule { parent_type: "Item", name: "notes" },
+        transfusion_graphql.FieldRule { parent_type: "Item", name: "project_id" },
+        transfusion_graphql.FieldRule { parent_type: "Item", name: "created_at" },
+        transfusion_graphql.FieldRule { parent_type: "Item", name: "updated_at" },
+    ]
+}
+
+pub fn graphql_schema() -> str {
+    "scalar Long\n\ntype Query {\n  projects(limit: Int = 20, offset: Int = 0): [Project!]!\n  items(limit: Int = 20, offset: Int = 0): [Item!]!\n  project(id: Int!): Project\n  item(id: Int!): Item\n}\n\ntype Project {\n  id: Long!\n  name: String!\n  slug: String!\n  description: String!\n  created_at: Long!\n  updated_at: Long!\n}\n\ntype Item {\n  id: Long!\n  title: String!\n  status: String!\n  priority: Int!\n  notes: String!\n  project_id: Long\n  created_at: Long!\n  updated_at: Long!\n}\n"
+}
+
+fn gql_list_values(raw: str, name: str) -> Result<str, str> {
+    let b: [u8] = raw
+    let cur = std.json.Cursor.new(b)
+    let arr = cur.field(name) catch { _ => return .Err("invalid model response") }
+    if !((arr.kind() catch { _ => return .Err("invalid model response") }) is .Array) { return .Err("invalid model response") }
+    let bytes = arr.raw() catch { _ => return .Err("invalid model response") }
+    .Ok(std.text.from_utf8_slice(bytes) catch { _ => return .Err("invalid model response") })
+}
+
+pub fn execute_graphql(mut db: bsqlite.Database, raw: str, request_id: str) -> GraphqlReply needs { std.sys.Fs } {
+    let q = match transfusion_graphql.parse_request(raw) {
+        .Ok(v) => move v,
+        .Err(e) => return gql_error(400u16, e),
+    }
+    if transfusion_graphql.validate(q, graphql_rules(), "Query") is .Some(e) { return gql_error(400u16, e) }
+    let roots = 0u64
+    for i: u64 in 0..q.fields.len() {
+        if q.fields[i].parent == 0u64 { roots += 1u64 }
+    }
+    if roots > 4u64 { return gql_error(400u16, "at most four root fields are supported") }
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"data\":{")
+    let first = true
+    for i: u64 in 0..q.fields.len() {
+        let field = q.fields[i]
+        if field.parent != 0u64 { continue }
+        let limit = transfusion_graphql.argument(field, "limit") ?? 20i64
+        let offset = transfusion_graphql.argument(field, "offset") ?? 0i64
+        let id = transfusion_graphql.argument(field, "id") ?? 0i64
+        let list = field.name == "projects" || field.name == "items"
+        let filter = "limit=${limit}&offset=${offset}"
+        let result = match field.name {
+            "projects" => projects_list(mut db, filter, false, request_id),
+            "items" => items_list(mut db, filter, false, request_id),
+            "project" => projects_get(mut db, id, request_id),
+            "item" => items_get(mut db, id, request_id),
+            _ => return gql_error(400u16, "unknown root field"),
+        }
+        let value = "null"
+        if !list && result.status == 404u16 {
+            value = "null"
+        } else {
+            if result.status != 200u16 { return gql_error(500u16, "resolver failed") }
+            let source = if list {
+                match gql_list_values(result.body, field.name) {
+                    .Ok(v) => move v,
+                    .Err(_) => return gql_error(500u16, "resolver failed"),
+                }
+            } else { result.body.clone() }
+            value = match transfusion_graphql.project(q, i + 1u64, source) {
+                .Ok(v) => move v,
+                .Err(_) => return gql_error(500u16, "resolver failed"),
+            }
+        }
+        if !first { out.push_str(",") }
+        first = false
+        push_json_str(mut out, field.response_key)
+        out.push_str(":")
+        out.push_str(value)
+    }
+    out.push_str("}}")
+    GraphqlReply { status: 200u16, body: out.to_str() ?? "{}" }
+}

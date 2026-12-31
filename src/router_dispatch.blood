@@ -616,7 +616,7 @@ pub fn handle_request(
     let start_ns = std.sys.Clock.now()
     let (path, _q) = target_path_query(rx, head)
     dispatch_request(mut h, head, rx, body_span, peer_key, date, close, mut tx)
-    if !(head.method is .Options) && path.starts_with("/api/") {
+    if !(head.method is .Options) && (path.starts_with("/api/") || path == "/graphql" || path == "/graphql/schema") {
         let ch = cors_headers_for(h.cfg, header_opt(rx, head, "Origin"))
         splice_cors_headers(mut tx, ch.view_of())
     }
@@ -766,6 +766,22 @@ fn dispatch_request(
     }
 
     let privileged = auth.role == "admin" || auth.role == "agent"
+
+    if path == "/graphql" {
+        if !(m is .Post) {
+            write_full_response(mut tx, 405u16, "application/graphql-response+json; charset=utf-8", transfusion_graphql.error_json("use POST /graphql"), request_id, [("Allow", "POST"), ("Cache-Control", "no-store")], date, close)
+        } else if !media_type_is(rx, head, "application/json") {
+            write_full_response(mut tx, 415u16, "application/graphql-response+json; charset=utf-8", transfusion_graphql.error_json("Content-Type must be application/json"), request_id, [("Cache-Control", "no-store")], date, close)
+        } else {
+            let r = execute_graphql(mut h.db, body_str, request_id)
+            write_full_response(mut tx, r.status, "application/graphql-response+json; charset=utf-8", r.body, request_id, [("Cache-Control", "no-store")], date, close)
+        }
+        return
+    }
+    if m is .Get && path == "/graphql/schema" {
+        write_full_response(mut tx, 200u16, "text/plain; charset=utf-8", graphql_schema(), request_id, [("Cache-Control", "no-store")], date, close)
+        return
+    }
 
     if m is .Get && path == "/api/v1/auth/me" {
         let auth_type = if auth.is_session { "session" } else if !auth.jwt_jti.is_empty() { "jwt" } else if !h.cfg.require_auth && auth.actor == "dev" { "dev" } else { "bearer" }

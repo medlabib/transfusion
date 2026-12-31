@@ -657,3 +657,93 @@ def test_v030_transfusion_libraries_and_live_redis():
             except subprocess.TimeoutExpired:
                 rproc2.kill()
 
+
+
+def test_graphql_read_only_schema_projection_and_security():
+    assert BIN.exists(), f"missing binary at {BIN}"
+    with tempfile.TemporaryDirectory() as tmp:
+        db = str(Path(tmp) / "graphql.db")
+        env = clean_env(
+            TRANSFUSION_API_KEY=API_KEY,
+            TRANSFUSION_CORS_ORIGINS="https://app.example",
+            TRANSFUSION_JWT_SECRET="transfusion-test-jwt-secret-key-32b!",
+        )
+        subprocess.run(
+            [str(BIN), "createsuperuser", "--db", db, "--username", "reader",
+             "--password", "reader-pass-99", "--role", "user"],
+            cwd=tmp, env=env, check=True, capture_output=True,
+        )
+        proc = subprocess.Popen(
+            [str(BIN), "serve", "--host", "127.0.0.1", "--port", "0", "--db", db],
+            cwd=tmp, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            base = f"http://127.0.0.1:{wait_port(proc)}"
+            auth = {"Authorization": f"Bearer {API_KEY}"}
+            assert jreq(base, "POST", "/graphql", {"query": "{ projects { id } }"})[0] == 401
+            assert req(base, "GET", "/graphql/schema")[0] == 401
+            st, _, sdl = req(base, "GET", "/graphql/schema", headers=auth)
+            assert st == 200 and "type Query" in sdl and "type Item" in sdl
+            st, _, manifest = jreq(base, "GET", "/.well-known/agent.json")
+            assert st == 200 and manifest["protocols"]["graphql"] == "/graphql"
+            assert "transfusion_graphql" in manifest["libraries"]
+            st, _, openapi = jreq(base, "GET", "/openapi.json")
+            assert st == 200 and "/graphql" in openapi["paths"]
+
+            st, _, proj = jreq(base, "POST", "/api/v1/projects",
+                               {"name": "Castle", "slug": "castle", "description": "Hidden unless requested"}, auth)
+            assert st == 201
+            st, _, item = jreq(base, "POST", "/api/v1/items",
+                               {"title": 'Task "A"', "project_id": proj["id"], "notes": "private notes"}, auth)
+            assert st == 201
+            st, hdr, data = jreq(
+                base, "POST", "/graphql",
+                {"query": "query Catalog { p: projects(limit: 1) { id name } items { title project_id } absent: item(id: 999) { id } }",
+                 "operationName": "Catalog"}, {**auth, "Origin": "https://app.example"},
+            )
+            assert st == 200 and data == {"data": {"p": [{"id": proj["id"], "name": "Castle"}],
+                                                    "items": [{"title": 'Task "A"', "project_id": proj["id"]}],
+                                                    "absent": None}}
+            assert hdr["content-type"].startswith("application/graphql-response+json")
+            assert hdr["cache-control"] == "no-store"
+            assert hdr["access-control-allow-origin"] == "https://app.example"
+            st, _, data = jreq(base, "POST", "/graphql",
+                               {"query": "{ first: project(id: 1) { id } second: project(id: 999) { id } }"}, auth)
+            assert st == 200 and data == {"data": {"first": {"id": 1}, "second": None}}
+
+            for query in (
+                "{ projects { password_hash } }", "{ items }", "{ item { title } }",
+                "{ items(limit: 21) { id } }", "{ items(offset: -1) { id } }",
+                "{ item(id: 1 extra: 2) { title } }", "{ items { title { id } } }",
+                "mutation { deleteItem(id: 1) { id } }", "{ a: items { id } a: projects { id } }",
+                "{ a: items { id } b: items { id } c: items { id } d: items { id } e: items { id } }",
+            ):
+                st, _, data = jreq(base, "POST", "/graphql", {"query": query}, auth)
+                assert st == 400 and "errors" in data and "data" not in data, (query, st, data)
+            st, _, _ = req(base, "POST", "/graphql", b'{"query":"{ items { id } }"} {}',
+                           {**auth, "Content-Type": "application/json"})
+            assert st == 400
+            assert req(base, "POST", "/graphql", b"{}", {**auth, "Content-Type": "text/plain"})[0] == 415
+            st, hdr, _ = req(base, "GET", "/graphql", headers=auth)
+            assert st == 405 and hdr["allow"] == "POST"
+
+            # A normal user gets the same read access as REST, but no unauthenticated or
+            # cookie-authenticated POST without CSRF. JWTs remain supported.
+            cj = http.cookiejar.CookieJar()
+            opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj))
+            credentials = {"username": "reader", "password": "reader-pass-99"}
+            st, _, login = jreq(base, "POST", "/api/v1/auth/login", credentials, opener=opener)
+            assert st == 200
+            q = {"query": "{ items { title } }"}
+            assert jreq(base, "POST", "/graphql", q, opener=opener)[0] == 403
+            st, _, data = jreq(base, "POST", "/graphql", q,
+                               {"X-CSRF-Token": login["csrf_token"]}, opener=opener)
+            assert st == 200 and data == {"data": {"items": [{"title": 'Task "A"'}]}}
+            st, _, token = jreq(base, "POST", "/api/v1/auth/token", credentials)
+            assert st == 200
+            assert jreq(base, "POST", "/graphql", q,
+                        {"Authorization": f"Bearer {token['access_token']}"})[0] == 200
+            assert jreq(base, "GET", "/api/v1/items/1", headers=auth)[0] == 200
+        finally:
+            proc.terminate()
+            proc.wait(timeout=5)

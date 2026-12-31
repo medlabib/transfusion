@@ -5,7 +5,7 @@
 <h1 align="center">Transfusion</h1>
 
 <p align="center">
-  Five backend libraries and a Django-style single-binary framework written in <a href="https://github.com/anomalyco/blood">Blood</a>.
+  Six backend libraries and a Django-style single-binary framework written in <a href="https://github.com/anomalyco/blood">Blood</a>.
 </p>
 
 <p align="center">
@@ -13,7 +13,7 @@
   <img src="https://img.shields.io/badge/status-pre--alpha%20%7C%20not%20for%20production-dc2626.svg" alt="Status: pre-alpha, not for production" />
   <a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/blood-v0.0.28-7f1d1d.svg" alt="Blood v0.0.28" /></a>
   <a href="https://github.com/medlabib/bloodanything"><img src="https://img.shields.io/badge/ported%20with-bloodanything%20(8.00x)-b91c1c.svg" alt="Ported with bloodanything (8.00x)" /></a>
-  <img src="https://img.shields.io/badge/libs-5%20standalone-6b1414.svg" alt="5 standalone libraries" />
+  <img src="https://img.shields.io/badge/libs-6%20standalone-6b1414.svg" alt="6 standalone libraries" />
   <img src="https://img.shields.io/badge/MCP-JSON--RPC%202.0-450a0a.svg" alt="MCP JSON-RPC 2.0" />
   <a href="https://medlabib.github.io/transfusion/docs/"><img src="https://img.shields.io/badge/docs-live-181715.svg" alt="Live documentation" /></a>
 </p>
@@ -28,13 +28,15 @@
   <a href="#quick-requests">Examples</a> ·
   <a href="#tests-and-measurements">Benchmarks</a> ·
   <a href="docs/architecture.md">Architecture</a> ·
+  <a href="docs/graphql.md">GraphQL</a> ·
+  <a href="docs/roadmap.md">Roadmap</a> ·
   <a href="https://github.com/medlabib/bloodanything">bloodanything</a> ·
   <a href="https://github.com/medlabib/transfusion/issues">Issues</a>
 </p>
 
 ---
 
-Built on [Blood](https://github.com/anomalyco/blood) `0.0.28`, Transfusion (`0.3.0-alpha`) bundles settings, migrations, an ORM, users, CSRF, an HTML admin UI, background jobs, HTTP/1.1, a pure-Blood RESP2 server, and MCP JSON-RPC 2.0 handlers into one executable.
+Built on [Blood](https://github.com/anomalyco/blood) `0.0.28`, Transfusion (`0.3.0-alpha`) bundles settings, migrations, an ORM, users, CSRF, an HTML admin UI, background jobs, HTTP/1.1, a pure-Blood RESP2 server, experimental read-only GraphQL, and MCP JSON-RPC 2.0 handlers into one executable.
 
 The query filter parser started in Python ([`ports/query_spec/query_spec.py`](ports/query_spec/query_spec.py)) and was ported to Blood with [medlabib/bloodanything](https://github.com/medlabib/bloodanything).
 
@@ -51,6 +53,7 @@ Each package in [`workspace.blood`](workspace.blood) builds and tests on its own
 | [`libs/transfusion_security`](libs/transfusion_security) | `Random`, `Clock` | JWT (`HS256` and `EdDSA`, rejects `alg:none`, strict claim parsing, overflow-safe `exp`/`nbf`/`iat`), [RFC 4226](https://datatracker.ietf.org/doc/html/rfc4226)/[RFC 6238](https://datatracker.ietf.org/doc/html/rfc6238) HOTP and TOTP, percent-encoded `otpauth://` URIs, hashed API keys, 80-bit recovery codes, Stripe-style multi-`v1` webhook verification, CORS policy checks, safe relative redirects, HSTS header helper, and secret redaction. |
 | [`libs/transfusion_redis`](libs/transfusion_redis) | `Net`, `Clock`, `Fs` | Streaming RESP2 codec (CRLF sanitization, 4096-node cap), embedded store (strings, hashes, lists, sets, sorted sets, lazy TTL, `EX`/`PX`/`NX`/`XX`, `WRONGTYPE`, safe `i64` arithmetic, glob `KEYS`, opt-in AOF export/replay), and non-blocking `std.sys.Poll` TCP server with constant-time `AUTH`, 3-strike/20-per-10s throttling, listener disarm/re-arm, `EINTR` retries, and per-command flushing. |
 | [`libs/transfusion_obs`](libs/transfusion_obs) | `Clock`, `Stdio` | JSON logger with secret redaction (ignores colliding reserved keys), mutex-free Prometheus registry (`http_requests_total`, `http_responses_total` for `2xx`/`3xx`/`4xx`/`5xx`, `rate_limited_total`, `cache_lookups_total`, `active_connections`, latency histogram) with label escaping, and overflow-safe pagination envelopes. |
+| [`libs/transfusion_graphql`](libs/transfusion_graphql) | none | Experimental GraphQL query parser, allowed-field and integer argument validation, named queries, aliases, complexity limits and JSON projection. See [GraphQL](docs/graphql.md). |
 
 ## What the framework includes
 
@@ -112,6 +115,17 @@ transfusion doctor
 `redis-serve` defaults to `TRANSFUSION_REDIS_PORT` (`6379`), binds explicit `--port` values directly, and refuses non-loopback binds without `TRANSFUSION_REDIS_PASSWORD`. Bad flags, unknown commands, and config errors exit with status `1`.
 
 ## Quick requests
+
+GraphQL is available on main as an experimental read-only feature (not in the tagged v0.3.0-alpha release):
+
+```sh
+curl -s http://127.0.0.1:8000/graphql \
+  -H "Authorization: Bearer $TRANSFUSION_API_KEY" \
+  -H 'Content-Type: application/json' \
+  -d '{"query":"{ projects(limit: 5) { id name } items { title status } }"}'
+```
+
+See [GraphQL usage and limits](docs/graphql.md). Variables, fragments, mutations, subscriptions and standard introspection are not implemented yet. The [roadmap](docs/roadmap.md) tracks these and the rest of the framework's next steps.
 
 ```sh
 # Public discovery and JSON Schemas

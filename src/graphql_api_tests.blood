@@ -1,0 +1,16 @@
+namespace transfusion
+
+test "GraphQL model resolvers select only requested fields on MemFs" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let db = bsqlite.Database.open_writer("/graphql_test.db", "")?
+        defer bsqlite.Database.close(move db)
+        let _ = migrate(mut db)?
+        assert projects_create(mut db, "{\"name\":\"Castle\",\"slug\":\"castle\"}", false, "req1").status == 201u16
+        let r = execute_graphql(mut db, "{\"query\":\"{p: projects { name } missing: project(id: 999) { id }}\"}", "req2")
+        assert r.status == 200u16
+        assert r.body == "{\"data\":{\"p\":[{\"name\":\"Castle\"}],\"missing\":null}}"
+        let err = execute_graphql(mut db, "{\"query\":\"{projects { password_hash }}\"}", "req3")
+        assert err.status == 400u16
+        assert err.body.contains("\"errors\"")
+    }
+}

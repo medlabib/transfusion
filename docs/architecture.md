@@ -4,7 +4,7 @@
 
 > Pre-alpha: Transfusion is not for production use.
 
-Transfusion is a Blood workspace ([`workspace.blood`](../workspace.blood): `members = [".", "libs/*"]`) with five backend libraries and the `transfusion` server binary. Runtime state is linearly owned by `TransfusionApp` (`db`, `cfg`, `seq`, `limiter`, `query_cache`, `metrics`, `last_tick_ns`) with no global mutable singletons and no mutexes.
+Transfusion is a Blood workspace ([`workspace.blood`](../workspace.blood): `members = [".", "libs/*"]`) with six backend libraries and the `transfusion` server binary. Runtime state is linearly owned by `TransfusionApp` (`db`, `cfg`, `seq`, `limiter`, `query_cache`, `metrics`, `last_tick_ns`) with no global mutable singletons and no mutexes.
 
 ```mermaid
 flowchart LR
@@ -18,7 +18,10 @@ flowchart LR
     H --> L5["transfusion_redis"]
     R --> A["admin_ui.blood (escaped HTML)"]
     R --> M["mcp_rpc.blood (11 JSON-RPC tools)"]
-    R --> P["projects.blood / models.blood / jobs.blood"]
+    R --> G["graphql_api.blood (read-only query execution)"]
+    G --> L6["transfusion_graphql"]
+    G --> P["projects.blood / models.blood / jobs.blood"]
+    R --> P
     P --> O["orm.blood + query_parser.blood + db.blood (bsqlite v4)"]
 ```
 
@@ -33,6 +36,7 @@ flowchart LR
 | [`transfusion_security`](../libs/transfusion_security) | [`security.blood`](../libs/transfusion_security/src/security.blood), [`security_tests.blood`](../libs/transfusion_security/src/security_tests.blood) | JWT (`HS256`/`EdDSA`, strict alg allowlist, strict claim type checks, overflow-safe `exp`/`nbf`/`iat`), RFC 4226/6238 HOTP/TOTP with clamped skew and `verify_totp_step`, percent-encoded `otpauth_uri`, 80-bit recovery codes, API keys, multi-`v1` webhook verification, CORS policy (no `*` with credentials, CR/LF check), safe relative redirects, HSTS helper, and secret redaction. |
 | [`transfusion_redis`](../libs/transfusion_redis) | [`resp.blood`](../libs/transfusion_redis/src/resp.blood), [`store.blood`](../libs/transfusion_redis/src/store.blood), [`server.blood`](../libs/transfusion_redis/src/server.blood), [`redis_tests.blood`](../libs/transfusion_redis/src/redis_tests.blood) | Streaming RESP2 parser with depth (`8`), array (`1024`), bulk (`1 MiB`), and total node (`4096`) caps plus CRLF sanitization on encode. Store enforces `WRONGTYPE`, safe `i64` arithmetic on `EXPIRE`/`SET EX`/`PX`/`INCR*`, caps, single-allocation `LPUSH`, and `MSET` pre-check. `serve_redis_with_aof` runs on `std.sys.Poll` with constant-time `AUTH`, 3-strike per-connection disconnect and 20/10s global throttling, startup AOF replay and snapshot rewrite (`Fs.write`), listener disarm/re-arm at 64 conns, `EINTR` retries, 15s command deadline, and per-command flushing. |
 | [`transfusion_obs`](../libs/transfusion_obs) | [`obs.blood`](../libs/transfusion_obs/src/obs.blood), [`obs_tests.blood`](../libs/transfusion_obs/src/obs_tests.blood) | Redacted JSON log formatter (skips colliding reserved keys), mutex-free Prometheus registry (`2xx`/`3xx`/`4xx`/`5xx`, `# HELP`/`# TYPE`, label escaping), and overflow-safe pagination envelope. |
+| [`transfusion_graphql`](../libs/transfusion_graphql) | [`graphql.blood`](../libs/transfusion_graphql/src/graphql.blood), [`graphql_tests.blood`](../libs/transfusion_graphql/src/graphql_tests.blood) | Capability-free bounded query parser, schema allowlist and JSON projection. Experimental GraphQL subset. |
 
 ### Framework core
 
@@ -54,6 +58,7 @@ flowchart LR
 | [`src/router_dispatch.blood`](../src/router_dispatch.blood) | Rate limiting before auth and body reads, RBAC, CSRF, CORS splicing on `/api/*`, `handle_request` wrapper recording real HTTP status and latency in `h.metrics`, JWT revocation on logout, `/api/v1/crypto/seal\|open`, LRU/TTL cache, Admin, and MCP dispatch. |
 | [`src/http_app.blood`](../src/http_app.blood) | Non-blocking `std.sys.Poll` HTTP/1.1 and opt-in TLS 1.3 reactors with `std.os.peer_addr`, 15s request/handshake/write deadlines, 60s idle deadline, listener disarm/re-arm, `EINTR` retries, 5s job ticking, and `active_conns`. |
 | [`src/mcp_rpc.blood`](../src/mcp_rpc.blood) | Stateless JSON-RPC 2.0 dispatcher (11 tools, 3 resources) with RBAC and mutation-only cache invalidation. |
+| [`src/graphql_api.blood`](../src/graphql_api.blood) | Read-only project/item resolvers, schema SDL, argument allowlist and bounded projection through existing auth and CSRF middleware. [Usage and limits](graphql.md). |
 | [`src/manifest.blood`](../src/manifest.blood) | `/.well-known/agent.json`, OpenAPI 3.1, and CLI route table. |
 | [`src/query_parser.blood`](../src/query_parser.blood), [`src/query_verify_tests.blood`](../src/query_verify_tests.blood) | Byte-for-byte [bloodanything](https://github.com/medlabib/bloodanything) port of [`ports/query_spec/query_spec.py`](../ports/query_spec/query_spec.py) and finite-state `verify.spec` check. |
 | [`src/transfusion_tests.blood`](../src/transfusion_tests.blood) | Unit and `MemFs` integration tests (migrations `v4`, ORM, Argon2id, sessions, CSRF, jobs, XSS escaping, MCP RBAC). |
@@ -73,3 +78,5 @@ The `v0.2.0-alpha` audit returned `CHANGES_REQUIRED` (7 high, 12 medium, 12 low)
 The `v0.3.0-alpha` audit returned `CHANGES_REQUIRED` (8 high, 14 medium, plus low items). Fixes before publishing added `transfusion_revoked_jtis` (migration `v4`), logout revocation, live user status/role checks in `check_jwt_bearer`, HKDF subkey derivation for `/api/v1/crypto/*` with strict JSON/`aad`/UTF-8 checks and audit rows, per-key AEAD `alg` pinning with header-bound AAD, buffer wiping on error and return paths, fail-closed `open_field`, domain-separated `blind_index`, and `trim: false` on login passwords. In `transfusion_security`, strict JWT claim parsing, overflow-safe `exp`/`nbf`/`iat`, bounded TOTP skew, `verify_totp_step`, percent-encoded `otpauth_uri`, 80-bit recovery codes, empty-secret/duplicate-`t=` webhook checks, multi-`v1` webhook verification, stricter CORS rules spliced onto `/api/*`, and a unified secret redaction list landed together. `transfusion_schema` gained `forbid_extra` and tighter slug/email/URL checks; `transfusion_redis` gained CRLF sanitization, node caps, `WRONGTYPE`, safe `i64` arithmetic, single-alloc `LPUSH`, `MSET` pre-checks, `FLUSHDB`/`PERSIST` AOF handling, disarm/re-arm, `EINTR` retries, 15s command deadlines, per-command flushing, and `TRANSFUSION_REDIS_PASSWORD` loading; `transfusion_obs` and `http_app.blood` gained Prometheus label escaping, `3xx` counters, `# HELP`/`# TYPE`, overflow-safe `page_envelope`, `EINTR` retries, startup validation for `ENCRYPTION_KEY`/`JWT_SECRET`, `GET`-only `public_metrics`, and removal of `Show` from `TransfusionConfig`.
 
 Deferred items are listed under **Known limits** in [README.md](../README.md#known-limits).
+
+See the [roadmap](roadmap.md) for planned capabilities and their acceptance gates.

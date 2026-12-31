@@ -1,0 +1,54 @@
+namespace transfusion_graphql
+
+test "parse named query aliases nested fields and integer arguments" {
+    let .Ok(q) = parse("query Catalog { # comment\n p: projects(limit: 2, offset: 1) { id name } }") else { assert false; return }
+    assert q.operation_name == "Catalog"
+    assert q.fields.len() == 3u64
+    assert q.fields[0].name == "projects"
+    assert q.fields[0].response_key == "p"
+    assert argument(q.fields[0], "limit") == .Some(2i64)
+    assert q.fields[2].parent == 1u64
+    assert has_children(q, 1u64)
+    assert !has_children(q, 2u64)
+    let rules: Vec<FieldRule> = [
+        FieldRule { parent_type: "Query", name: "projects", child_type: "Project", arguments: [
+            ArgumentRule { name: "limit", min: 1i64, max: 20i64 },
+            ArgumentRule { name: "offset", min: 0i64, max: 100i64 },
+        ] },
+        FieldRule { parent_type: "Project", name: "id" },
+        FieldRule { parent_type: "Project", name: "name" },
+    ]
+    assert validate(q, rules, "Query") is .None
+    let .Ok(r) = project(q, 1u64, "[{\"id\":1,\"name\":\"A\",\"secret\":\"hide\"},{\"id\":2,\"name\":\"B\"}]") else { assert false; return }
+    assert r == "[{\"id\":1,\"name\":\"A\"},{\"id\":2,\"name\":\"B\"}]"
+}
+
+test "reject unsupported syntax and enforce budgets" {
+    let invalid = [
+        "", "{}", "{ x() }", "{ x(a: 1 a: 2) }", "{ x(a: 01) }",
+        "{ x(a: 2147483648) }", "{ x(a: 1.5) }", "{ x x }",
+        "{ x: a x: b }", "mutation { x }", "{ x @skip(if: true) }",
+        "{ ...Fragment }", "query X($$n: Int) { x }", "{x} {y}",
+        "{a{b{c{d{e{f{g}}}}}}}", "{x(a: 1foo)}",
+    ]
+    for i: u64 in 0..invalid.len() { assert parse(invalid[i]) is .Err(_) }
+    let s = "{"
+    for i: u64 in 0..65u64 { s = "${s} f${i}" }
+    s = "${s}}"
+    assert parse(s) is .Err(_)
+}
+
+test "validate before projection and reject ambiguous HTTP requests" {
+    let .Ok(q) = parse("{ x(a: 21) { secret } }") else { assert false; return }
+    let rules: Vec<FieldRule> = [FieldRule { parent_type: "Query", name: "x", child_type: "X", arguments: [
+        ArgumentRule { name: "a", min: 1i64, max: 20i64 },
+    ] }, FieldRule { parent_type: "X", name: "name" }]
+    assert validate(q, rules, "Query") is .Some(_)
+    let .Ok(bad) = parse("{ x { secret } }") else { assert false; return }
+    assert validate(bad, rules, "Query") is .Some(_)
+    assert parse_request("{\"query\":\"query Test { x }\",\"operationName\":\"Test\",\"variables\":{}}") is .Ok(_)
+    assert parse_request("{\"query\":\"{ x }\",\"query\":\"{ y }\"}") is .Err(_)
+    assert parse_request("{\"query\":\"{ x }\"} {}") is .Err(_)
+    assert parse_request("[{\"query\":\"{ x }\"}]") is .Err(_)
+    assert parse_request("{\"query\":\"{ x }\",\"variables\":{\"id\":1}}") is .Err(_)
+}

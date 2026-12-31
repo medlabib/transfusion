@@ -1,0 +1,358 @@
+/// Bounded, capability-free GraphQL query parser and JSON result projection.
+namespace transfusion_graphql
+
+pub const MAX_QUERY_BYTES: u64 = 8192u64
+pub const MAX_FIELDS: u64 = 64u64
+pub const MAX_DEPTH: u64 = 6u64
+pub const MAX_ARGUMENTS: u64 = 8u64
+pub const MAX_PROJECTION_NODES: u64 = 4096u64
+pub const MAX_PROJECTION_BYTES: u64 = 1048576u64
+
+pub struct Argument {
+    pub name: str
+    pub value: i64
+}
+
+pub struct Field {
+    pub name: str
+    pub response_key: str
+    /// Zero is the root; other parent IDs are field indices plus one.
+    pub parent: u64
+    pub arguments: Vec<Argument>
+}
+
+pub struct Query {
+    pub operation_name: str
+    pub fields: Vec<Field>
+}
+
+struct Parser {
+    input: str
+    pos: u64
+}
+
+fn name_start(c: u8) -> bool {
+    c == '_' || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+}
+
+fn digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+fn skip(mut p: Parser) {
+    let b: [u8] = p.input
+    while p.pos < b.len() {
+        let c = b[p.pos]
+        if c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == ',' {
+            p.pos += 1u64
+        } else if c == '#' {
+            while p.pos < b.len() && b[p.pos] != '\n' && b[p.pos] != '\r' { p.pos += 1u64 }
+        } else {
+            return
+        }
+    }
+}
+
+fn peek(mut p: Parser) -> u8 {
+    skip(mut p)
+    let b: [u8] = p.input
+    if p.pos < b.len() { b[p.pos] } else { 0u8 }
+}
+
+fn take(mut p: Parser, c: u8) -> bool {
+    if peek(mut p) != c { return false }
+    p.pos += 1u64
+    true
+}
+
+fn read_name(mut p: Parser) -> Option<str> {
+    if !name_start(peek(mut p)) { return .None }
+    let b: [u8] = p.input
+    let start = p.pos
+    p.pos += 1u64
+    while p.pos < b.len() && (name_start(b[p.pos]) || digit(b[p.pos])) { p.pos += 1u64 }
+    if p.pos - start > 128u64 { return .None }
+    .Some(p.input[start..p.pos].clone())
+}
+
+fn read_int(mut p: Parser) -> Option<i64> {
+    skip(mut p)
+    let b: [u8] = p.input
+    let start = p.pos
+    if p.pos < b.len() && b[p.pos] == '-' { p.pos += 1u64 }
+    if p.pos >= b.len() || !digit(b[p.pos]) { return .None }
+    let first = p.pos
+    while p.pos < b.len() && digit(b[p.pos]) { p.pos += 1u64 }
+    if b[first] == '0' && p.pos - first > 1u64 { return .None }
+    if p.pos < b.len() && (name_start(b[p.pos]) || b[p.pos] == '.') { return .None }
+    let n = std.num.parse_i64(p.input[start..p.pos].clone()) catch { _ => return .None }
+    if n < -2147483648i64 || n > 2147483647i64 { return .None }
+    .Some(n)
+}
+
+fn read_arguments(mut p: Parser) -> Result<Vec<Argument>, str> {
+    let args = Vec.new<Argument>()
+    if !take(mut p, '(') { return .Ok(move args) }
+    while !take(mut p, ')') {
+        if args.len() >= MAX_ARGUMENTS { return .Err("too many arguments") }
+        let .Some(name) = read_name(mut p) else { return .Err("expected argument name") }
+        if !take(mut p, ':') { return .Err("expected argument colon") }
+        let .Some(value) = read_int(mut p) else { return .Err("only integer literal arguments are supported") }
+        for i: u64 in 0..args.len() {
+            if args[i].name == name { return .Err("duplicate argument") }
+        }
+        args.push(Argument { name: move name, value: value })
+    }
+    if args.is_empty() { return .Err("empty argument list") }
+    .Ok(move args)
+}
+
+fn read_set(mut p: Parser, mut fields: Vec<Field>, parent: u64, depth: u64) -> Option<str> {
+    if depth > MAX_DEPTH { return .Some("selection depth exceeded") }
+    if !take(mut p, '{') { return .Some("expected selection set") }
+    let start = fields.len()
+    while !take(mut p, '}') {
+        if fields.len() >= MAX_FIELDS { return .Some("field budget exceeded") }
+        let .Some(first) = read_name(mut p) else { return .Some("expected field name") }
+        let name = first.clone()
+        if take(mut p, ':') {
+            let .Some(actual) = read_name(mut p) else { return .Some("expected aliased field name") }
+            name = move actual
+        }
+        // Reject repeated response keys instead of silently overriding them.
+        for i: u64 in 0..fields.len() {
+            if fields[i].parent == parent && fields[i].response_key == first { return .Some("duplicate response key") }
+        }
+        let args = match read_arguments(mut p) {
+            .Ok(a) => move a,
+            .Err(e) => return .Some(move e),
+        }
+        fields.push(Field { name: move name, response_key: move first, parent: parent, arguments: move args })
+        let id = fields.len()
+        if peek(mut p) == '{' {
+            if read_set(mut p, mut fields, id, depth + 1u64) is .Some(e) { return .Some(move e) }
+        }
+    }
+    if fields.len() == start { return .Some("empty selection set") }
+    .None
+}
+
+/// Accepts a single query with aliases, nested selections, and integer literals.
+/// Unsupported syntax is rejected rather than ignored.
+pub fn parse(input: str) -> Result<Query, str> {
+    if input.len() > MAX_QUERY_BYTES { return .Err("query byte limit exceeded") }
+    let p = Parser { input: input.clone(), pos: 0u64 }
+    let operation_name = ""
+    if peek(mut p) != '{' {
+        let .Some(kind) = read_name(mut p) else { return .Err("expected query operation") }
+        if kind != "query" { return .Err("only query operations are supported") }
+        if name_start(peek(mut p)) {
+            operation_name = read_name(mut p) ?? ""
+            if operation_name.is_empty() { return .Err("invalid operation name") }
+        }
+    }
+    let fields = Vec.new<Field>()
+    if read_set(mut p, mut fields, 0u64, 1u64) is .Some(e) { return .Err(move e) }
+    skip(mut p)
+    if p.pos != p.input.len() { return .Err("unexpected trailing input") }
+    .Ok(Query { operation_name: move operation_name, fields: move fields })
+}
+
+pub fn argument(field: Field, name: str) -> Option<i64> {
+    for i: u64 in 0..field.arguments.len() {
+        if field.arguments[i].name == name { return .Some(field.arguments[i].value) }
+    }
+    .None
+}
+
+pub fn has_children(query: Query, id: u64) -> bool {
+    for i: u64 in 0..query.fields.len() {
+        if query.fields[i].parent == id { return true }
+    }
+    false
+}
+
+fn quote(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    std.json.push_str_with(mut out, s, std.json.PutStrOptions { escape_del: false, escape_non_ascii: false })
+    out.to_str() ?? "\"\""
+}
+
+pub fn error_json(message: str) -> str {
+    "{\"errors\":[{\"message\":${quote(message)}}]}"
+}
+
+/// Project trusted resolver JSON to only requested scalar fields. For nested fields,
+/// objects and arrays of objects are supported. Validate against your schema FIRST.
+fn project_at(query: Query, parent: u64, cur: std.json.Cursor, depth: u64, mut budget: u64) -> Result<str, str> {
+    if depth > MAX_DEPTH || budget == 0u64 { return .Err("projection budget exceeded") }
+    budget -= 1u64
+    let kind = cur.kind() catch { _ => return .Err("invalid resolver JSON") }
+    if kind is .Null { return .Ok("null") }
+    if kind is .Array {
+        let arr = cur
+        let out = std.bytes.Bytes.new()
+        out.push_str("[")
+        let first = true
+        while true {
+            let next = arr.next_elem() catch { _ => return .Err("invalid resolver array") }
+            let .Some(obj) = next else { break }
+            if !((obj.kind() catch { _ => return .Err("invalid resolver element") }) is .Object) { return .Err("expected resolver array of objects") }
+            let res = match project_at(query, parent, obj, depth, mut budget) {
+                .Ok(s) => move s,
+                .Err(e) => return .Err(move e),
+            }
+            if !first { out.push_str(",") }
+            first = false
+            out.push_str(res)
+            if out.len() >= MAX_PROJECTION_BYTES { return .Err("projection byte budget exceeded") }
+        }
+        out.push_str("]")
+        return .Ok(out.to_str() ?? "[]")
+    }
+    if !(kind is .Object) { return .Err("expected resolver object") }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{")
+    let first = true
+    for i: u64 in 0..query.fields.len() {
+        let field = query.fields[i]
+        if field.parent != parent { continue }
+        if budget == 0u64 { return .Err("projection budget exceeded") }
+        budget -= 1u64
+        let .Some(value) = (cur.get_field(field.name) catch { _ => return .Err("invalid resolver field") }) else { return .Err("missing resolver field") }
+        let rendered = if has_children(query, i + 1u64) {
+            match project_at(query, i + 1u64, value, depth + 1u64, mut budget) {
+                .Ok(s) => move s,
+                .Err(e) => return .Err(move e),
+            }
+        } else {
+            let k = value.kind() catch { _ => return .Err("invalid resolver value") }
+            if k is .Object || k is .Array { return .Err("scalar selection required") }
+            let raw = value.raw() catch { _ => return .Err("invalid resolver value") }
+            std.text.from_utf8_slice(raw) catch { _ => return .Err("invalid UTF-8 resolver value") }
+        }
+        if !first { out.push_str(",") }
+        first = false
+        out.push_str(quote(field.response_key))
+        out.push_str(":")
+        out.push_str(rendered)
+        if out.len() >= MAX_PROJECTION_BYTES { return .Err("projection byte budget exceeded") }
+    }
+    out.push_str("}")
+    .Ok(out.to_str() ?? "{}")
+}
+
+/// Projects one resolved object or list of objects for a given field ID.
+pub fn project(query: Query, parent: u64, raw: str) -> Result<str, str> {
+    if raw.len() > MAX_PROJECTION_BYTES { return .Err("resolver byte budget exceeded") }
+    let b: [u8] = raw
+    let stream = std.json.Cursor.new(b)
+    let .Some(cur) = (stream.next_doc() catch { _ => return .Err("invalid resolver JSON") }) else { return .Err("empty resolver JSON") }
+    if !stream.at_end() { return .Err("unexpected trailing resolver JSON") }
+    let budget = MAX_PROJECTION_NODES
+    project_at(query, parent, cur, 1u64, mut budget)
+}
+
+/// Declarative allowlist for query validation. An empty child type means scalar.
+pub struct ArgumentRule {
+    pub name: str
+    pub min: i64
+    pub max: i64
+    pub required: bool = false
+}
+
+pub struct FieldRule {
+    pub parent_type: str
+    pub name: str
+    pub child_type: str = ""
+    pub arguments: Vec<ArgumentRule> = []
+}
+
+/// Validate the entire query before any resolver runs. Parent types are resolved
+/// from the schema, not from user input or the shape of the returned JSON.
+pub fn validate(query: Query, rules: Vec<FieldRule>, root_type: str) -> Option<str> {
+    let types = Vec.new<str>()
+    types.push(root_type.clone())
+    for i: u64 in 0..query.fields.len() {
+        let field = query.fields[i]
+        if field.parent >= types.len() { return .Some("invalid selection parent") }
+        let parent_type = types[field.parent]
+        let matched = false
+        for j: u64 in 0..rules.len() {
+            let rule = rules[j]
+            if rule.parent_type != parent_type || rule.name != field.name { continue }
+            matched = true
+            if has_children(query, i + 1u64) == rule.child_type.is_empty() {
+                return .Some("invalid selection set for field ${field.name}")
+            }
+            for k: u64 in 0..field.arguments.len() {
+                let arg = field.arguments[k]
+                let known = false
+                for a: u64 in 0..rule.arguments.len() {
+                    let ar = rule.arguments[a]
+                    if ar.name == arg.name {
+                        known = true
+                        if arg.value < ar.min || arg.value > ar.max { return .Some("argument out of range: ${arg.name}") }
+                    }
+                }
+                if !known { return .Some("unknown argument: ${arg.name}") }
+            }
+            for a: u64 in 0..rule.arguments.len() {
+                let ar = rule.arguments[a]
+                if ar.required && argument(field, ar.name) is .None { return .Some("required argument: ${ar.name}") }
+            }
+            types.push(rule.child_type.clone())
+            break
+        }
+        if !matched { return .Some("unknown field: ${field.name}") }
+    }
+    .None
+}
+
+/// Accept a single JSON request object. Reject ambiguous duplicate keys, batch
+/// requests, trailing documents, and nonempty variable objects (not supported yet).
+pub fn parse_request(raw: str) -> Result<Query, str> {
+    if raw.len() > 32768u64 { return .Err("request byte limit exceeded") }
+    let bytes: [u8] = raw
+    let stream = std.json.Cursor.new(bytes)
+    let .Some(cur) = (stream.next_doc() catch { _ => return .Err("invalid JSON request") }) else { return .Err("empty JSON request") }
+    if !stream.at_end() { return .Err("unexpected trailing JSON") }
+    if !((cur.kind() catch { _ => return .Err("invalid request") }) is .Object) { return .Err("expected JSON request object") }
+    let fields = cur
+    let keys = Vec.new<str>()
+    let query_text = ""
+    let operation = ""
+    while true {
+        let .Some(field) = (fields.next_field() catch { _ => return .Err("invalid request field") }) else { break }
+        let key = field.key_str() catch { _ => return .Err("invalid request key") }
+        for i: u64 in 0..keys.len() {
+            if keys[i] == key { return .Err("duplicate request field") }
+        }
+        if keys.len() >= 4u64 { return .Err("too many request fields") }
+        keys.push(key.clone())
+        let kind = field.value.kind() catch { _ => return .Err("invalid request value") }
+        match key {
+            "query" => query_text = field.value.as_str() catch { _ => return .Err("query must be a string") },
+            "operationName" => {
+                if !(kind is .Null) {
+                    operation = field.value.as_str() catch { _ => return .Err("operationName must be a string") }
+                    if operation.is_empty() { return .Err("operationName must not be empty") }
+                }
+            },
+            "variables" | "extensions" => {
+                if !(kind is .Null) {
+                    if !(kind is .Object) { return .Err("variables and extensions must be objects") }
+                    let obj = field.value
+                    if (obj.next_field() catch { _ => return .Err("invalid request object") }) is .Some(_) {
+                        return .Err("variables and extensions are not supported yet")
+                    }
+                }
+            },
+            _ => return .Err("unknown request field"),
+        }
+    }
+    let q = match parse(query_text) {
+        .Ok(v) => move v,
+        .Err(e) => return .Err(move e),
+    }
+    if !operation.is_empty() && operation != q.operation_name { return .Err("operationName does not match query") }
+    .Ok(move q)
+}
