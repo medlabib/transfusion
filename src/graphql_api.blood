@@ -13,17 +13,34 @@ fn gql_error(status: u16, message: str) -> GraphqlReply {
     GraphqlReply { status: status, body: transfusion_graphql.error_json(message) }
 }
 
+fn item_filter_rule() -> transfusion_graphql.ArgumentRule {
+    transfusion_graphql.ArgumentRule { name: "filter", scalar_type: "ItemFilter" }
+}
+
+pub fn graphql_input_schema() -> transfusion_graphql.InputSchema {
+    transfusion_graphql.InputSchema {
+        enums: [transfusion_graphql.EnumRule { name: "ItemStatus", values: ["OPEN", "IN_PROGRESS", "DONE"] }],
+        objects: [transfusion_graphql.InputObjectRule { name: "ItemFilter", fields: [
+            transfusion_graphql.ArgumentRule { name: "status", scalar_type: "ItemStatus" },
+            transfusion_graphql.ArgumentRule { name: "project_id", min: 1i64, max: 2147483647i64 },
+            transfusion_graphql.ArgumentRule { name: "priority", min: 1i64, max: 5i64 },
+        ] }],
+    }
+}
+
 pub fn graphql_rules() -> Vec<transfusion_graphql.FieldRule> {
     let paging: Vec<transfusion_graphql.ArgumentRule> = [
         transfusion_graphql.ArgumentRule { name: "limit", min: 1i64, max: 20i64, required: true, default_value: .Some(GQL_DEFAULT_LIMIT) },
         transfusion_graphql.ArgumentRule { name: "offset", min: 0i64, max: 10000i64, required: true, default_value: .Some(GQL_DEFAULT_OFFSET) },
     ]
+    let item_args = paging.clone()
+    item_args.push(item_filter_rule())
     let id: Vec<transfusion_graphql.ArgumentRule> = [
         transfusion_graphql.ArgumentRule { name: "id", min: 1i64, max: 2147483647i64, required: true },
     ]
     [
         transfusion_graphql.FieldRule { parent_type: "Query", name: "projects", child_type: "Project", output_type: "[Project!]!", arguments: paging.clone() },
-        transfusion_graphql.FieldRule { parent_type: "Query", name: "items", child_type: "Item", output_type: "[Item!]!", arguments: paging },
+        transfusion_graphql.FieldRule { parent_type: "Query", name: "items", child_type: "Item", output_type: "[Item!]!", arguments: item_args },
         transfusion_graphql.FieldRule { parent_type: "Query", name: "project", child_type: "Project", output_type: "Project", arguments: id.clone() },
         transfusion_graphql.FieldRule { parent_type: "Query", name: "item", child_type: "Item", output_type: "Item", arguments: id },
         transfusion_graphql.FieldRule { parent_type: "Project", name: "id", output_type: "Long!" },
@@ -44,7 +61,7 @@ pub fn graphql_rules() -> Vec<transfusion_graphql.FieldRule> {
 }
 
 pub fn graphql_schema() -> str {
-    match transfusion_graphql.schema_sdl(graphql_rules(), "Query", ["Long"]) {
+    match transfusion_graphql.schema_sdl_with_inputs(graphql_rules(), "Query", ["Long"], graphql_input_schema()) {
         .Ok(s) => move s,
         .Err(_) => "# Invalid GraphQL schema declaration\n",
     }
@@ -59,12 +76,44 @@ fn gql_list_values(raw: str, name: str) -> Result<str, str> {
     .Ok(std.text.from_utf8_slice(bytes) catch { _ => return .Err("invalid model response") })
 }
 
+// Filter names and enum values are fixed by the schema. Only validated numeric
+// values and fixed status constants are sent to the existing query-spec path.
+fn gql_items_filter(field: transfusion_graphql.Field, paging: str, inputs: transfusion_graphql.InputSchema) -> Result<str, str> {
+    let out = paging.clone()
+    let value = match transfusion_graphql.argument_value_with_inputs(field, item_filter_rule(), inputs) {
+        .Ok(v) => move v,
+        .Err(e) => return .Err(move e),
+    }
+    if value is .Some(filter) {
+        if filter.kind == "Null" { return .Ok(move out) }
+        for i: u64 in 0..filter.children.len() {
+            let v = filter.children[i]
+            if v.kind == "Null" { continue }
+            if v.member == "status" {
+                let status = match v.text {
+                    "OPEN" => "open",
+                    "IN_PROGRESS" => "in_progress",
+                    "DONE" => "done",
+                    _ => return .Err("invalid item status"),
+                }
+                out = "${out}&status=${status}"
+            } else if v.member == "project_id" {
+                out = "${out}&project_id=${v.integer}"
+            } else if v.member == "priority" {
+                out = "${out}&priority=${v.integer}"
+            }
+        }
+    }
+    .Ok(move out)
+}
+
 pub fn execute_graphql(mut db: bsqlite.Database, raw: str, request_id: str) -> GraphqlReply needs { std.sys.Fs } {
-    let q = match transfusion_graphql.parse_request(raw) {
+    let inputs = graphql_input_schema()
+    let q = match transfusion_graphql.parse_request_with_inputs(raw, inputs) {
         .Ok(v) => move v,
         .Err(e) => return gql_error(400u16, e),
     }
-    let types = match transfusion_graphql.validated_types(q, graphql_rules(), "Query") {
+    let types = match transfusion_graphql.validated_types_with_inputs(q, graphql_rules(), "Query", inputs) {
         .Ok(v) => move v,
         .Err(e) => return gql_error(400u16, e),
     }
@@ -92,7 +141,13 @@ pub fn execute_graphql(mut db: bsqlite.Database, raw: str, request_id: str) -> G
         let offset = transfusion_graphql.argument(field, "offset") ?? GQL_DEFAULT_OFFSET
         let id = transfusion_graphql.argument(field, "id") ?? 0i64
         let list = field.name == "projects" || field.name == "items"
-        let filter = "limit=${limit}&offset=${offset}"
+        let paging = "limit=${limit}&offset=${offset}"
+        let filter = if field.name == "items" {
+            match gql_items_filter(field, paging, inputs) {
+                .Ok(v) => move v,
+                .Err(e) => return gql_error(400u16, e),
+            }
+        } else { move paging }
         let result = match field.name {
             "projects" => projects_list(mut db, filter, false, request_id),
             "items" => items_list(mut db, filter, false, request_id),

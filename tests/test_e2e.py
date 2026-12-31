@@ -721,14 +721,31 @@ def test_graphql_read_only_schema_projection_and_security():
             from graphql import build_schema, graphql_sync
 
             reference_schema = build_schema(sdl)
+            def reference_items(_info, limit=20, offset=0, filter=None):
+                matches = [item]
+                if filter:
+                    for key, value in filter.items():
+                        if value is None:
+                            continue
+                        if key == "status":
+                            value = value.lower()
+                        matches = [row for row in matches if row[key] == value]
+                return matches[offset:offset + limit]
+
             reference_root = {
                 "projects": lambda _info, limit=20, offset=0: [proj][offset:offset + limit],
-                "items": lambda _info, limit=20, offset=0: [item][offset:offset + limit],
+                "items": reference_items,
                 "project": lambda _info, id: proj if id == proj["id"] else None,
                 "item": lambda _info, id: item if id == item["id"] else None,
             }
             reference_cases = [
                 ("{ __typename projects { __typename id name } items { title project_id } }", None),
+                ("{ items(filter: {status: OPEN}) { id title } }", None),
+                ("{ items(filter: {status: DONE}) { id } }", None),
+                ("query Filter($f: ItemFilter) { items(filter: $f) { title } }", {"f": {"status": "OPEN", "project_id": proj["id"]}}),
+                ("query Filter($s: ItemStatus!, $p: Int) { items(filter: {status: $s, priority: $p}) { id } }", {"s": "OPEN"}),
+                ("{ items(filter: {status: null, project_id: null}) { id } }", None),
+                ("{ items(filter: {status: OPEN, priority: 3}) { id } items(filter: {priority: 3, status: OPEN}) { title } }", None),
                 ("query Compare($id: Int!, $n: Int = 2) { p: project(id: $id) { name } i: items(limit: $n){ id } }", {"id": proj["id"]}),
                 ("query Page($offset: Int) { projects(offset: $offset){ slug } }", None),
                 ("query Page($offset: Int) { projects(offset: $offset){ slug } }", {"offset": 0.0}),
@@ -810,6 +827,11 @@ def test_graphql_read_only_schema_projection_and_security():
             for query in (
                 "{ projects { password_hash } }", "{ items }", "{ item { title } }",
                 "{ items(limit: 21) { id } }", "{ items(offset: -1) { id } }",
+                "{ items(filter: {status: UNKNOWN}) { id } }",
+                '{ items(filter: {status: "OPEN"}) { id } }',
+                "{ items(filter: {priority: 6}) { id } }",
+                "{ items(filter: {status: OPEN, other: 1}) { id } }",
+                "{ items(filter: {status: OPEN, status: DONE}) { id } }",
                 "{ items(limit: null) { id } }", "{ items(limit: 1.0) { id } }", "{ items(limit: [1]) { id } }",
                 "{ items(limit: 2147483648) { id } }",
                 "{ items(limit: 99999999999999999999999999) { id } }",

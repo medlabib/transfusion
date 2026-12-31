@@ -129,7 +129,7 @@ curl -s http://127.0.0.1:8000/graphql \
 
 Export schemas offline for tooling with `./transfusion schema graphql > schema.graphql`, or use the `openapi`, `json`, or `agent` formats. No server or database is needed.
 
-See [GraphQL usage and limits](docs/graphql.md). All five built-in scalar types, nested list inputs, explicit null/default coercion, named operations, concrete fragments, selection merging, conditional directives, generated SDL and `__typename` are supported; mutations, subscriptions and full standard introspection are not implemented yet. The [roadmap](docs/roadmap.md) tracks these and the rest of the framework's next steps.
+See [GraphQL usage and limits](docs/graphql.md). All five built-in scalar types, lists, enums, input objects, explicit null/default coercion, named operations, concrete fragments, selection merging, conditional directives, generated SDL and `__typename` are supported; mutations, subscriptions and full standard introspection are not implemented yet. The [roadmap](docs/roadmap.md) tracks these and the rest of the framework's next steps.
 
 ```sh
 # Public discovery and JSON Schemas
@@ -219,7 +219,7 @@ blood test
 python3 -m pytest -q ports/query_spec/test_query_spec.py tests/test_e2e.py
 ```
 
-Latest workspace run on Linux `x86_64` with Blood `0.0.28`: `blood pkg lock` verified 14 dependencies, `blood check --all-errors` returned `ok: check`, `blood test` passed `29/29` (0 failed, 0 skipped, 0 refused), the native release build succeeded, and `pytest` passed `14` tests in `3.17s`. End-to-end tests cover live `transfusion redis-serve` with `.env` `AUTH`, 3-strike disconnects, `--aof` replay across restart, CRLF injection, `WRONGTYPE`, overflow guards, JWT `alg:none` rejection and revocation, HKDF `/api/v1/crypto/*`, CORS on `OPTIONS` and `GET`, `/metrics`, `/api/v1/schemas`, TLS 1.3, Admin UI, CSRF, RBAC, rate limits, MCP stdio/HTTP, GraphQL queries, typed scalar and list values, fragments, conditional directives, schema-derived type names, reference-executor comparisons and offline schema export.
+Latest workspace run on Linux `x86_64` with Blood `0.0.28`: `blood pkg lock` verified 14 dependencies, `blood check --all-errors` returned `ok: check`, `blood test` passed `33/33` (0 failed, 0 skipped, 0 refused), the native release build succeeded, and `pytest` passed `14` tests in `2.04s`. End-to-end tests cover live `transfusion redis-serve` with `.env` `AUTH`, 3-strike disconnects, `--aof` replay across restart, CRLF injection, `WRONGTYPE`, overflow guards, JWT `alg:none` rejection and revocation, HKDF `/api/v1/crypto/*`, CORS on `OPTIONS` and `GET`, `/metrics`, `/api/v1/schemas`, TLS 1.3, Admin UI, CSRF, RBAC, rate limits, MCP stdio/HTTP, GraphQL queries, typed scalar/list/enum/object inputs, fragments, conditional directives, schema-derived type names, reference-executor comparisons and offline schema export.
 
 Loopback benchmarks ran on the unstripped `0.3.0-alpha` release binary with the rate limit raised (200 keep-alive requests for `/health` and cached `HIT`, 100 for uncached `dry_run=1` `MISS`, 15 cold runs for `transfusion routes`). Latency and RSS were recorded prior to the `19456 KiB` Argon2id, `--aof`, and rename patches.
 

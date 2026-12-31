@@ -11,6 +11,9 @@ pub const MAX_INPUT_DEPTH: u64 = 8u64
 pub const MAX_INPUT_NODES: u64 = 256u64
 pub const MAX_BOUND_INPUT_NODES: u64 = 4096u64
 pub const MAX_LIST_ITEMS: u64 = 64u64
+pub const MAX_INPUT_SCHEMA_TYPES: u64 = 64u64
+pub const MAX_INPUT_OBJECT_FIELDS: u64 = 64u64
+pub const MAX_ENUM_VALUES: u64 = 128u64
 pub const MAX_OPERATIONS: u64 = 8u64
 pub const MAX_FRAGMENTS: u64 = 16u64
 pub const MAX_DOCUMENT_NODES: u64 = 256u64
@@ -27,7 +30,9 @@ pub struct ScalarValue {
     pub text: str = ""
     pub number: f64 = 0.0f64
     pub children: Vec<ScalarValue> = []
-    /// Internal metadata for variable references within literal lists.
+    /// Name of an input object member; empty for scalar and list elements.
+    pub member: str = ""
+    /// Internal metadata for variable references within literal inputs.
     pub variable: str = ""
     pub declared_type: str = ""
     pub nullable_without_default: bool = false
@@ -396,7 +401,8 @@ fn read_scalar(mut p: Parser) -> Option<ScalarValue> {
         if n == "true" { return .Some(ScalarValue { kind: "Boolean", integer: 1i64 }) }
         if n == "false" { return .Some(ScalarValue { kind: "Boolean" }) }
         if n == "null" { return .Some(ScalarValue { kind: "Null" }) }
-        return .None
+        if n.is_empty() { return .None }
+        return .Some(ScalarValue { kind: "Enum", text: move n })
     }
     read_number(mut p)
 }
@@ -459,15 +465,36 @@ fn coerce_scalar(value: ScalarValue, target: str) -> Option<ScalarValue> {
     .None
 }
 
-fn read_type(mut p: Parser, depth: u64) -> Option<str> {
+fn input_object(inputs: InputSchema, name: str) -> Option<InputObjectRule> {
+    for i: u64 in 0..inputs.objects.len() {
+        if inputs.objects[i].name == name { return .Some(inputs.objects[i].clone()) }
+    }
+    .None
+}
+
+fn input_enum(inputs: InputSchema, name: str) -> Option<EnumRule> {
+    for i: u64 in 0..inputs.enums.len() {
+        if inputs.enums[i].name == name { return .Some(inputs.enums[i].clone()) }
+    }
+    .None
+}
+
+fn input_type_name(inputs: InputSchema, name: str) -> bool {
+    if builtin_scalar(name) { return true }
+    for i: u64 in 0..inputs.objects.len() { if inputs.objects[i].name == name { return true } }
+    for i: u64 in 0..inputs.enums.len() { if inputs.enums[i].name == name { return true } }
+    false
+}
+
+fn read_type(mut p: Parser, depth: u64, inputs: InputSchema) -> Option<str> {
     if depth > MAX_INPUT_DEPTH { return .None }
     let name = if take(mut p, '[') {
-        let .Some(inner) = read_type(mut p, depth + 1u64) else { return .None }
+        let .Some(inner) = read_type(mut p, depth + 1u64, inputs) else { return .None }
         if !take(mut p, ']') { return .None }
         "[${inner}]"
     } else {
         let .Some(n) = read_name(mut p) else { return .None }
-        if !builtin_scalar(n) { return .None }
+        if !input_type_name(inputs, n) { return .None }
         move n
     }
     if take(mut p, '!') { name = "${name}!" }
@@ -479,9 +506,9 @@ fn nullable_type(t: str) -> str {
     t.clone()
 }
 
-fn valid_input_type(t: str) -> bool {
+fn valid_input_type(t: str, inputs: InputSchema) -> bool {
     let p = Parser { input: t.clone(), pos: 0u64 }
-    if read_type(mut p, 1u64) is .Some(v) { return p.pos == t.len() && v == t }
+    if read_type(mut p, 1u64, inputs) is .Some(v) { return p.pos == t.len() && v == t }
     false
 }
 
@@ -511,6 +538,19 @@ fn read_input_value(mut p: Parser, depth: u64, mut budget: u64, variables: bool)
         }
         return .Some(ScalarValue { kind: "List", children: move children })
     }
+    if take(mut p, '{') {
+        let children = Vec.new<ScalarValue>()
+        while !take(mut p, '}') {
+            if children.len() >= MAX_INPUT_OBJECT_FIELDS { return .None }
+            let .Some(name) = read_name(mut p) else { return .None }
+            if !take(mut p, ':') { return .None }
+            for i: u64 in 0..children.len() { if children[i].member == name { return .None } }
+            let .Some(child) = read_input_value(mut p, depth + 1u64, mut budget, variables) else { return .None }
+            child.member = move name
+            children.push(move child)
+        }
+        return .Some(ScalarValue { kind: "Object", children: move children })
+    }
     if variables && take(mut p, '$') {
         let .Some(name) = read_name(mut p) else { return .None }
         return .Some(ScalarValue { kind: "Variable", variable: move name })
@@ -518,7 +558,7 @@ fn read_input_value(mut p: Parser, depth: u64, mut budget: u64, variables: bool)
     read_scalar(mut p)
 }
 
-fn coerce_input(value: ScalarValue, target: str, depth: u64, mut budget: u64) -> Option<ScalarValue> {
+fn coerce_input(value: ScalarValue, target: str, depth: u64, mut budget: u64, inputs: InputSchema, from_json: bool) -> Option<ScalarValue> {
     if depth > MAX_INPUT_DEPTH || budget == 0u64 { return .None }
     budget -= 1u64
     let required = target.ends_with("!")
@@ -538,15 +578,64 @@ fn coerce_input(value: ScalarValue, target: str, depth: u64, mut budget: u64) ->
         if value.kind == "List" {
             if value.children.len() > MAX_LIST_ITEMS { return .None }
             for i: u64 in 0..value.children.len() {
-                let .Some(child) = coerce_input(value.children[i], inner, depth + 1u64, mut budget) else { return .None }
+                let .Some(child) = coerce_input(value.children[i], inner, depth + 1u64, mut budget, inputs, from_json) else { return .None }
                 children.push(move child)
             }
         } else {
             // GraphQL's list input coercion also wraps a single non-list value.
-            let .Some(child) = coerce_input(value, inner, depth + 1u64, mut budget) else { return .None }
+            let .Some(child) = coerce_input(value, inner, depth + 1u64, mut budget, inputs, from_json) else { return .None }
             children.push(move child)
         }
         return .Some(ScalarValue { kind: "List", children: move children })
+    }
+    if input_enum(inputs, t) is .Some(rule) {
+        if value.kind != "Enum" && !(from_json && value.kind == "String") { return .None }
+        for i: u64 in 0..rule.values.len() {
+            if rule.values[i] == value.text { return .Some(ScalarValue { kind: "Enum", text: value.text.clone() }) }
+        }
+        return .None
+    }
+    if input_object(inputs, t) is .Some(object) {
+        if value.kind != "Object" || value.children.len() > MAX_INPUT_OBJECT_FIELDS { return .None }
+        for i: u64 in 0..value.children.len() {
+            let known = false
+            for j: u64 in 0..object.fields.len() {
+                if object.fields[j].name == value.children[i].member { known = true; break }
+            }
+            if !known { return .None }
+            for j: u64 in 0..i { if value.children[j].member == value.children[i].member { return .None } }
+        }
+        let children = Vec.new<ScalarValue>()
+        for i: u64 in 0..object.fields.len() {
+            let field = object.fields[i]
+            let raw = rule_default(field)
+            let json = false
+            for j: u64 in 0..value.children.len() {
+                let member = value.children[j]
+                if member.member != field.name { continue }
+                if !member.declared_type.is_empty() {
+                    if !compatible_types(member.declared_type, field.scalar_type, 1u64) { return .None }
+                    if field.required && member.nullable_without_default && !non_null(rule_default(field)) { return .None }
+                }
+                if member.kind != "Omitted" {
+                    let actual = member.clone()
+                    // Location defaults permit nullable variable types in a
+                    // required position, never an explicit null runtime value.
+                    if non_null(rule_default(field)) { actual.nullable_without_default = false }
+                    raw = .Some(move actual)
+                    json = from_json
+                }
+                break
+            }
+            if raw is .Some(member) {
+                let target = if field.required { "${field.scalar_type}!" } else { field.scalar_type.clone() }
+                let .Some(child) = coerce_input(member, target, depth + 1u64, mut budget, inputs, json) else { return .None }
+                if child.kind == "Int" && (child.integer < field.min || child.integer > field.max) { return .None }
+                child.member = field.name.clone()
+                children.push(move child)
+            } else if field.required { return .None }
+        }
+        return .Some(ScalarValue { kind: "Object", children: move children })
     }
     coerce_scalar(value, t)
 }
@@ -554,9 +643,15 @@ fn coerce_input(value: ScalarValue, target: str, depth: u64, mut budget: u64) ->
 fn valid_input_value(value: ScalarValue, depth: u64, mut budget: u64) -> bool {
     if depth > MAX_INPUT_DEPTH || budget == 0u64 || !value.variable.is_empty() || !value.declared_type.is_empty() { return false }
     budget -= 1u64
-    if value.kind == "List" {
-        if value.children.len() > MAX_LIST_ITEMS { return false }
+    if value.kind == "List" || value.kind == "Object" {
+        let max = if value.kind == "List" { MAX_LIST_ITEMS } else { MAX_INPUT_OBJECT_FIELDS }
+        if value.children.len() > max { return false }
         for i: u64 in 0..value.children.len() {
+            let member = value.children[i].member
+            if value.kind == "Object" {
+                if !sdl_name(member) { return false }
+                for j: u64 in 0..i { if value.children[j].member == member { return false } }
+            } else if !member.is_empty() { return false }
             if !valid_input_value(value.children[i], depth + 1u64, mut budget) { return false }
         }
         return true
@@ -564,6 +659,7 @@ fn valid_input_value(value: ScalarValue, depth: u64, mut budget: u64) -> bool {
     if !value.children.is_empty() { return false }
     if value.kind == "Null" { return true }
     if value.kind == "Int" { return valid_integer_token(integer_token(value)) }
+    if value.kind == "Enum" { return valid_enum_value(value.text) }
     builtin_scalar(value.kind) && coerce_scalar(value, value.kind) is .Some(_)
 }
 
@@ -582,7 +678,7 @@ fn raw_argument(arg: Argument) -> Option<ScalarValue> {
     .Some(arg.scalar.clone() ?? ScalarValue { kind: arg.scalar_type.clone(), integer: arg.value })
 }
 
-fn read_variable_definitions(mut p: Parser) -> Result<Vec<VariableDefinition>, str> {
+fn read_variable_definitions(mut p: Parser, inputs: InputSchema) -> Result<Vec<VariableDefinition>, str> {
     let vars = Vec.new<VariableDefinition>()
     if !take(mut p, '(') { return .Ok(move vars) }
     while !take(mut p, ')') {
@@ -593,14 +689,14 @@ fn read_variable_definitions(mut p: Parser) -> Result<Vec<VariableDefinition>, s
             if vars[i].name == name { return .Err("duplicate variable declaration") }
         }
         if !take(mut p, ':') { return .Err("expected variable type") }
-        let .Some(t) = read_type(mut p, 1u64) else { return .Err("unsupported variable type") }
+        let .Some(t) = read_type(mut p, 1u64, inputs) else { return .Err("unsupported variable type") }
         let scalar_type = nullable_type(t)
         let required = t.ends_with("!")
         let default_value: Option<ScalarValue> = if take(mut p, '=') {
             let budget = MAX_INPUT_NODES
             let .Some(raw) = read_input_value(mut p, 1u64, mut budget, false) else { return .Err("invalid variable default") }
             let expanded_budget = MAX_INPUT_NODES
-            let .Some(v) = coerce_input(raw, scalar_type, 1u64, mut expanded_budget) else { return .Err("variable default type mismatch") }
+            let .Some(v) = coerce_input(raw, scalar_type, 1u64, mut expanded_budget, inputs, false) else { return .Err("variable default type mismatch") }
             if required && v.kind == "Null" { return .Err("non-null variable default cannot be null") }
             .Some(move v)
         } else { .None }
@@ -610,7 +706,7 @@ fn read_variable_definitions(mut p: Parser) -> Result<Vec<VariableDefinition>, s
     .Ok(move vars)
 }
 
-fn bind_variables(definitions: Vec<VariableDefinition>, supplied: Vec<VariableInput>) -> Result<Vec<Variable>, str> {
+fn bind_variables(definitions: Vec<VariableDefinition>, supplied: Vec<VariableInput>, inputs: InputSchema) -> Result<Vec<Variable>, str> {
     let vars = Vec.new<Variable>()
     for i: u64 in 0..definitions.len() {
         let d = definitions[i]
@@ -618,7 +714,7 @@ fn bind_variables(definitions: Vec<VariableDefinition>, supplied: Vec<VariableIn
         for j: u64 in 0..supplied.len() {
             if supplied[j].name == d.name {
                 let budget = MAX_INPUT_NODES
-                let .Some(v) = coerce_input(input_scalar(supplied[j]), d.scalar_type, 1u64, mut budget) else { return .Err("variable type mismatch: ${d.name}") }
+                let .Some(v) = coerce_input(input_scalar(supplied[j]), d.scalar_type, 1u64, mut budget, inputs, true) else { return .Err("variable type mismatch: ${d.name}") }
                 value = .Some(move v)
             }
         }
@@ -747,9 +843,18 @@ fn read_set(mut p: Parser, mut nodes: Vec<Selection>, parent: u64, depth: u64, m
 fn same_scalar(a: Option<ScalarValue>, b: Option<ScalarValue>) -> bool {
     if a is .Some(x) {
         if b is .Some(y) {
-            if x.kind != y.kind || x.integer != y.integer || x.text != y.text || x.number != y.number || x.variable != y.variable || x.children.len() != y.children.len() { return false }
+            if x.kind != y.kind || x.integer != y.integer || x.text != y.text || x.number != y.number || x.variable != y.variable || x.member != y.member || x.children.len() != y.children.len() { return false }
             for i: u64 in 0..x.children.len() {
-                if !same_scalar(.Some(x.children[i].clone()), .Some(y.children[i].clone())) { return false }
+                if x.kind == "Object" {
+                    let found = false
+                    for j: u64 in 0..y.children.len() {
+                        if x.children[i].member == y.children[j].member && same_scalar(.Some(x.children[i].clone()), .Some(y.children[j].clone())) {
+                            found = true
+                            break
+                        }
+                    }
+                    if !found { return false }
+                } else if !same_scalar(.Some(x.children[i].clone()), .Some(y.children[i].clone())) { return false }
             }
             return true
         }
@@ -933,6 +1038,7 @@ fn bind_input(value: ScalarValue, vars: Vec<Variable>, symbolic: bool, depth: u6
             let bound = if symbolic {
                 ScalarValue { kind: "Symbolic" }
             } else { v.value.clone() ?? ScalarValue { kind: "Omitted" } }
+            bound.member = value.member.clone()
             bound.declared_type = v.scalar_type.clone()
             bound.nullable_without_default = v.nullable_without_default
             return .Ok(move bound)
@@ -1027,8 +1133,15 @@ pub fn parse_with_variables(input: str, supplied: Vec<VariableInput>) -> Result<
 /// Parse a bounded document, select one operation by name and bind only its
 /// variables. All operations are syntax-checked and all spreads are bounded.
 pub fn parse_operation(input: str, operation_name: str, supplied: Vec<VariableInput>) -> Result<Query, str> {
+    parse_operation_with_inputs(input, operation_name, supplied, InputSchema {})
+}
+
+/// Parse variables using an explicit input schema. Pass the same schema to
+/// validation, SDL generation and argument_value_with_inputs.
+pub fn parse_operation_with_inputs(input: str, operation_name: str, supplied: Vec<VariableInput>, inputs: InputSchema) -> Result<Query, str> {
     if input.len() > MAX_QUERY_BYTES { return .Err("query byte limit exceeded") }
     if supplied.len() > MAX_VARIABLES { return .Err("variable budget exceeded") }
+    if validate_input_schema(inputs) is .Some(e) { return .Err(move e) }
     for i: u64 in 0..supplied.len() {
         let v = input_scalar(supplied[i])
         let budget = MAX_INPUT_NODES
@@ -1068,7 +1181,7 @@ pub fn parse_operation(input: str, operation_name: str, supplied: Vec<VariableIn
             let .Some(n) = read_name(mut p) else { return .Err("invalid operation name") }
             move n
         } else { "" }
-        let defs = match read_variable_definitions(mut p) {
+        let defs = match read_variable_definitions(mut p, inputs) {
             .Ok(v) => move v,
             .Err(e) => return .Err(move e),
         }
@@ -1118,7 +1231,7 @@ pub fn parse_operation(input: str, operation_name: str, supplied: Vec<VariableIn
         }
         if !found { return .Err("unused fragment: ${fragments[i].name}") }
     }
-    let vars = match bind_variables(operations[index].definitions, supplied) {
+    let vars = match bind_variables(operations[index].definitions, supplied, inputs) {
         .Ok(v) => move v,
         .Err(e) => return .Err(move e),
     }
@@ -1249,20 +1362,98 @@ pub struct ArgumentRule {
     pub scalar_default: Option<ScalarValue> = .None
 }
 
+pub struct EnumRule {
+    pub name: str
+    pub values: Vec<str>
+}
+
+pub struct InputObjectRule {
+    pub name: str
+    pub fields: Vec<ArgumentRule>
+}
+
+/// Named input types shared by parsing, validation and schema exports.
+pub struct InputSchema {
+    pub enums: Vec<EnumRule> = []
+    pub objects: Vec<InputObjectRule> = []
+}
+
+fn valid_enum_value(name: str) -> bool {
+    sdl_name(name) && name != "true" && name != "false" && name != "null"
+}
+
+fn argument_rule_valid(rule: ArgumentRule, inputs: InputSchema) -> bool {
+    sdl_name(rule.name) && valid_input_type(rule.scalar_type, inputs) && !rule.scalar_type.ends_with("!") &&
+        rule.min <= rule.max && rule.min >= -2147483648i64 && rule.max <= 2147483647i64 &&
+        !(rule.default_value is .Some(_) && rule.scalar_default is .Some(_))
+}
+
+/// Check named input declarations, defaults and required singular cycles.
+/// A nullable member or a list is allowed to break a recursive input cycle.
+pub fn validate_input_schema(inputs: InputSchema) -> Option<str> {
+    if inputs.enums.len() + inputs.objects.len() > MAX_INPUT_SCHEMA_TYPES { return .Some("input schema type budget exceeded") }
+    let names = Vec.new<str>()
+    for i: u64 in 0..inputs.enums.len() {
+        let en = inputs.enums[i]
+        if !sdl_name(en.name) || builtin_scalar(en.name) || en.values.is_empty() || en.values.len() > MAX_ENUM_VALUES { return .Some("invalid enum declaration") }
+        for j: u64 in 0..names.len() { if names[j] == en.name { return .Some("duplicate input type") } }
+        names.push(en.name.clone())
+        for j: u64 in 0..en.values.len() {
+            if !valid_enum_value(en.values[j]) { return .Some("invalid enum value") }
+            for k: u64 in 0..j { if en.values[k] == en.values[j] { return .Some("duplicate enum value") } }
+        }
+    }
+    for i: u64 in 0..inputs.objects.len() {
+        let object = inputs.objects[i]
+        if !sdl_name(object.name) || builtin_scalar(object.name) || object.fields.is_empty() || object.fields.len() > MAX_INPUT_OBJECT_FIELDS { return .Some("invalid input object declaration") }
+        for j: u64 in 0..names.len() { if names[j] == object.name { return .Some("duplicate input type") } }
+        names.push(object.name.clone())
+        for j: u64 in 0..object.fields.len() {
+            let rule = object.fields[j]
+            if !argument_rule_valid(rule, inputs) { return .Some("invalid input member declaration") }
+            for k: u64 in 0..j { if object.fields[k].name == rule.name { return .Some("duplicate input member") } }
+        }
+    }
+    for i: u64 in 0..inputs.objects.len() {
+        let start = inputs.objects[i].name
+        let reachable = Vec.new<str>()
+        reachable.push(start.clone())
+        let index = 0u64
+        while index < reachable.len() {
+            let .Some(object) = input_object(inputs, reachable[index]) else { return .Some("unknown input object") }
+            index += 1u64
+            for j: u64 in 0..object.fields.len() {
+                let rule = object.fields[j]
+                if !rule.required || input_object(inputs, rule.scalar_type) is .None { continue }
+                if rule.scalar_type == start { return .Some("required singular input cycle") }
+                add_condition(mut reachable, rule.scalar_type)
+            }
+        }
+        for j: u64 in 0..inputs.objects[i].fields.len() {
+            let rule = inputs.objects[i].fields[j]
+            if rule_default(rule) is .Some(d) {
+                let budget = MAX_INPUT_NODES
+                if !valid_input_value(d, 1u64, mut budget) || checked_value(d, rule, inputs) is .Err(_) { return .Some("invalid input member default") }
+            }
+        }
+    }
+    .None
+}
+
 fn rule_default(rule: ArgumentRule) -> Option<ScalarValue> {
     if rule.scalar_default is .Some(v) { return .Some(v.clone()) }
     if rule.default_value is .Some(i) { return .Some(ScalarValue { kind: "Int", integer: i }) }
     .None
 }
 
-fn checked_value(value: ScalarValue, rule: ArgumentRule) -> Result<ScalarValue, str> {
-    if !valid_input_type(rule.scalar_type) || rule.scalar_type.ends_with("!") { return .Err("invalid argument type rule") }
+fn checked_value(value: ScalarValue, rule: ArgumentRule, inputs: InputSchema) -> Result<ScalarValue, str> {
+    if !argument_rule_valid(rule, inputs) { return .Err("invalid argument type rule") }
     if value.kind == "Null" {
         if rule.required { return .Err("required argument cannot be null: ${rule.name}") }
         return .Ok(value.clone())
     }
     let budget = MAX_INPUT_NODES
-    let .Some(coerced) = coerce_input(value, rule.scalar_type, 1u64, mut budget) else { return .Err("argument type mismatch: ${rule.name}") }
+    let .Some(coerced) = coerce_input(value, rule.scalar_type, 1u64, mut budget, inputs, false) else { return .Err("argument type mismatch: ${rule.name}") }
     if coerced.kind == "Int" && (coerced.integer < rule.min || coerced.integer > rule.max) { return .Err("argument out of range: ${rule.name}") }
     .Ok(move coerced)
 }
@@ -1270,7 +1461,11 @@ fn checked_value(value: ScalarValue, rule: ArgumentRule) -> Result<ScalarValue, 
 /// Resolve an argument using its declared type and default. None is omission;
 /// Some(Null) is an explicit null value, which never activates a default.
 pub fn argument_value(field: Field, rule: ArgumentRule) -> Result<Option<ScalarValue>, str> {
-    if !valid_input_type(rule.scalar_type) || rule.scalar_type.ends_with("!") { return .Err("invalid argument type rule") }
+    argument_value_with_inputs(field, rule, InputSchema {})
+}
+
+pub fn argument_value_with_inputs(field: Field, rule: ArgumentRule, inputs: InputSchema) -> Result<Option<ScalarValue>, str> {
+    if !argument_rule_valid(rule, inputs) { return .Err("invalid argument type rule") }
     let raw = rule_default(rule)
     for i: u64 in 0..field.arguments.len() {
         let arg = field.arguments[i]
@@ -1283,7 +1478,7 @@ pub fn argument_value(field: Field, rule: ArgumentRule) -> Result<Option<ScalarV
         break
     }
     if raw is .Some(v) {
-        let value = match checked_value(v, rule) {
+        let value = match checked_value(v, rule, inputs) {
             .Ok(s) => move s,
             .Err(e) => return .Err(move e),
         }
@@ -1305,7 +1500,11 @@ pub struct FieldRule {
 /// Validate the entire query before any resolver runs. Parent types are resolved
 /// from the schema, not from user input or the shape of the returned JSON.
 pub fn validate(query: Query, rules: Vec<FieldRule>, root_type: str) -> Option<str> {
-    match validated_types(query, rules, root_type) {
+    validate_with_inputs(query, rules, root_type, InputSchema {})
+}
+
+pub fn validate_with_inputs(query: Query, rules: Vec<FieldRule>, root_type: str, inputs: InputSchema) -> Option<str> {
+    match validated_types_with_inputs(query, rules, root_type, inputs) {
         .Ok(_) => .None,
         .Err(e) => .Some(move e),
     }
@@ -1314,14 +1513,19 @@ pub fn validate(query: Query, rules: Vec<FieldRule>, root_type: str) -> Option<s
 /// Return schema object types indexed by field ID (zero is the root).
 /// Scalars have an empty type-map entry.
 pub fn validated_types(query: Query, rules: Vec<FieldRule>, root_type: str) -> Result<Vec<str>, str> {
-    for i: u64 in 0..query.other_operations.len() {
-        let other = Query { operation_name: "", fields: query.other_operations[i].clone() }
-        if validate_fields(other, rules, root_type, true) is .Err(e) { return .Err(move e) }
-    }
-    validate_fields(query, rules, root_type, false)
+    validated_types_with_inputs(query, rules, root_type, InputSchema {})
 }
 
-fn validate_fields(query: Query, rules: Vec<FieldRule>, root_type: str, symbolic: bool) -> Result<Vec<str>, str> {
+pub fn validated_types_with_inputs(query: Query, rules: Vec<FieldRule>, root_type: str, inputs: InputSchema) -> Result<Vec<str>, str> {
+    if validate_input_schema(inputs) is .Some(e) { return .Err(move e) }
+    for i: u64 in 0..query.other_operations.len() {
+        let other = Query { operation_name: "", fields: query.other_operations[i].clone() }
+        if validate_fields(other, rules, root_type, true, inputs) is .Err(e) { return .Err(move e) }
+    }
+    validate_fields(query, rules, root_type, false, inputs)
+}
+
+fn validate_fields(query: Query, rules: Vec<FieldRule>, root_type: str, symbolic: bool, inputs: InputSchema) -> Result<Vec<str>, str> {
     let types = Vec.new<str>()
     types.push(root_type.clone())
     for i: u64 in 0..query.fields.len() {
@@ -1357,7 +1561,7 @@ fn validate_fields(query: Query, rules: Vec<FieldRule>, root_type: str, symbolic
                         if ar.required && !non_null(rule_default(ar)) && arg.nullable_without_default { return .Err("nullable variable cannot supply required argument: ${arg.name}") }
                     }
                     if raw_argument(arg) is .Some(v) {
-                        if checked_value(v, ar) is .Err(e) { return .Err(move e) }
+                        if checked_value(v, ar, inputs) is .Err(e) { return .Err(move e) }
                     }
                     break
                 }
@@ -1372,7 +1576,7 @@ fn validate_fields(query: Query, rules: Vec<FieldRule>, root_type: str, symbolic
                     }
                     if declared { continue }
                 }
-                if argument_value(field, ar) is .Err(e) { return .Err(move e) }
+                if argument_value_with_inputs(field, ar, inputs) is .Err(e) { return .Err(move e) }
             }
             types.push(rule.child_type.clone())
             break
@@ -1414,11 +1618,16 @@ fn sdl_named_type(raw: str) -> Option<(str, bool)> {
 /// Render an SDL schema from the same rules used by query validation.
 /// This subset describes named scalars and object/list fields with scalar arguments.
 pub fn schema_sdl(rules: Vec<FieldRule>, root_type: str, custom_scalars: Vec<str>) -> Result<str, str> {
+    schema_sdl_with_inputs(rules, root_type, custom_scalars, InputSchema {})
+}
+
+pub fn schema_sdl_with_inputs(rules: Vec<FieldRule>, root_type: str, custom_scalars: Vec<str>, inputs: InputSchema) -> Result<str, str> {
+    if validate_input_schema(inputs) is .Some(e) { return .Err(move e) }
     let out = std.bytes.Bytes.new()
     let parents = Vec.new<str>()
     for i: u64 in 0..rules.len() {
         let rule = rules[i]
-        if !sdl_name(rule.parent_type) || !sdl_name(rule.name) || rule.output_type.is_empty() || builtin_scalar(rule.parent_type) { return .Err("invalid SDL field declaration") }
+        if !sdl_name(rule.parent_type) || !sdl_name(rule.name) || rule.output_type.is_empty() || input_type_name(inputs, rule.parent_type) { return .Err("invalid SDL field declaration") }
         let found = false
         for j: u64 in 0..parents.len() {
             if parents[j] == rule.parent_type { found = true; break }
@@ -1435,7 +1644,7 @@ pub fn schema_sdl(rules: Vec<FieldRule>, root_type: str, custom_scalars: Vec<str
     if !root_found { return .Err("missing query root type") }
     for i: u64 in 0..custom_scalars.len() {
         let scalar = custom_scalars[i]
-        if !sdl_name(scalar) || builtin_scalar(scalar) { return .Err("invalid custom scalar") }
+        if !sdl_name(scalar) || input_type_name(inputs, scalar) { return .Err("invalid custom scalar") }
         for j: u64 in 0..i {
             if custom_scalars[j] == scalar { return .Err("duplicate custom scalar") }
         }
@@ -1443,6 +1652,22 @@ pub fn schema_sdl(rules: Vec<FieldRule>, root_type: str, custom_scalars: Vec<str
             if parents[j] == scalar { return .Err("custom scalar conflicts with object type") }
         }
         out.push_str("scalar ${scalar}\n\n")
+    }
+    for i: u64 in 0..inputs.enums.len() {
+        let en = inputs.enums[i]
+        out.push_str("enum ${en.name} {\n")
+        for j: u64 in 0..en.values.len() { out.push_str("  ${en.values[j]}\n") }
+        out.push_str("}\n\n")
+    }
+    for i: u64 in 0..inputs.objects.len() {
+        let object = inputs.objects[i]
+        out.push_str("input ${object.name} {\n")
+        for j: u64 in 0..object.fields.len() {
+            out.push_str("  ")
+            if append_argument_sdl(mut out, object.fields[j], inputs) is .Some(e) { return .Err(move e) }
+            out.push_str("\n")
+        }
+        out.push_str("}\n\n")
     }
     if root_type != "Query" {
         out.push_str("schema { query: ${root_type} }\n\n")
@@ -1455,7 +1680,7 @@ pub fn schema_sdl(rules: Vec<FieldRule>, root_type: str, custom_scalars: Vec<str
             let rule = rules[j]
             if rule.parent_type != parent { continue }
             let .Some((named, list)) = sdl_named_type(rule.output_type) else { return .Err("invalid SDL output type") }
-            let scalar = builtin_scalar(named)
+            let scalar = builtin_scalar(named) || input_enum(inputs, named) is .Some(_)
             for k: u64 in 0..custom_scalars.len() {
                 if custom_scalars[k] == named { scalar = true }
             }
@@ -1473,21 +1698,11 @@ pub fn schema_sdl(rules: Vec<FieldRule>, root_type: str, custom_scalars: Vec<str
                 out.push_str("(")
                 for a: u64 in 0..rule.arguments.len() {
                     let arg = rule.arguments[a]
-                    if !sdl_name(arg.name) || !valid_input_type(arg.scalar_type) || arg.scalar_type.ends_with("!") || arg.min > arg.max || arg.min < -2147483648i64 || arg.max > 2147483647i64 { return .Err("invalid SDL argument rule") }
-                    if arg.default_value is .Some(_) && arg.scalar_default is .Some(_) { return .Err("ambiguous SDL argument default") }
                     for k: u64 in 0..a {
                         if rule.arguments[k].name == arg.name { return .Err("duplicate SDL argument") }
                     }
                     if a > 0u64 { out.push_str(", ") }
-                    out.push_str("${arg.name}: ${arg.scalar_type}")
-                    if arg.required { out.push_str("!") }
-                    if rule_default(arg) is .Some(d) {
-                        let v = match checked_value(d, arg) {
-                            .Ok(s) => move s,
-                            .Err(e) => return .Err(move e),
-                        }
-                        out.push_str(" = ${scalar_literal(v)}")
-                    }
+                    if append_argument_sdl(mut out, arg, inputs) is .Some(e) { return .Err(move e) }
                 }
                 out.push_str(")")
             }
@@ -1498,17 +1713,35 @@ pub fn schema_sdl(rules: Vec<FieldRule>, root_type: str, custom_scalars: Vec<str
     .Ok(out.to_str() ?? "")
 }
 
+fn append_argument_sdl(mut out: std.bytes.Bytes, arg: ArgumentRule, inputs: InputSchema) -> Option<str> {
+    if !argument_rule_valid(arg, inputs) { return .Some("invalid SDL argument rule") }
+    out.push_str("${arg.name}: ${arg.scalar_type}")
+    if arg.required { out.push_str("!") }
+    if rule_default(arg) is .Some(d) {
+        let budget = MAX_INPUT_NODES
+        if !valid_input_value(d, 1u64, mut budget) { return .Some("invalid default value") }
+        let v = match checked_value(d, arg, inputs) {
+            .Ok(x) => move x,
+            .Err(e) => return .Some(move e),
+        }
+        out.push_str(" = ${scalar_literal(v)}")
+    }
+    .None
+}
+
 fn scalar_literal(value: ScalarValue) -> str {
-    if value.kind == "List" {
+    if value.kind == "List" || value.kind == "Object" {
         let out = std.bytes.Bytes.new()
-        out.push_str("[")
+        out.push_str(if value.kind == "List" { "[" } else { "{" })
         for i: u64 in 0..value.children.len() {
             if i > 0u64 { out.push_str(", ") }
+            if value.kind == "Object" { out.push_str("${value.children[i].member}: ") }
             out.push_str(scalar_literal(value.children[i]))
         }
-        out.push_str("]")
+        out.push_str(if value.kind == "List" { "]" } else { "}" })
         return out.to_str() ?? "[]"
     }
+    if value.kind == "Enum" { return value.text.clone() }
     if value.kind == "Null" { return "null" }
     if value.kind == "Boolean" { return if value.integer == 1i64 { "true" } else { "false" } }
     if value.kind == "String" || value.kind == "ID" { return quote(value.text) }
@@ -1532,6 +1765,20 @@ fn json_input(cur: std.json.Cursor, depth: u64, mut budget: u64) -> Option<Scala
             children.push(move v)
         }
         return .Some(ScalarValue { kind: "List", children: move children })
+    }
+    if kind is .Object {
+        let object = cur
+        let children = Vec.new<ScalarValue>()
+        while true {
+            let .Some(field) = (object.next_field() catch { _ => return .None }) else { break }
+            if children.len() >= MAX_INPUT_OBJECT_FIELDS { return .None }
+            let name = field.key_str() catch { _ => return .None }
+            for i: u64 in 0..children.len() { if children[i].member == name { return .None } }
+            let .Some(v) = json_input(field.value, depth + 1u64, mut budget) else { return .None }
+            v.member = move name
+            children.push(move v)
+        }
+        return .Some(ScalarValue { kind: "Object", children: move children })
     }
     if kind is .Null { return .Some(ScalarValue { kind: "Null" }) }
     if kind is .Str {
@@ -1559,6 +1806,10 @@ fn json_input(cur: std.json.Cursor, depth: u64, mut budget: u64) -> Option<Scala
 /// Accept a single JSON request object. Reject ambiguous duplicate keys, batch
 /// requests, trailing documents, and invalid variable values.
 pub fn parse_request(raw: str) -> Result<Query, str> {
+    parse_request_with_inputs(raw, InputSchema {})
+}
+
+pub fn parse_request_with_inputs(raw: str, inputs: InputSchema) -> Result<Query, str> {
     if raw.len() > 32768u64 { return .Err("request byte limit exceeded") }
     if !valid_json_unicode(raw) { return .Err("invalid JSON Unicode escape") }
     let bytes: [u8] = raw
@@ -1614,7 +1865,7 @@ pub fn parse_request(raw: str) -> Result<Query, str> {
             _ => return .Err("unknown request field"),
         }
     }
-    let q = match parse_operation(query_text, operation, supplied) {
+    let q = match parse_operation_with_inputs(query_text, operation, supplied, inputs) {
         .Ok(v) => move v,
         .Err(e) => return .Err(move e),
     }

@@ -421,3 +421,115 @@ test "list input syntax aliases and bounded variable expansion" {
     for i: u64 in 0..64u64 { repeated = "${repeated} f${i}:x(items:$$v)" }
     assert parse_with_variables("${repeated}}", [bound]) is .Err(_)
 }
+
+fn example_inputs() -> InputSchema {
+    InputSchema {
+        enums: [EnumRule { name: "Status", values: ["OPEN", "CLOSED"] }],
+        objects: [
+            InputObjectRule { name: "Filter", fields: [
+                ArgumentRule { name: "status", scalar_type: "Status", required: true },
+                ArgumentRule { name: "limit", required: true, min: 1i64, max: 20i64, default_value: .Some(5i64) },
+                ArgumentRule { name: "text", scalar_type: "String" },
+                ArgumentRule { name: "ids", scalar_type: "[ID!]" },
+                ArgumentRule { name: "child", scalar_type: "Filter" },
+            ] },
+        ],
+    }
+}
+
+test "named input schema enum and object coercion share generated SDL" {
+    let inputs = example_inputs()
+    let rule = ArgumentRule { name: "filter", scalar_type: "Filter", required: true }
+    let rules: Vec<FieldRule> = [FieldRule { parent_type: "Query", name: "search", output_type: "Status", arguments: [rule.clone()] }]
+    assert validate_input_schema(inputs) is .None
+    let .Ok(sdl) = schema_sdl_with_inputs(rules, "Query", [], inputs) else { assert false; return }
+    assert sdl == "enum Status {\n  OPEN\n  CLOSED\n}\n\ninput Filter {\n  status: Status!\n  limit: Int! = 5\n  text: String\n  ids: [ID!]\n  child: Filter\n}\n\ntype Query {\n  search(filter: Filter!): Status\n}\n"
+    let .Ok(q) = parse_operation_with_inputs("{ search(filter: { status: OPEN, ids: [1, \"two\"], text: null, child: {status: CLOSED} }) }", "", [], inputs) else { assert false; return }
+    assert validate_with_inputs(q, rules, "Query", inputs) is .None
+    let .Ok(.Some(v)) = argument_value_with_inputs(q.fields[0], rule, inputs) else { assert false; return }
+    assert v.kind == "Object" && v.children.len() == 5u64
+    assert v.children[0].member == "status" && v.children[0].kind == "Enum" && v.children[0].text == "OPEN"
+    assert v.children[1].member == "limit" && v.children[1].integer == 5i64
+    assert v.children[2].kind == "Null"
+    assert v.children[3].children[0].text == "1" && v.children[3].children[1].text == "two"
+    assert v.children[4].children[0].text == "CLOSED" && v.children[4].children[1].integer == 5i64
+    let .Ok(merged) = parse("{ search(filter: {status: OPEN, limit: 2}) search(filter: {limit: 2, status: OPEN}) }") else { assert false; return }
+    assert merged.fields.len() == 1u64
+    assert validate_with_inputs(merged, rules, "Query", inputs) is .None
+    assert parse("{ search(filter: { status: OPEN }) search(filter: { status: CLOSED }) }") is .Err(_)
+    assert parse("{ search(filter: {status: OPEN, status: CLOSED}) }") is .Err(_)
+}
+
+test "object JSON variables and nested reference defaults preserve omission and explicit null" {
+    let inputs = example_inputs()
+    let rule = ArgumentRule { name: "filter", scalar_type: "Filter", required: true }
+    let rules: Vec<FieldRule> = [FieldRule { parent_type: "Query", name: "search", arguments: [rule.clone()] }]
+    let request = "{\"query\":\"query Q($$f: Filter!) { search(filter: $$f) }\",\"variables\":{\"f\":{\"status\":\"OPEN\",\"ids\":[1,\"2\"],\"child\":{\"status\":\"CLOSED\",\"limit\":2}}}}"
+    let .Ok(q) = parse_request_with_inputs(request, inputs) else { assert false; return }
+    assert validate_with_inputs(q, rules, "Query", inputs) is .None
+    let .Ok(.Some(v)) = argument_value_with_inputs(q.fields[0], rule, inputs) else { assert false; return }
+    assert v.children.len() == 4u64 && v.children[0].text == "OPEN" && v.children[1].integer == 5i64
+    assert v.children[2].member == "ids" && v.children[3].children[1].integer == 2i64
+    let .Ok(literal) = parse_operation_with_inputs("query Q($$status: Status! = CLOSED, $$limit: Int, $$text: String) { search(filter: {status: $$status, limit: $$limit, text: $$text}) }", "", [], inputs) else { assert false; return }
+    assert validate_with_inputs(literal, rules, "Query", inputs) is .None
+    let .Ok(.Some(v2)) = argument_value_with_inputs(literal.fields[0], rule, inputs) else { assert false; return }
+    assert v2.children.len() == 2u64 && v2.children[0].text == "CLOSED" && v2.children[1].integer == 5i64
+    let .Ok(explicit) = parse_request_with_inputs("{\"query\":\"query Q($$text: String) { search(filter: {status: OPEN, text: $$text}) }\",\"variables\":{\"text\":null}}", inputs) else { assert false; return }
+    let .Ok(.Some(v3)) = argument_value_with_inputs(explicit.fields[0], rule, inputs) else { assert false; return }
+    assert v3.children[2].member == "text" && v3.children[2].kind == "Null"
+    let .Ok(bad_null) = parse_request_with_inputs("{\"query\":\"query Q($$limit: Int) { search(filter: {status: OPEN, limit: $$limit}) }\",\"variables\":{\"limit\":null}}", inputs) else { assert false; return }
+    assert validate_with_inputs(bad_null, rules, "Query", inputs) is .Some(_)
+    let .Ok(bad_type) = parse_operation_with_inputs("query Q($$s: String! = \"OPEN\") { search(filter: {status: $$s}) }", "", [], inputs) else { assert false; return }
+    assert validate_with_inputs(bad_type, rules, "Query", inputs) is .Some(_)
+    let .Ok(other) = parse_operation_with_inputs("query A { search(filter: {status: OPEN}) } query B($$s: Status!) { search(filter: {status: $$s}) }", "A", [], inputs) else { assert false; return }
+    assert validate_with_inputs(other, rules, "Query", inputs) is .None
+    let .Ok(other_bad) = parse_operation_with_inputs("query A { search(filter: {status: OPEN}) } query B($$s: String!) { search(filter: {status: $$s}) }", "A", [], inputs) else { assert false; return }
+    assert validate_with_inputs(other_bad, rules, "Query", inputs) is .Some(_)
+}
+
+test "reject undeclared enum values unknown members recursive defaults and invalid schemas" {
+    let inputs = example_inputs()
+    let rule = ArgumentRule { name: "filter", scalar_type: "Filter", required: true }
+    let rules: Vec<FieldRule> = [FieldRule { parent_type: "Query", name: "search", output_type: "Int", arguments: [rule.clone()] }]
+    let invalid = [
+        "{ search(filter: {status: UNKNOWN}) }", "{ search(filter: {status: \"OPEN\"}) }",
+        "{ search(filter: {status: null}) }", "{ search(filter: {}) }",
+        "{ search(filter: {status: OPEN, limit: 21}) }", "{ search(filter: {status: OPEN, secret: 1}) }",
+        "{ search(filter: {status: OPEN, ids: [null]}) }", "{ search(filter: OPEN) }"
+    ]
+    for i: u64 in 0..invalid.len() {
+        let .Ok(q) = parse(invalid[i]) else { assert false; return }
+        assert validate_with_inputs(q, rules, "Query", inputs) is .Some(_)
+    }
+    assert parse_operation_with_inputs("query Q($$f: Filter! = {status: \"OPEN\"}) { search(filter: $$f) }", "", [], inputs) is .Err(_)
+    assert parse_request_with_inputs("{\"query\":\"query Q($$f: Filter!) {search(filter: $$f)}\",\"variables\":{\"f\":{\"status\":\"OPEN\",\"st\\u0061tus\":\"CLOSED\"}}}", inputs) is .Err(_)
+    assert parse_request_with_inputs("{\"query\":\"query Q($$f: Filter!) {search(filter: $$f)}\",\"variables\":{\"f\":{\"status\":\"UNKNOWN\"}}}", inputs) is .Err(_)
+    assert parse_request_with_inputs("{\"query\":\"query Q($$f: Filter!) {search(filter: $$f)}\",\"variables\":{\"f\":{\"status\":\"OPEN\",\"bad\":1}}}", inputs) is .Err(_)
+    let cycle = InputSchema { objects: [
+        InputObjectRule { name: "A", fields: [ArgumentRule { name: "b", scalar_type: "B", required: true }] },
+        InputObjectRule { name: "B", fields: [ArgumentRule { name: "a", scalar_type: "A", required: true }] },
+    ] }
+    assert validate_input_schema(cycle) is .Some(_)
+    let list_cycle = InputSchema { objects: [InputObjectRule { name: "A", fields: [ArgumentRule { name: "a", scalar_type: "[A!]", required: true }] }] }
+    assert validate_input_schema(list_cycle) is .None
+    let default_cycle = InputSchema { objects: [InputObjectRule { name: "A", fields: [ArgumentRule { name: "a", scalar_type: "A", scalar_default: .Some(ScalarValue { kind: "Object" }) }] }] }
+    assert validate_input_schema(default_cycle) is .Some(_)
+    assert validate_input_schema(InputSchema { enums: [EnumRule { name: "Int", values: ["X"] }] }) is .Some(_)
+    assert validate_input_schema(InputSchema { enums: [EnumRule { name: "Status", values: ["null"] }] }) is .Some(_)
+    assert validate_input_schema(InputSchema { enums: [EnumRule { name: "Status", values: ["X", "X"] }] }) is .Some(_)
+    assert schema_sdl_with_inputs([FieldRule { parent_type: "Status", name: "x", output_type: "Int" }], "Status", [], inputs) is .Err(_)
+    assert schema_sdl_with_inputs(rules, "Query", ["Filter"], inputs) is .Err(_)
+}
+
+test "input schema object and enum default SDL" {
+    let inputs = example_inputs()
+    let rule = ArgumentRule { name: "filter", scalar_type: "Filter", scalar_default: .Some(ScalarValue { kind: "Object", children: [
+        ScalarValue { kind: "Enum", member: "status", text: "OPEN" }
+    ] }) }
+    let rules: Vec<FieldRule> = [FieldRule { parent_type: "Query", name: "search", output_type: "Int", arguments: [rule.clone()] }]
+    let .Ok(sdl) = schema_sdl_with_inputs(rules, "Query", [], inputs) else { assert false; return }
+    assert sdl.contains("search(filter: Filter = {status: OPEN, limit: 5}): Int")
+    let .Ok(q) = parse("{ search }") else { assert false; return }
+    let .Ok(.Some(v)) = argument_value_with_inputs(q.fields[0], rule, inputs) else { assert false; return }
+    assert v.children[0].text == "OPEN" && v.children[1].integer == 5i64
+}

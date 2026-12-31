@@ -63,7 +63,7 @@ query Tasks {
 
 Send `operationName: "Catalog"` to execute only that operation. All operations are checked against the schema without executing unselected operations. Compatible repeated selections merge in first-occurrence order; conflicting aliases, arguments or concrete type conditions are rejected.
 
-Variable declarations and standalone argument rules support the five built-in scalar types (`Int`, `Boolean`, `String`, `Float`, `ID`), their non-null forms, and typed defaults. String literals support Unicode escapes and block strings. Float inputs must be finite; Int inputs must fit a signed 32-bit integer. An ID accepts a string or integer and is returned to a resolver as text. Lists of built-in scalars are supported, including nested lists, element and outer nullability, list defaults, JSON arrays and variables inside literal lists.
+Variable declarations and standalone argument rules support the five built-in scalar types (`Int`, `Boolean`, `String`, `Float`, `ID`), their non-null forms, and typed defaults. String literals support Unicode escapes and block strings. Float inputs must be finite; Int inputs must fit a signed 32-bit integer. An ID accepts a string or integer and is returned to a resolver as text. Lists, enums and named input objects are supported, including nested lists/objects, element and outer nullability, typed defaults, and variables inside literals. JSON variables accept enum names as strings; GraphQL enum literals are unquoted names.
 
 An omitted nullable variable leaves an argument unset, so its schema default applies. Explicit null is distinct and never activates a default. Required positions reject null. A nullable variable without a non-null default can supply a required argument only when that argument has a non-null default. The current project/item arguments remain Int; pagination uses non-null arguments with defaults to prevent explicitly null pagination from bypassing the bounds. Undeclared or unused variables, duplicate definitions and duplicate JSON keys are rejected.
 
@@ -81,6 +81,26 @@ query Catalog($showDescription: Boolean! = false) {
 ```
 
 The `if` argument accepts a Boolean literal or a Boolean variable that is non-null or has a default. Both directives can be applied to one selection; all conditions must pass. Merged selections execute if any occurrence is included, and skipped occurrences do not contribute projected subfields. Skipped fields still count toward budgets and must be valid in the schema. A skipped root field does not call its resolver.
+
+The item collection also accepts a typed filter:
+
+```graphql
+query Tasks($filter: ItemFilter) {
+  items(filter: $filter, limit: 10) {
+    id
+    title
+    status
+  }
+}
+```
+
+Example JSON variables:
+
+```json
+{"filter":{"status":"OPEN","priority":3,"project_id":1}}
+```
+
+The allowed statuses are `OPEN`, `IN_PROGRESS` and `DONE` (the output status remains the existing string). Priority is bounded to 1–5; project IDs are positive Ints. Omitted or explicitly null filter members do not constrain the collection. All supplied non-null members are combined with AND and passed through the existing parameterized model query path.
 
 Export the schema as SDL without starting the server or configuring credentials:
 
@@ -106,7 +126,7 @@ Dep { name: "transfusion_graphql", source: .Path { path: "libs/transfusion_graph
 The public API is in [graphql.blood](../libs/transfusion_graphql/src/graphql.blood).
 
 - `parse(document)` parses one query to a flat `Query` of fields and parent IDs. `parse_with_variables(document, inputs)` binds a vector of `VariableInput` values. `parse_operation(document, operation_name, inputs)` selects from a multi-operation document and expands fragments. `parse_request(json)` parses the HTTP JSON envelope and binds scalar variables. Native `VariableInput` retains its integer/Boolean API; supply other types using its `scalar` member, a `ScalarValue` with a `kind` and the relevant `text`, `number`, `integer`, or `children` member. `ScalarValue` is also the list input type: use `kind: "List"` and a vector of values in `children`.
-- `schema_sdl(rules, root_type, custom_scalars)` generates SDL from declared `output_type` and argument default values, rejecting inconsistent declarations.
+- `schema_sdl(rules, root_type, custom_scalars)` generates SDL from declared `output_type` and argument default values, rejecting inconsistent declarations. For named inputs, use `schema_sdl_with_inputs(..., inputs)`.
 - `validate(query, rules, root_type)` checks explicitly declared fields, scalar/object selection shape, allowed arguments and bounds. An empty `child_type` marks a scalar field.
 - `argument(field, name)` obtains a present Int argument. `argument_value(field, rule)` validates/coerces it against a typed `ArgumentRule` and applies its default when omitted; it returns `.None` for omission and `.Some(ScalarValue { kind: "Null" })` for explicit null. For a list argument use `scalar_type: "[ID!]"` and set `required: true` for the outer non-null marker. The type of each element and nested list is validated. A single non-list literal or JSON variable input can be wrapped into a list; a variable declared as a scalar cannot be used in a list-typed position.
 - `project(query, field_id, resolver_json)` projects trusted resolver JSON to only selected fields, respecting aliases and conditional directives. Check `Field.included` before invoking a custom resolver. A field ID is its zero-based index plus one; zero is the root.
@@ -140,6 +160,10 @@ if q.fields[0].included {
 }
 ```
 
+Use `InputSchema` to declare named `EnumRule` and `InputObjectRule` definitions. An enum input uses `ScalarValue { kind: "Enum", text: "OPEN" }`; an object uses `kind: "Object"` with `children` whose `member` names identify fields. The same `InputSchema` is used by `parse_operation_with_inputs`, `parse_request_with_inputs`, `validate_with_inputs`, `validated_types_with_inputs`, `argument_value_with_inputs` and `schema_sdl_with_inputs`. `validate_input_schema` rejects invalid declarations, unknown member types, ambiguous or recursive defaults, and unbroken required singular input cycles.
+
+For a complete native example, see [the application's ItemFilter schema and resolver](../src/graphql_api.blood) and [standalone input tests](../libs/transfusion_graphql/src/graphql_tests.blood).
+
 Always validate the parsed query against the application's declared schema before resolving it. The library does not decide which records or fields an authenticated caller is authorized to access.
 
 ## Limits
@@ -155,16 +179,17 @@ The framework exposes the project and item read methods with the same access pol
 | Raw document nodes / expansion steps per operation | 256 / 256 |
 | Arguments per field / variables per operation | 8 / 16 |
 | Decoded input string / numeric token | 4 KiB / 128 bytes |
-| Input nesting / list items / nodes per value | 8 / 64 / 256 |
+| Input nesting / list items or object members / nodes per value | 8 / 64 / 256 |
+| Named input types / enum values per type | 64 / 128 |
 | Bound input nodes per operation | 4,096 |
 | Root fields per HTTP request | 4 |
 | List size / offset | 1–20 (default 20) / 0–10,000 (default 0) |
 | Resolver projection | 4,096 nodes and 1 MiB per root |
 
-The accepted format supports anonymous or named queries, multiple named operations, concrete named and inline fragments, compatible selection merging, aliases, comments, nested selections in the library, all five built-in scalar argument and variable types and lists of them, null and defaults, and conditional directives. The built-in schema currently exposes only one level of project/item fields. Unused/undefined fragments, fragment cycles, duplicate arguments, and conflicting response keys are rejected. Interfaces and unions are not yet supported, so fragment conditions must match the concrete object type. The custom `Long` scalar represents database 64-bit integers; clients should handle integer precision appropriately.
+The accepted format supports anonymous or named queries, multiple named operations, concrete named and inline fragments, compatible selection merging, aliases, comments, nested selections in the library, all five built-in scalar argument and variable types, lists, enums, input objects, null and defaults, and conditional directives. The built-in schema currently exposes only one level of project/item fields. Unused/undefined fragments, fragment cycles, duplicate arguments, and conflicting response keys are rejected. Interfaces and unions are not yet supported, so fragment conditions must match the concrete object type. The custom `Long` scalar represents database 64-bit integers; clients should handle integer precision appropriately.
 
 Invalid request documents return HTTP 400 with `errors`; unsupported HTTP methods and media types return 405 and 415. Successful queries return 200. GraphQL responses use `application/graphql-response+json`; existing HTTP auth and CSRF errors use the framework's normal error envelope.
 
-Enums, input objects, custom input scalars, custom directives, abstract types, full standard introspection (`__schema` and `__type`), mutations, subscriptions, persisted queries and full GraphQL content negotiation are not implemented. See the [roadmap](roadmap.md) for what comes next.
+Custom input scalars, custom directives, abstract types, full standard introspection (`__schema` and `__type`), mutations, subscriptions, persisted queries and full GraphQL content negotiation are not implemented. See the [roadmap](roadmap.md) for what comes next.
 
 The native HTTP result is regression-tested against an independent graphql-core reference executor for the supported subset, using the generated SDL. This is a test dependency only, not part of the Blood runtime.
