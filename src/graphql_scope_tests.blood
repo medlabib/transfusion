@@ -1,0 +1,108 @@
+namespace transfusion
+
+fn make_graphql_scope_key(mut db: bsqlite.Database, name: str, role: str, scopes: str, tenant: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    match create_api_key(mut db, name, role, scopes, tenant, 3600i64) {
+        .Ok((_, raw)) => move raw,
+        .Err(_) => { assert false; "" },
+    }
+}
+
+fn dispatch_scoped_graphql(mut app: TransfusionApp, key: str, body: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    dispatch_raw(mut app, "POST /graphql HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer ${key}\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n${body}")
+}
+
+test "GraphQL scopes authorize the selected operation and its relationships before writes" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null } {
+        let db = bsqlite.Database.open_writer("/gql_scope_http.db", "")?
+        let _ = migrate(mut db) catch { e => { bsqlite.Database.close(move db); fail e } }
+        let read_key = make_graphql_scope_key(mut db, "reader", "user", "read", "tenant_a")
+        let write_key = make_graphql_scope_key(mut db, "writer", "user", "write", "tenant_a")
+        let user_delete_key = make_graphql_scope_key(mut db, "user-deleter", "user", "delete", "tenant_a")
+        let delete_key = make_graphql_scope_key(mut db, "deleter", "agent", "delete", "tenant_a")
+        let tenant_admin_key = make_graphql_scope_key(mut db, "tenant-admin", "agent", "admin", "tenant_a")
+        let default_admin_key = make_graphql_scope_key(mut db, "default-admin", "agent", "admin", "default")
+        let no_admin_key = make_graphql_scope_key(mut db, "no-admin", "agent", "read,write,delete", "default")
+        assert projects_create_for_tenant(mut db, "{\"name\":\"Tenant A\",\"slug\":\"a\"}", false, "pa", "tenant_a").status == 201u16
+        assert projects_create_for_tenant(mut db, "{\"name\":\"Tenant B\",\"slug\":\"b\"}", false, "pb", "tenant_b").status == 201u16
+        let app = TransfusionApp.new(move db, wb_cfg("master", ""))?
+        defer TransfusionApp.close(move app)
+
+        let read_doc = "{\"query\":\"query Read { a: projects { name } hidden: project(id: 2) { id } auditEvents @skip(if: true) { id } } mutation Write { createItem(input: {title: \\\"no\\\"}) { id } }\",\"operationName\":\"Read\"}"
+        let read_reply = dispatch_scoped_graphql(mut app, read_key, read_doc)
+        assert read_reply.starts_with("HTTP/1.1 200")
+        assert response_body(read_reply) == "{\"data\":{\"a\":[{\"name\":\"Tenant A\"}],\"hidden\":null}}"
+        assert dispatch_scoped_graphql(mut app, write_key, read_doc).starts_with("HTTP/1.1 403")
+        assert dispatch_scoped_graphql(mut app, write_key, "{\"query\":\"{ __schema { queryType { name } } }\"}").starts_with("HTTP/1.1 403")
+
+        let create_doc = "{\"query\":\"mutation { createItem(input: {title: \\\"one\\\", project_id: 1}) { id title } }\"}"
+        assert dispatch_scoped_graphql(mut app, read_key, create_doc).starts_with("HTTP/1.1 403")
+        let write_reply = dispatch_scoped_graphql(mut app, write_key, create_doc)
+        assert write_reply.starts_with("HTTP/1.1 200")
+        assert response_body(write_reply) == "{\"data\":{\"createItem\":{\"id\":1,\"title\":\"one\"}}}"
+
+        let nested = "{\"query\":\"mutation { first: createItem(input: {title: \\\"never committed\\\"}) { id } second: updateItem(id: 1, input: {title: \\\"never updated\\\"}) { ...Relationship } } fragment Relationship on Item { rel: project { slug } }\"}"
+        let nested_reply = dispatch_scoped_graphql(mut app, write_key, nested)
+        assert nested_reply.starts_with("HTTP/1.1 403") && nested_reply.contains("read scope required for Item.project")
+        let reverse = "{\"query\":\"mutation { updateProject(id: 1, input: {name: \\\"never renamed\\\"}) { tasks: items { id } } }\"}"
+        assert dispatch_scoped_graphql(mut app, write_key, reverse).starts_with("HTTP/1.1 403")
+        let verify = dispatch_scoped_graphql(mut app, read_key, "{\"query\":\"{ projects { name items { title project { slug } } } }\"}")
+        assert response_body(verify) == "{\"data\":{\"projects\":[{\"name\":\"Tenant A\",\"items\":[{\"title\":\"one\",\"project\":{\"slug\":\"a\"}}]}]}}"
+
+        let skipped = "{\"query\":\"mutation Change($$skip: Boolean!) { updateItem(id: 1, input: {title: \\\"changed\\\"}) { title ...Relationship @skip(if: $$skip) } } fragment Relationship on Item { project { slug } }\",\"variables\":{\"skip\":true}}"
+        let skipped_reply = dispatch_scoped_graphql(mut app, write_key, skipped)
+        assert skipped_reply.starts_with("HTTP/1.1 200")
+        assert response_body(skipped_reply) == "{\"data\":{\"updateItem\":{\"title\":\"changed\"}}}"
+
+        let delete_doc = "{\"query\":\"mutation { deleteItem(id: 1) { id deleted } }\"}"
+        assert dispatch_scoped_graphql(mut app, write_key, delete_doc).starts_with("HTTP/1.1 403")
+        assert dispatch_scoped_graphql(mut app, user_delete_key, delete_doc).starts_with("HTTP/1.1 403")
+        assert dispatch_scoped_graphql(mut app, no_admin_key, delete_doc).starts_with("HTTP/1.1 404")
+        let deleted = dispatch_scoped_graphql(mut app, delete_key, delete_doc)
+        assert deleted.starts_with("HTTP/1.1 200") && deleted.contains("\"deleted\":true")
+        let audit_doc = "{\"query\":\"{ auditEvents { action } }\"}"
+        assert dispatch_scoped_graphql(mut app, tenant_admin_key, audit_doc).starts_with("HTTP/1.1 403")
+        assert dispatch_scoped_graphql(mut app, no_admin_key, audit_doc).starts_with("HTTP/1.1 403")
+        let audit = dispatch_scoped_graphql(mut app, default_admin_key, audit_doc)
+        assert audit.starts_with("HTTP/1.1 200") && audit.contains("\"graphql.deleteItem\"")
+    }
+}
+
+test "GraphQL tenant filters protect page totals, relationships, mutations, and idempotency" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let db = bsqlite.Database.open_writer("/gql_tenants.db", "")?
+        defer bsqlite.Database.close(move db)
+        let _ = migrate(mut db)?
+        let tenant_a = AuthResult { ok: true, actor: "same-actor", role: "agent", is_session: false, csrf_token: "", session_hash: "", scopes: "read,write,delete", tenant_id: "tenant_a" }
+        let tenant_b = AuthResult { ok: true, actor: "same-actor", role: "agent", is_session: false, csrf_token: "", session_hash: "", scopes: "read,write,delete", tenant_id: "tenant_b" }
+        let create = "{\"query\":\"mutation { createProject(input: {name: \\\"Same name\\\", slug: \\\"same-slug\\\"}) { id } }\"}"
+        let (a, changed_a) = execute_graphql_for_auth(mut db, create, tenant_a, "same-key", 86400i64, "a")
+        let (b, changed_b) = execute_graphql_for_auth(mut db, create, tenant_b, "same-key", 86400i64, "b")
+        assert a.status == 200u16 && changed_a && a.body.contains("\"id\":1")
+        assert b.status == 200u16 && changed_b && b.body.contains("\"id\":2")
+        let (replay, changed_replay) = execute_graphql_for_auth(mut db, create, tenant_a, "same-key", 86400i64, "replay")
+        assert replay.status == 200u16 && !changed_replay && replay.body == a.body
+        assert projects_create(mut db, "{\"name\":\"Default\",\"slug\":\"default\"}", false, "p0").status == 201u16
+
+        let doc = "{\"query\":\"mutation { createItem(input: {title: \\\"Tenant A item\\\", status: DONE, project_id: 1}) { id project { id } } }\"}"
+        let (created_item, _) = execute_graphql_for_auth(mut db, doc, tenant_a, "", 86400i64, "item-a")
+        assert created_item.status == 200u16 && created_item.body == "{\"data\":{\"createItem\":{\"id\":1,\"project\":{\"id\":1}}}}"
+        assert items_create_for_tenant(mut db, "{\"title\":\"Tenant B item\",\"status\":\"done\",\"project_id\":2}", false, "item-b", "tenant_b").status == 201u16
+        // A legacy or imported row can reference a project in a different tenant.
+        let _ = db.exec("INSERT INTO items (title, status, project_id, created_at, updated_at, tenant_id) VALUES ('Mismatched tenant', 'open', 2, 1, 1, 'tenant_a');")?
+
+        let pages = "{\"query\":\"{ projectsPage(limit: 1) { total has_more items { id } } itemsPage(limit: 1, filter: {status: DONE}) { total has_more items { title } } hiddenItem: item(id: 2) { id } mismatched: item(id: 3) { project { id } } }\"}"
+        let (p, _) = execute_graphql_for_auth(mut db, pages, tenant_a, "", 86400i64, "pages")
+        assert p.status == 200u16
+        assert p.body == "{\"data\":{\"projectsPage\":{\"total\":1,\"has_more\":false,\"items\":[{\"id\":1}]},\"itemsPage\":{\"total\":1,\"has_more\":false,\"items\":[{\"title\":\"Tenant A item\"}]},\"hiddenItem\":null,\"mismatched\":{\"project\":null}}}"
+        let related = "{\"query\":\"{ project(id: 2) { items { title } } itemsPage(filter: {project_id: 1}) { total items { id } } }\"}"
+        let (r, _) = execute_graphql_for_auth(mut db, related, tenant_b, "", 86400i64, "related")
+        assert r.status == 200u16 && r.body == "{\"data\":{\"project\":{\"items\":[{\"title\":\"Tenant B item\"}]},\"itemsPage\":{\"total\":0,\"items\":[]}}}"
+
+        let (bad_patch, patched) = execute_graphql_for_auth(mut db, "{\"query\":\"mutation { updateProject(id: 2, input: {name: \\\"Wrong tenant\\\"}) { id } }\"}", tenant_a, "", 86400i64, "patch")
+        assert bad_patch.status == 404u16 && !patched
+        let (bad_delete, deleted) = execute_graphql_for_auth(mut db, "{\"query\":\"mutation { deleteItem(id: 2) { id } }\"}", tenant_a, "", 86400i64, "delete")
+        assert bad_delete.status == 404u16 && !deleted
+        let (bad_fk, attached) = execute_graphql_for_auth(mut db, "{\"query\":\"mutation { updateItem(id: 1, input: {project_id: 2}) { id } }\"}", tenant_a, "", 86400i64, "attach")
+        assert bad_fk.status == 400u16 && !attached
+    }
+}

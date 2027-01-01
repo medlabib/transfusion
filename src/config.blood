@@ -15,7 +15,9 @@ pub struct TransfusionConfig {
     pub require_auth: bool
     pub session_ttl_s: i64
     pub idempotency_ttl_s: i64
+    pub mcp_require_approval: bool = false
     pub rate_limit_rpm: u64
+    pub max_connections: u64 = 64u64
     pub rate_limit_burst: u64
     pub cookie_secure: bool
     pub tls_cert: str
@@ -112,7 +114,7 @@ pub fn is_known_config_key(key: str) -> bool {
     match key {
         "host" | "port" | "db_path" | "database_url" | "redis_url" | "redis_port"
         | "redis_password" | "redis_aof_path" | "require_auth" | "api_key"
-        | "session_ttl_s" | "idempotency_ttl_s" | "rate_limit_rpm" | "rate_limit_burst"
+        | "session_ttl_s" | "idempotency_ttl_s" | "mcp_require_approval" | "rate_limit_rpm" | "rate_limit_burst" | "max_connections"
         | "cookie_secure" | "tls_cert" | "tls_key" | "encryption_key" | "jwt_secret"
         | "cors_origins" | "public_metrics" | "json_logs"
         | "apps_dir" | "static_dir" | "templates_dir" | "media_dir" => true,
@@ -363,8 +365,10 @@ pub fn load_config() -> TransfusionConfig needs { std.sys.Env, std.sys.Fs } fail
             ("api_key", ""),
             ("session_ttl_s", "86400"),
             ("idempotency_ttl_s", "86400"),
+            ("mcp_require_approval", "false"),
             ("rate_limit_rpm", "600"),
             ("rate_limit_burst", "120"),
+            ("max_connections", "64"),
             ("cookie_secure", "false"),
             ("tls_cert", ""),
             ("tls_key", ""),
@@ -390,8 +394,8 @@ pub fn load_config() -> TransfusionConfig needs { std.sys.Env, std.sys.Fs } fail
             [
                 "HOST", "PORT", "DB_PATH", "DATABASE_URL", "REDIS_URL", "REDIS_PORT",
                 "REDIS_PASSWORD", "REDIS_AOF_PATH",
-                "REQUIRE_AUTH", "API_KEY", "SESSION_TTL_S", "IDEMPOTENCY_TTL_S",
-                "RATE_LIMIT_RPM", "RATE_LIMIT_BURST", "COOKIE_SECURE",
+                "REQUIRE_AUTH", "API_KEY", "SESSION_TTL_S", "IDEMPOTENCY_TTL_S", "MCP_REQUIRE_APPROVAL",
+                "RATE_LIMIT_RPM", "RATE_LIMIT_BURST", "MAX_CONNECTIONS", "COOKIE_SECURE",
                 "TLS_CERT", "TLS_KEY", "ENCRYPTION_KEY", "JWT_SECRET",
                 "CORS_ORIGINS", "PUBLIC_METRICS", "JSON_LOGS",
                 "APPS_DIR", "STATIC_DIR", "TEMPLATES_DIR", "MEDIA_DIR",
@@ -417,7 +421,9 @@ pub fn load_config() -> TransfusionConfig needs { std.sys.Env, std.sys.Fs } fail
     let require_auth = parse_bool_cfg(req_auth_raw, "require_auth")?
     let sess_ttl = parse_u64_cfg(snap_env_or_key(snap, "SESSION_TTL_S", "session_ttl_s", "86400"), "session_ttl_s", 60u64, 2592000u64)?
     let idem_ttl = parse_u64_cfg(snap_env_or_key(snap, "IDEMPOTENCY_TTL_S", "idempotency_ttl_s", "86400"), "idempotency_ttl_s", 60u64, 2592000u64)?
+    let mcp_require_approval = parse_bool_cfg(snap_env_or_key(snap, "MCP_REQUIRE_APPROVAL", "mcp_require_approval", "false"), "mcp_require_approval")?
     let rpm = parse_u64_cfg(snap_env_or_key(snap, "RATE_LIMIT_RPM", "rate_limit_rpm", "600"), "rate_limit_rpm", 1u64, 1000000u64)?
+    let max_connections = parse_u64_cfg(snap_env_or_key(snap, "MAX_CONNECTIONS", "max_connections", "64"), "max_connections", 1u64, 1024u64)?
     let burst = parse_u64_cfg(snap_env_or_key(snap, "RATE_LIMIT_BURST", "rate_limit_burst", "120"), "rate_limit_burst", 1u64, 100000u64)?
     let tls_cert = trim_clean_cfg(snap_env_or_key(snap, "TLS_CERT", "tls_cert", ""), "tls_cert")?
     let tls_key = trim_clean_cfg(snap_env_or_key(snap, "TLS_KEY", "tls_key", ""), "tls_key")?
@@ -465,8 +471,10 @@ pub fn load_config() -> TransfusionConfig needs { std.sys.Env, std.sys.Fs } fail
         require_auth: require_auth,
         session_ttl_s: sess_ttl.to_i64(),
         idempotency_ttl_s: idem_ttl.to_i64(),
+        mcp_require_approval: mcp_require_approval,
         rate_limit_rpm: rpm,
         rate_limit_burst: burst,
+        max_connections: max_connections,
         cookie_secure: cookie_secure,
         tls_cert: move tls_cert,
         tls_key: move tls_key,

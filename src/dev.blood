@@ -1,0 +1,84 @@
+/// Development server supervisor.
+namespace transfusion
+
+const DEV_WATCH_INTERVAL_NS: u64 = 250_000_000u64
+const DEV_CHILD_GRACE_NS: u64 = 6_000_000_000u64
+
+fn stop_dev_child(move child: std.sys.IoChild) needs { std.sys.Process } {
+    if (try std.sys.IoChild.try_wait(mut child)) is .Ok(status) {
+        if status is .Some(_) {
+            let _ = try std.sys.IoChild.close_exit(move child)
+            return
+        }
+        let pid = std.sys.IoChild.pid(child)
+        let _ = try std.sys.Process.kill(pid.to_u64(), std.sys.Signal.number(.Term))
+        if (try std.sys.IoChild.wait_within(mut child, DEV_CHILD_GRACE_NS)) is .Ok(.Some(_)) {
+            let _ = try std.sys.IoChild.close_exit(move child)
+            return
+        }
+    }
+    std.sys.IoChild.abort(move child)
+}
+
+fn refreshed_dev_database(args: [str], previous: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let cfg = load_config() catch { _ => return previous.clone() }
+    if apply_cli_overrides(mut cfg, args) is .Err(_) { return previous.clone() }
+    cfg.db_path.clone()
+}
+
+fn run_dev(watch_path: str, database: str, args: [str], move snapshot: WatchSnapshot) -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let executable = std.sys.Process.self_path() catch { e => return .Err("cannot locate the Transfusion executable: ${e}") }
+    let cmd = std.sys.command(executable)
+    std.sys.arg(mut cmd, "serve")
+    std.sys.arg(mut cmd, "--dev")
+    // The serve command shares the flag parser. The watch options are only used by dev.
+    for i: u64 in 1..args.len() {
+        std.sys.arg(mut cmd, args[i])
+    }
+    let options = std.sys.SpawnOptions {
+        stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: true, reset_sigpipe: true,
+    }
+    let db_path = database.clone()
+    provide { std.sys.Signals.Live } {
+        let signals = std.sys.Signals.open([.Term, .Int]) catch { e => return .Err("cannot watch for shutdown signals: ${e}") }
+        defer { let _ = try std.sys.Signals.close(move signals) }
+        std.sys.Stdio.eprintln("dev: watching ${watch_path} (${snapshot.file_count} files indexed)")
+        loop {
+            let pending = std.sys.Signals.try_recv(signals) catch { e => return .Err("cannot check for shutdown signals: ${e}") }
+            if pending is .Some(_) { return .Ok(()) }
+            let child = std.sys.spawn_io(cmd, options) catch { e => return .Err("cannot start development server: ${e}") }
+            defer stop_dev_child(move child)
+            let child_running = true
+            while true {
+                let signal = std.sys.Signals.wait(signals, .Some(DEV_WATCH_INTERVAL_NS)) catch {
+                    e => return .Err("cannot wait for shutdown signals: ${e}"),
+                }
+                if signal is .Some(_) { return .Ok(()) }
+                if child_running {
+                    let status = std.sys.IoChild.try_wait(mut child) catch { e => return .Err("cannot check development server: ${e}") }
+                    if status is .Some(exit) {
+                        child_running = false
+                        std.sys.Stdio.eprintln("dev: server exited (${exit}); waiting for changes")
+                    }
+                }
+                let current = match collect_dev_watch_snapshot(watch_path, db_path, true) {
+                    .Ok(s) => move s,
+                    .Err(e) => return .Err(e),
+                }
+                if watch_snapshot_changed(snapshot, current) {
+                    snapshot = move current
+                    let new_db_path = refreshed_dev_database(args, db_path)
+                    if new_db_path != db_path {
+                        db_path = move new_db_path
+                        snapshot = match collect_dev_watch_snapshot(watch_path, db_path, true) {
+                            .Ok(s) => move s,
+                            .Err(e) => return .Err(e),
+                        }
+                    }
+                    std.sys.Stdio.eprintln("dev: changes detected in ${watch_path}; restarting server")
+                    break
+                }
+            }
+        }
+    }
+}

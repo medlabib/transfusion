@@ -1,4 +1,4 @@
-/// Django-style `items` model CRUD backed by orm.blood QuerySet, bsqlite, and blood-anything query_spec.
+/// Tenant-scoped item CRUD using transfusion_orm, bsqlite, and the blood-anything query_spec.
 namespace transfusion
 
 const MAX_NOTES_BYTES: u64 = 16384u64
@@ -98,23 +98,19 @@ pub fn items_list_for_tenant(
     let limit = spec.limit
     let offset = spec.offset
     let spec_json = ba.query_spec_py_parse_query_spec.encode_spec(spec)
-    let qs = match QuerySet.for_model(items_model()).apply_spec(spec) {
-        .Ok(q) => move q,
-        .Err(msg) => return ModelReply {
+    let plan = match resource_list_stmt(items_orm_model(), ITEM_COLUMNS, spec, tenant_id) {
+        .Ok(p) => move p,
+        .Err(.UnknownField(msg)) => return ModelReply {
             status: 400u16,
             body: error_envelope("unknown_field", msg, "Allowed fields: id, title, status, priority, notes, project_id, created_at, updated_at.", false, request_id),
             target_id: "",
         },
-    }
-    let raw_plan = match qs.to_select_sql(["id", "title", "status", "priority", "notes", "project_id", "created_at", "updated_at"]) {
-        .Ok(p) => move p,
-        .Err(msg) => return ModelReply {
+        .Err(.InvalidQuery(msg)) => return ModelReply {
             status: 400u16,
             body: error_envelope("invalid_query", msg, "Check filter field names and integer values.", false, request_id),
             target_id: "",
         },
     }
-    let plan = scope_plan_tenant(move raw_plan, tenant_id)
     if dry_run {
         let out = std.bytes.Bytes.new()
         out.push_str("{\"dry_run\":true,\"sql\":")
@@ -127,7 +123,7 @@ pub fn items_list_for_tenant(
         return ModelReply { status: 200u16, body: out.to_str() ?? "{}", target_id: "" }
     }
 
-    let rs = db.query_params(plan.sql, plan.params.view_of()) catch {
+    let rs = query_orm_stmt(mut db, plan) catch {
         _ => return ModelReply {
             status: 500u16,
             body: error_envelope("db_error", "query failed", "Retry or inspect transfusion check.", true, request_id),
@@ -159,10 +155,7 @@ pub fn items_get(mut db: bsqlite.Database, id: i64, request_id: str) -> ModelRep
 }
 
 pub fn items_get_for_tenant(mut db: bsqlite.Database, id: i64, request_id: str, tenant_id: str) -> ModelReply needs { std.sys.Fs } {
-    let rs = db.query_params(
-        "SELECT id, title, status, priority, notes, project_id, created_at, updated_at FROM items WHERE id = ? AND tenant_id = ?",
-        [.Int(id), .Text(std.bytes.of_str(tenant_id))],
-    ) catch {
+    let rs = read_resource_row(mut db, items_orm_model(), ITEM_COLUMNS, id, tenant_id) catch {
         _ => return ModelReply {
             status: 500u16,
             body: error_envelope("db_error", "lookup failed", "Retry the request.", true, request_id),
@@ -180,7 +173,7 @@ pub fn items_get_for_tenant(mut db: bsqlite.Database, id: i64, request_id: str, 
     }
 }
 
-fn project_val(opt: Option<i64>) -> bsqlite.OwnedVal {
+fn project_val(opt: Option<i64>) -> transfusion_orm.Param {
     match opt {
         .Some(pid) if pid > 0i64 => .Int(pid),
         _ => .Null,
@@ -188,10 +181,7 @@ fn project_val(opt: Option<i64>) -> bsqlite.OwnedVal {
 }
 
 fn project_visible_to_tenant(mut db: bsqlite.Database, pid: i64, tenant_id: str) -> bool needs { std.sys.Fs } {
-    let rs = db.query_params(
-        "SELECT id FROM projects WHERE id = ? AND tenant_id = ? LIMIT 1",
-        [.Int(pid), .Text(std.bytes.of_str(tenant_id))],
-    ) catch { _ => return false }
+    let rs = read_resource_row(mut db, projects_orm_model(), ["id"], pid, tenant_id) catch { _ => return false }
     !rs.is_empty()
 }
 
@@ -258,19 +248,22 @@ pub fn items_create_for_tenant(
         return ModelReply { status: 200u16, body: out.to_str() ?? "{}", target_id: "dry_run" }
     }
     let now = unix_now_s()
-    let rs = db.returning_params(
-        "INSERT INTO items (title, status, priority, notes, project_id, tenant_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING id, title, status, priority, notes, project_id, created_at, updated_at",
+    let plan = transfusion_orm.build_insert(
+        items_orm_model(),
         [
-            .Text(std.bytes.of_str(title)),
-            .Text(std.bytes.of_str(status)),
-            .Int(priority),
-            .Text(std.bytes.of_str(notes)),
-            project_val(input.project_id),
-            .Text(std.bytes.of_str(tenant_id)),
-            .Int(now),
-            .Int(now),
+            transfusion_orm.Assignment { col: "title", val: .Text(title.clone()) },
+            transfusion_orm.Assignment { col: "status", val: .Text(status.clone()) },
+            transfusion_orm.Assignment { col: "priority", val: .Int(priority) },
+            transfusion_orm.Assignment { col: "notes", val: .Text(notes.clone()) },
+            transfusion_orm.Assignment { col: "project_id", val: project_val(input.project_id) },
+            transfusion_orm.Assignment { col: "tenant_id", val: .Text(tenant_id.clone()) },
+            transfusion_orm.Assignment { col: "created_at", val: .Int(now) },
+            transfusion_orm.Assignment { col: "updated_at", val: .Int(now) },
         ],
-    ) catch {
+        ITEM_COLUMNS,
+        .Sqlite,
+    )
+    let rs = returning_resource_stmt(mut db, move plan) catch {
         bsqlite.Error.Constraint => return ModelReply { status: 400u16, body: error_envelope("foreign_key_error", "referenced project_id does not exist", "Create the project first via POST /api/v1/projects.", false, request_id), target_id: "" },
         _ => return ModelReply { status: 500u16, body: error_envelope("db_error", "insert failed", "Retry with the same Idempotency-Key.", true, request_id), target_id: "" },
     }
@@ -303,10 +296,7 @@ pub fn items_patch_for_tenant(
     let input = std.json.decode<PatchItemInput>(body_json) catch {
         _ => return ModelReply { status: 400u16, body: error_envelope("invalid_json", "could not decode PatchItemInput", "Send a JSON object with optional title, status, priority, notes, project_id.", false, request_id), target_id: "${id}" },
     }
-    let existing = db.query_params(
-        "SELECT id, title, status, priority, notes, project_id, created_at, updated_at FROM items WHERE id = ? AND tenant_id = ?",
-        [.Int(id), .Text(std.bytes.of_str(tenant_id))],
-    ) catch {
+    let existing = read_resource_row(mut db, items_orm_model(), ITEM_COLUMNS, id, tenant_id) catch {
         _ => return ModelReply { status: 500u16, body: error_envelope("db_error", "lookup failed", "Retry the request.", true, request_id), target_id: "${id}" },
     }
     let .Some(cur) = existing.get(0u64) else {
@@ -353,19 +343,19 @@ pub fn items_patch_for_tenant(
         return ModelReply { status: 200u16, body: out.to_str() ?? "{}", target_id: "${id}" }
     }
     let now = unix_now_s()
-    let rs = db.returning_params(
-        "UPDATE items SET title = ?, status = ?, priority = ?, notes = ?, project_id = ?, updated_at = ? WHERE id = ? AND tenant_id = ? RETURNING id, title, status, priority, notes, project_id, created_at, updated_at",
+    let plan = resource_by_id(items_orm_model(), id, tenant_id).to_update_returning_sql(
         [
-            .Text(std.bytes.of_str(title)),
-            .Text(std.bytes.of_str(status)),
-            .Int(priority),
-            .Text(std.bytes.of_str(notes)),
-            project_val(proj_id),
-            .Int(now),
-            .Int(id),
-            .Text(std.bytes.of_str(tenant_id)),
+            transfusion_orm.Assignment { col: "title", val: .Text(title.clone()) },
+            transfusion_orm.Assignment { col: "status", val: .Text(status.clone()) },
+            transfusion_orm.Assignment { col: "priority", val: .Int(priority) },
+            transfusion_orm.Assignment { col: "notes", val: .Text(notes.clone()) },
+            transfusion_orm.Assignment { col: "project_id", val: project_val(proj_id) },
+            transfusion_orm.Assignment { col: "updated_at", val: .Int(now) },
         ],
-    ) catch {
+        ITEM_COLUMNS,
+        true,
+    )
+    let rs = returning_resource_stmt(mut db, move plan) catch {
         bsqlite.Error.Constraint => return ModelReply { status: 400u16, body: error_envelope("foreign_key_error", "referenced project_id does not exist", "Check project id.", false, request_id), target_id: "${id}" },
         _ => return ModelReply { status: 500u16, body: error_envelope("db_error", "update failed", "Retry with the same Idempotency-Key.", true, request_id), target_id: "${id}" },
     }
@@ -393,7 +383,7 @@ pub fn items_delete_for_tenant(
     tenant_id: str,
 ) -> ModelReply needs { std.sys.Fs } {
     if dry_run {
-        let rs = db.query_params("SELECT id FROM items WHERE id = ? AND tenant_id = ?", [.Int(id), .Text(std.bytes.of_str(tenant_id))]) catch {
+        let rs = read_resource_row(mut db, items_orm_model(), ["id"], id, tenant_id) catch {
             _ => return ModelReply { status: 500u16, body: error_envelope("db_error", "lookup failed", "Retry the request.", true, request_id), target_id: "${id}" },
         }
         if rs.is_empty() {
@@ -401,7 +391,7 @@ pub fn items_delete_for_tenant(
         }
         return ModelReply { status: 200u16, body: "{\"dry_run\":true,\"action\":\"delete_item\",\"would_delete_id\":${id}}", target_id: "${id}" }
     }
-    let changed = db.exec_params("DELETE FROM items WHERE id = ? AND tenant_id = ?", [.Int(id), .Text(std.bytes.of_str(tenant_id))]) catch {
+    let changed = delete_resource_row(mut db, items_orm_model(), id, tenant_id) catch {
         _ => return ModelReply { status: 500u16, body: error_envelope("db_error", "delete failed", "Retry with the same Idempotency-Key.", true, request_id), target_id: "${id}" },
     }
     if changed == 0i64 {

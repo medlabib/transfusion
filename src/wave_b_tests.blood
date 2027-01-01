@@ -194,14 +194,14 @@ test "P5 scoped API keys, revocation, expiry, REST idempotency namespacing, and 
         let k2 = namespaced_rest_idem_key("bob", "same")
         assert k1 != k2 && k1.starts_with("rest:5:alice:") && !k1.starts_with("gql:")
 
-        // Full HTTP dispatch: read-only denied POST, tenant-scoped denied /graphql, query cache isolated per tenant, revoke stops access.
+        // Full HTTP dispatch: read-only denied POST, tenant-scoped /graphql allowed with read scope, query cache isolated per tenant, revoke stops access.
         let app = TransfusionApp.new(move db, wb_cfg("master-secret", ""))?
         defer TransfusionApp.close(move app)
 
         let ro_post = dispatch_raw(mut app, "POST /api/v1/items HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer ${raw_ro}\r\nContent-Type: application/json\r\nContent-Length: 13\r\n\r\n{\"title\":\"x\"}")
         assert ro_post.starts_with("HTTP/1.1 403")
         let gql_tenant = dispatch_raw(mut app, "POST /graphql HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer ${raw_a}\r\nContent-Type: application/json\r\nContent-Length: 27\r\n\r\n{\"query\":\"{ projects{id} }\"}")
-        assert gql_tenant.starts_with("HTTP/1.1 403")
+        assert gql_tenant.starts_with("HTTP/1.1 200") && response_body(gql_tenant) == "{\"data\":{\"projects\":[{\"id\":1}]}}"
 
         let la = dispatch_raw(mut app, "GET /api/v1/items HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer ${raw_a}\r\n\r\n")
         assert la.starts_with("HTTP/1.1 200") && la.contains("Secret A")

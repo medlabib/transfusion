@@ -4,7 +4,7 @@
 
 Transfusion's GraphQL support is written in Blood. It has no JavaScript engine, external GraphQL service, or new runtime dependency. The standalone `transfusion_graphql` library can also be used without the framework.
 
-This is a read-only subset, not a conforming implementation of the [GraphQL specification](https://spec.graphql.org/September2026/) or the full [GraphQL over HTTP draft](https://graphql.github.io/graphql-over-http/draft/). Transfusion is pre-alpha and not for production use.
+The HTTP API implements a subset of the [GraphQL specification](https://spec.graphql.org/September2026/) and [GraphQL over HTTP draft](https://graphql.github.io/graphql-over-http/draft/). Transfusion is pre-alpha and not for production use.
 
 ## Quickstart
 
@@ -196,9 +196,19 @@ The accepted format supports anonymous or named queries and mutations (opt-in vi
 
 - Queries: `projects`, `items`, `project`, `item`, paginated `projectsPage` / `itemsPage` (`total`, `limit`, `offset`, `has_more`), and privileged `auditEvents(limit: Int! = 20)`.
 - Relationships: `Project.items(limit, offset, filter)` and `Item.project`, loaded in batches with parameterized `WHERE ... IN (...)` queries, capped at 400 rows per batch and 12 SQL slots per request.
-- Mutations: `createProject`, `updateProject`, `createItem`, `updateItem`, and privileged `deleteProject`, `deleteItem`. Multi-mutation requests preflight idempotency keys and input objects before any write, then commit per field via `run_resource_tx` with an audit row (`graphql.<field>`), so a DB-level failure on a later field does not roll back earlier committed mutations. Each mutation charges 1 SQL slot for idempotency lookup (when keyed) plus 1 slot for its transaction against the 12-slot request limit. Idempotency keys are length-prefixed per actor (`gql:<len>:<actor>:<key>`) to isolate actors and prevent collisions with REST keys; explicit empty or whitespace-only keys return HTTP 400, matching retries replay, conflicts return HTTP 409, and successful writes clear the REST query cache.
+- Mutations: `createProject`, `updateProject`, `createItem`, `updateItem`, and privileged `deleteProject`, `deleteItem`. Multi-mutation requests preflight idempotency keys and input objects before any write, then commit per field via `run_resource_tx_for_tenant` with an audit row (`graphql.<field>`), so a DB-level failure on a later field does not roll back earlier committed mutations. Each mutation charges 1 SQL slot for idempotency lookup (when keyed) plus 1 slot for its transaction against the 12-slot request limit. Idempotency keys are isolated by tenant, actor, and protocol; explicit empty or whitespace-only keys return HTTP 400, matching retries replay, conflicts return HTTP 409, and successful writes clear the REST query cache.
 
-Field-level RBAC uses `FieldRule.required_role` (`""`, `"privileged"`, or `"admin"`) and `check_permissions` / `check_permissions_with_scalars` / `check_permissions_with_all_roots` on included fields of the selected operation, checking parent types, implemented interfaces, and every type in each active fragment path so the strictest role wins. `user` callers can read projects and items, create or update them, and run read operations in mixed documents, while `deleteProject`, `deleteItem`, and `auditEvents` return HTTP 403 unless skipped with `@skip(if: true)` or `@include(if: false)`. Tenant-scoped or narrowly scoped API keys are rejected with HTTP 403 on `/graphql` and should use `/api/v1/*` or `/mcp`. Unused/undefined fragments, fragment cycles, duplicate arguments, and conflicting response keys are rejected. The custom `Long` scalar represents database 64-bit integers; clients should handle integer precision appropriately.
+API keys can use `/graphql` with the scopes below. The key's tenant controls project and item reads, pagination totals, relationship batches, and writes. A lookup by ID in another tenant returns the same result as a missing ID.
+
+| Selection | Required scope | Role or tenant requirement |
+| --- | --- | --- |
+| Project and item queries, pagination, and schema introspection | `read` | Any authenticated role |
+| `Project.items` and `Item.project`, including in mutation results | `read` | Any authenticated role |
+| `createProject`, `updateProject`, `createItem`, `updateItem` | `write` | Any authenticated role |
+| `deleteProject`, `deleteItem` | `delete` | `admin` or `agent` |
+| `auditEvents` | `admin` | `admin` or `agent` in the `default` tenant |
+
+Mutation result scalars are available with the scope that authorized the mutation. The server checks roles and scopes on all included fields of the selected operation before executing any resolver, including fields selected through fragments or aliases. Fields skipped by `@skip` or `@include` and fields in unselected operations do not require permissions. Unused or undefined fragments, fragment cycles, duplicate arguments, and conflicting response keys are rejected. The custom `Long` scalar represents database 64-bit integers, so clients should handle integer precision appropriately.
 
 Root queries support `__schema` and `__type(name: String!)` introspection via `introspect_with_schema_roots` (or `introspect_with_all_roots` when subscriptions are enabled). Introspection exposes `queryType: Query`, `mutationType: Mutation`, optional `subscriptionType`, referenced built-in scalars, custom scalars, enums, input objects, concrete object types, the eight `__*` meta-types, and `@include` / `@skip`. It accepts `includeDeprecated` on `fields`, `inputFields`, `enumValues`, and `args` (none are deprecated). The `MAX_DEPTH = 6` cap stays enforced, so deeper queries such as GraphiQL's 7-level `ofType` introspection query are rejected with HTTP 400.
 

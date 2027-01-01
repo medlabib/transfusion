@@ -1,4 +1,4 @@
-/// Projects model CRUD (parent relation for items.project_id FK) using orm.blood QuerySet.
+/// Tenant-scoped project CRUD using transfusion_orm and bsqlite.
 namespace transfusion
 
 @derive(std.Json)
@@ -35,26 +35,6 @@ fn push_project_row(mut out: std.bytes.Bytes, row: view bsqlite.OutRow) {
     out.push_str("}")
 }
 
-pub fn scope_plan_tenant(move plan: SqlPlan, tenant_id: str) -> SqlPlan {
-    let sql = if (try plan.sql.find(" WHERE ")) is .Ok(pos) {
-        let head = plan.sql[0u64..pos + 7u64].clone()
-        let tail = plan.sql[pos + 7u64..plan.sql.len()].clone()
-        "${head}tenant_id = ? AND ${tail}"
-    } else if (try plan.sql.find(" ORDER BY ")) is .Ok(pos) {
-        let head = plan.sql[0u64..pos].clone()
-        let tail = plan.sql[pos..plan.sql.len()].clone()
-        "${head} WHERE tenant_id = ?${tail}"
-    } else {
-        "${plan.sql} WHERE tenant_id = ?"
-    }
-    let params = Vec.new<bsqlite.OwnedVal>()
-    params.push(.Text(std.bytes.of_str(tenant_id)))
-    for i: u64 in 0..plan.params.len() {
-        params.push(plan.params[i].clone())
-    }
-    SqlPlan { sql: move sql, params: move params }
-}
-
 pub fn projects_list(mut db: bsqlite.Database, raw_query: str, dry_run_header: bool, request_id: str) -> ModelReply needs { std.sys.Fs } {
     projects_list_for_tenant(mut db, raw_query, dry_run_header, request_id, "default")
 }
@@ -68,15 +48,11 @@ pub fn projects_list_for_tenant(mut db: bsqlite.Database, raw_query: str, dry_ru
     let dry_run = spec.dry_run || dry_run_header
     let limit = spec.limit
     let offset = spec.offset
-    let qs = match QuerySet.for_model(projects_model()).apply_spec(spec) {
-        .Ok(q) => move q,
-        .Err(msg) => return ModelReply { status: 400u16, body: error_envelope("unknown_field", msg, "Allowed fields: id, name, slug, description, created_at, updated_at.", false, request_id), target_id: "" },
-    }
-    let raw_plan = match qs.to_select_sql(["id", "name", "slug", "description", "created_at", "updated_at"]) {
+    let plan = match resource_list_stmt(projects_orm_model(), PROJECT_COLUMNS, spec, tenant_id) {
         .Ok(p) => move p,
-        .Err(msg) => return ModelReply { status: 400u16, body: error_envelope("invalid_query", msg, "Check filter values.", false, request_id), target_id: "" },
+        .Err(.UnknownField(msg)) => return ModelReply { status: 400u16, body: error_envelope("unknown_field", msg, "Allowed fields: id, name, slug, description, created_at, updated_at.", false, request_id), target_id: "" },
+        .Err(.InvalidQuery(msg)) => return ModelReply { status: 400u16, body: error_envelope("invalid_query", msg, "Check filter values.", false, request_id), target_id: "" },
     }
-    let plan = scope_plan_tenant(move raw_plan, tenant_id)
     if dry_run {
         let out = std.bytes.Bytes.new()
         out.push_str("{\"dry_run\":true,\"sql\":")
@@ -86,7 +62,7 @@ pub fn projects_list_for_tenant(mut db: bsqlite.Database, raw_query: str, dry_ru
         out.push_str("}")
         return ModelReply { status: 200u16, body: out.to_str() ?? "{}", target_id: "" }
     }
-    let rs = db.query_params(plan.sql, plan.params.view_of()) catch {
+    let rs = query_orm_stmt(mut db, plan) catch {
         _ => return ModelReply { status: 500u16, body: error_envelope("db_error", "project query failed", "Retry.", true, request_id), target_id: "" },
     }
     let out = std.bytes.Bytes.new()
@@ -110,7 +86,7 @@ pub fn projects_get(mut db: bsqlite.Database, id: i64, request_id: str) -> Model
 }
 
 pub fn projects_get_for_tenant(mut db: bsqlite.Database, id: i64, request_id: str, tenant_id: str) -> ModelReply needs { std.sys.Fs } {
-    let rs = db.query_params("SELECT id, name, slug, description, created_at, updated_at FROM projects WHERE id = ? AND tenant_id = ?", [.Int(id), .Text(std.bytes.of_str(tenant_id))]) catch {
+    let rs = read_resource_row(mut db, projects_orm_model(), PROJECT_COLUMNS, id, tenant_id) catch {
         _ => return ModelReply { status: 500u16, body: error_envelope("db_error", "lookup failed", "Retry.", true, request_id), target_id: "${id}" },
     }
     if rs.get(0u64) is .Some(row) {
@@ -146,10 +122,20 @@ pub fn projects_create_for_tenant(mut db: bsqlite.Database, body_json: str, dry_
         return ModelReply { status: 200u16, body: "{\"dry_run\":true,\"action\":\"create_project\",\"slug\":${json_quote(slug)}}", target_id: "dry_run" }
     }
     let now = unix_now_s()
-    let rs = db.returning_params(
-        "INSERT INTO projects (name, slug, description, tenant_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?) RETURNING id, name, slug, description, created_at, updated_at",
-        [.Text(std.bytes.of_str(name)), .Text(std.bytes.of_str(slug)), .Text(std.bytes.of_str(desc)), .Text(std.bytes.of_str(tenant_id)), .Int(now), .Int(now)],
-    ) catch {
+    let plan = transfusion_orm.build_insert(
+        projects_orm_model(),
+        [
+            transfusion_orm.Assignment { col: "name", val: .Text(name.clone()) },
+            transfusion_orm.Assignment { col: "slug", val: .Text(slug.clone()) },
+            transfusion_orm.Assignment { col: "description", val: .Text(desc.clone()) },
+            transfusion_orm.Assignment { col: "tenant_id", val: .Text(tenant_id.clone()) },
+            transfusion_orm.Assignment { col: "created_at", val: .Int(now) },
+            transfusion_orm.Assignment { col: "updated_at", val: .Int(now) },
+        ],
+        PROJECT_COLUMNS,
+        .Sqlite,
+    )
+    let rs = returning_resource_stmt(mut db, move plan) catch {
         bsqlite.Error.Constraint => return ModelReply { status: 409u16, body: error_envelope("conflict", "project slug '${slug}' already exists", "Pick a unique slug.", false, request_id), target_id: "" },
         _ => return ModelReply { status: 500u16, body: error_envelope("db_error", "insert failed", "Retry.", true, request_id), target_id: "" },
     }
@@ -171,7 +157,7 @@ pub fn projects_patch_for_tenant(mut db: bsqlite.Database, id: i64, body_json: s
     let input = std.json.decode<PatchProjectInput>(body_json) catch {
         _ => return ModelReply { status: 400u16, body: error_envelope("invalid_json", "could not decode PatchProjectInput", "Provide optional name, description.", false, request_id), target_id: "${id}" },
     }
-    let existing = db.query_params("SELECT id, name, slug, description, created_at, updated_at FROM projects WHERE id = ? AND tenant_id = ?", [.Int(id), .Text(std.bytes.of_str(tenant_id))]) catch {
+    let existing = read_resource_row(mut db, projects_orm_model(), PROJECT_COLUMNS, id, tenant_id) catch {
         _ => return ModelReply { status: 500u16, body: error_envelope("db_error", "lookup failed", "Retry.", true, request_id), target_id: "${id}" },
     }
     let .Some(cur) = existing.get(0u64) else {
@@ -190,10 +176,17 @@ pub fn projects_patch_for_tenant(mut db: bsqlite.Database, id: i64, body_json: s
         return ModelReply { status: 200u16, body: "{\"dry_run\":true,\"action\":\"update_project\",\"id\":${id}}", target_id: "${id}" }
     }
     let now = unix_now_s()
-    let rs = db.returning_params(
-        "UPDATE projects SET name = ?, slug = ?, description = ?, updated_at = ? WHERE id = ? AND tenant_id = ? RETURNING id, name, slug, description, created_at, updated_at",
-        [.Text(std.bytes.of_str(name)), .Text(std.bytes.of_str(slug)), .Text(std.bytes.of_str(desc)), .Int(now), .Int(id), .Text(std.bytes.of_str(tenant_id))],
-    ) catch {
+    let plan = resource_by_id(projects_orm_model(), id, tenant_id).to_update_returning_sql(
+        [
+            transfusion_orm.Assignment { col: "name", val: .Text(name.clone()) },
+            transfusion_orm.Assignment { col: "slug", val: .Text(slug.clone()) },
+            transfusion_orm.Assignment { col: "description", val: .Text(desc.clone()) },
+            transfusion_orm.Assignment { col: "updated_at", val: .Int(now) },
+        ],
+        PROJECT_COLUMNS,
+        true,
+    )
+    let rs = returning_resource_stmt(mut db, move plan) catch {
         bsqlite.Error.Constraint => return ModelReply { status: 409u16, body: error_envelope("conflict", "project slug '${slug}' already exists", "Pick a unique slug.", false, request_id), target_id: "${id}" },
         _ => return ModelReply { status: 500u16, body: error_envelope("db_error", "update failed", "Retry.", true, request_id), target_id: "${id}" },
     }
@@ -212,7 +205,7 @@ pub fn projects_delete(mut db: bsqlite.Database, id: i64, dry_run: bool, request
 
 pub fn projects_delete_for_tenant(mut db: bsqlite.Database, id: i64, dry_run: bool, request_id: str, tenant_id: str) -> ModelReply needs { std.sys.Fs } {
     if dry_run {
-        let rs = db.query_params("SELECT id FROM projects WHERE id = ? AND tenant_id = ?", [.Int(id), .Text(std.bytes.of_str(tenant_id))]) catch {
+        let rs = read_resource_row(mut db, projects_orm_model(), ["id"], id, tenant_id) catch {
             _ => return ModelReply { status: 500u16, body: error_envelope("db_error", "lookup failed", "Retry.", true, request_id), target_id: "${id}" },
         }
         if rs.is_empty() {
@@ -220,7 +213,7 @@ pub fn projects_delete_for_tenant(mut db: bsqlite.Database, id: i64, dry_run: bo
         }
         return ModelReply { status: 200u16, body: "{\"dry_run\":true,\"action\":\"delete_project\",\"would_delete_id\":${id}}", target_id: "${id}" }
     }
-    let ch = db.exec_params("DELETE FROM projects WHERE id = ? AND tenant_id = ?", [.Int(id), .Text(std.bytes.of_str(tenant_id))]) catch {
+    let ch = delete_resource_row(mut db, projects_orm_model(), id, tenant_id) catch {
         _ => return ModelReply { status: 500u16, body: error_envelope("db_error", "delete failed", "Retry.", true, request_id), target_id: "${id}" },
     }
     if ch == 0i64 {
@@ -263,7 +256,7 @@ pub fn run_resource_tx_for_tenant(
     request_id: str,
     tenant_id: str,
 ) -> ModelReply needs { std.sys.Fs, std.sys.Clock } {
-    run_resource_tx_with_approval(mut db, resource, op, item_id, body_json, dry_run, actor, action, req_method, path, idem_key, body_hash, request_id, tenant_id, "", "", false)
+    run_resource_tx_with_approval(mut db, resource, op, item_id, body_json, dry_run, actor, action, req_method, path, idem_key, body_hash, request_id, tenant_id, actor, "", "", false)
 }
 
 pub fn run_resource_tx_with_approval(
@@ -281,6 +274,7 @@ pub fn run_resource_tx_with_approval(
     body_hash: str,
     request_id: str,
     tenant_id: str,
+    approval_actor: str,
     approval_tok: str,
     approval_action: str,
     require_approval: bool,
@@ -304,7 +298,7 @@ pub fn run_resource_tx_with_approval(
         }
         // Consume single-use approval inside the same tx so 404/rollback never burns the token.
         if !dry_run && (require_approval || !approval_tok.is_empty()) && r.status >= 200u16 && r.status < 300u16 {
-            if approval_tok.is_empty() || !consume_approval(mut tx, approval_tok, actor, tenant_id, approval_action, "${item_id}") {
+            if approval_tok.is_empty() || !consume_approval(mut tx, approval_tok, approval_actor, tenant_id, approval_action, "${item_id}") {
                 approval_failed = true
                 fail bsqlite.Error.Constraint
             }

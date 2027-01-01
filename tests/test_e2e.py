@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import http.cookiejar
+import http.client
 import json
 import os
 import re
@@ -322,7 +323,7 @@ def test_live_http_full_batteries_admin_csrf_rbac_and_poll_concurrency():
             assert "max-age=0" in h_out.get("set-cookie", "").lower()
 
             # HTTP framing edge cases.
-            assert raw_http(port, b"POST /api/v1/items HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer " + API_KEY.encode() + b"\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n\r\n").startswith(b"HTTP/1.1 501")
+            check_chunked_requests(port)
             assert raw_http(port, b"POST /api/v1/items HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer " + API_KEY.encode() + b"\r\nContent-Length: 2000000\r\nConnection: close\r\n\r\n").startswith(b"HTTP/1.1 413")
             assert raw_http(port, b"GET /health HTTP/1.1\r\nHost: x\r\nX-Pad: " + (b"a" * 17000) + b"\r\nConnection: close\r\n\r\n").startswith(b"HTTP/1.1 431")
 
@@ -402,6 +403,52 @@ def test_rate_limit_persists_across_reconnects():
                 proc.kill()
 
 
+def check_chunked_requests(port, ctx=None):
+    # A chunk boundary can cut through any byte in the JSON document.
+    head = (b"POST /api/v1/items HTTP/1.1\r\nHost: localhost\r\n"
+            b"Authorization: Bearer " + API_KEY.encode() +
+            b"\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n")
+    body = b'{"title":"Streamed"}'
+    chunks = b"".join(b"1\r\n" + bytes([c]) + b"\r\n" for c in body) + b"0\r\n\r\n"
+
+    def connect():
+        sock = socket.create_connection(("127.0.0.1", port), timeout=5)
+        return ctx.wrap_socket(sock, server_hostname="localhost") if ctx else sock
+
+    with connect() as conn:
+        conn.sendall(head + b"\r\n" + chunks[:6])
+        conn.sendall(chunks[6:])
+        resp = http.client.HTTPResponse(conn)
+        resp.begin()
+        assert resp.status == 201 and json.loads(resp.read())["title"] == "Streamed"
+        assert not resp.will_close
+        conn.sendall(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        resp = http.client.HTTPResponse(conn)
+        resp.begin()
+        assert resp.status == 200 and json.loads(resp.read())["status"] == "ok"
+
+    for trailer, status in (
+        (b"\r\nzz\r\n", 400),
+        (b"\r\n100001\r\n", 413),
+        (b"\r\n0\r\nAuthorization: bad\r\n\r\n", 400),
+        (b"Content-Length: 0\r\n\r\n0\r\n\r\n", 400),
+    ):
+        with connect() as conn:
+            conn.sendall(head + b"Connection: close\r\n" + trailer)
+            resp = http.client.HTTPResponse(conn)
+            resp.begin()
+            assert resp.status == status, (trailer, resp.status, resp.read())
+            assert resp.will_close
+
+    with connect() as conn:
+        conn.sendall(head + b"\r\n" + chunks +
+                     b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        data = bytearray()
+        while part := conn.recv(8192):
+            data.extend(part)
+        assert data.count(b"HTTP/1.1 ") == 2 and b"HTTP/1.1 201" in data and b"HTTP/1.1 200" in data
+
+
 def test_opt_in_tls_https():
     assert BIN.exists(), f"missing binary at {BIN}"
     with tempfile.TemporaryDirectory() as tmp:
@@ -450,6 +497,7 @@ subjectAltName=DNS:localhost,IP:127.0.0.1
             auth = {"Authorization": f"Bearer {API_KEY}"}
             st, _, created = jreq(base, "POST", "/api/v1/items", {"title": "Over TLS"}, auth, ctx=ctx)
             assert st == 201 and created["title"] == "Over TLS"
+            check_chunked_requests(port, ctx)
             with socket.create_connection(("127.0.0.1", port), timeout=5) as raw_sock:
                 with ctx.wrap_socket(raw_sock, server_hostname="localhost") as tls_sock:
                     tls_sock.sendall(

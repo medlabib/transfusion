@@ -109,6 +109,19 @@ fn namespaced_mcp_idem_key(tenant_id: str, actor: str, raw_key: str) -> str {
     "mcp:${tenant_id.len()}:${tenant_id}:${actor.len()}:${actor}:${raw_key}"
 }
 
+fn is_mcp_delete_action(action: str) -> bool {
+    action == "delete_item" || action == "delete_project"
+}
+
+fn is_mcp_target_id(target_id: str) -> bool {
+    let n = std.num.parse_i64(target_id) catch { _ => return false }
+    n > 0i64 && target_id == "${n}"
+}
+
+fn mcp_http_user_approval_actor(auth: AuthResult) -> str {
+    if auth.is_session || auth.jwt_exp > 0i64 { "mcp-http:user:${auth.actor}" } else { "" }
+}
+
 fn mcp_mutate_resource(
     mut db: bsqlite.Database,
     resource: str,
@@ -121,13 +134,19 @@ fn mcp_mutate_resource(
     actor: str,
     tenant_id: str,
     raw_idem_key: str,
+    approval_actor: str,
     approval_tok: str,
     require_approval: bool,
     idempotency_ttl_s: i64,
     request_id: str,
 ) -> Result<(ModelReply, bool), (i64, str)> needs { std.sys.Fs, std.sys.Clock } {
+    if !dry_run && require_approval && approval_tok.is_empty() {
+        return .Err((-32003i64, "approval_token required for ${tool_name}"))
+    }
     let storage_key = namespaced_mcp_idem_key(tenant_id, actor, raw_idem_key)
-    let bhash = if !dry_run && !storage_key.is_empty() { body_sha256_hex("${tool_name}:${args_json}") } else { "" }
+    let bhash = if !dry_run && !storage_key.is_empty() {
+        if approval_tok.is_empty() { body_sha256_hex("${tool_name}:${args_json}") } else { body_sha256_hex("${approval_actor}:${tool_name}:${args_json}") }
+    } else { "" }
     if !dry_run && !storage_key.is_empty() {
         let cached = match (try lookup_idempotency(mut db, storage_key, "MCP", tool_name, bhash, idempotency_ttl_s)) {
             .Ok(opt) => opt,
@@ -144,13 +163,10 @@ fn mcp_mutate_resource(
             return .Ok((ModelReply { status: c.status, body: c.body, target_id: "" }, false))
         }
     }
-    if !dry_run && require_approval && approval_tok.is_empty() {
-        return .Err((-32003i64, "approval_token required for ${tool_name}"))
-    }
-    if !dry_run && !approval_tok.is_empty() && !is_approval_valid(mut db, approval_tok, actor, tenant_id, tool_name, "${target_id}") {
+    if !dry_run && !approval_tok.is_empty() && !is_approval_valid(mut db, approval_tok, approval_actor, tenant_id, tool_name, "${target_id}") {
         return .Err((-32003i64, "invalid, unapproved, expired, wrong-actor/tenant, or already-used approval_token"))
     }
-    let r = run_resource_tx_with_approval(mut db, resource, op, target_id, body_json, dry_run, actor, "mcp.${tool_name}", "MCP", tool_name, storage_key, bhash, request_id, tenant_id, approval_tok, tool_name, require_approval)
+    let r = run_resource_tx_with_approval(mut db, resource, op, target_id, body_json, dry_run, actor, "mcp.${tool_name}", "MCP", tool_name, storage_key, bhash, request_id, tenant_id, approval_actor, approval_tok, tool_name, require_approval)
     if !dry_run && r.status == 403u16 && (require_approval || !approval_tok.is_empty()) {
         return .Err((-32003i64, "invalid, unapproved, expired, wrong-actor/tenant, or already-used approval_token"))
     }
@@ -193,7 +209,7 @@ pub fn handle_mcp_jsonrpc(
     idempotency_ttl_s: i64,
     request_id: str,
 ) -> (Option<str>, bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
-    handle_mcp_jsonrpc_core(mut db, empty_mcp_cfg(idempotency_ttl_s), raw_body, actor, role, "*", "default", idempotency_ttl_s, request_id, "")
+    handle_mcp_jsonrpc_core(mut db, empty_mcp_cfg(idempotency_ttl_s), raw_body, actor, role, "*", "default", request_id, "", false)
 }
 
 pub fn handle_mcp_jsonrpc_scoped(
@@ -206,8 +222,7 @@ pub fn handle_mcp_jsonrpc_scoped(
     idempotency_ttl_s: i64,
     request_id: str,
 ) -> (Option<str>, bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
-    let tok_hex = random_token_hex(24u64) catch { _ => "" }
-    handle_mcp_jsonrpc_core(mut db, empty_mcp_cfg(idempotency_ttl_s), raw_body, actor, role, scopes, tenant_id, idempotency_ttl_s, request_id, tok_hex)
+    handle_mcp_jsonrpc_core(mut db, empty_mcp_cfg(idempotency_ttl_s), raw_body, actor, role, scopes, tenant_id, request_id, "", true)
 }
 
 pub fn handle_mcp_jsonrpc_with_cfg(
@@ -220,8 +235,20 @@ pub fn handle_mcp_jsonrpc_with_cfg(
     tenant_id: str,
     request_id: str,
 ) -> (Option<str>, bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
-    let tok_hex = random_token_hex(24u64) catch { _ => "" }
-    handle_mcp_jsonrpc_core(mut db, cfg, raw_body, actor, role, scopes, tenant_id, cfg.idempotency_ttl_s, request_id, tok_hex)
+    let approval_actor = if cfg.mcp_require_approval { "mcp-http:credential:${actor}" } else { "" }
+    handle_mcp_jsonrpc_core(mut db, cfg, raw_body, actor, role, scopes, tenant_id, request_id, approval_actor, true)
+}
+
+fn handle_mcp_jsonrpc_http(mut db: bsqlite.Database, cfg: TransfusionConfig, raw_body: str, auth: AuthResult, request_id: str) -> (Option<str>, bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let approval_actor = if cfg.mcp_require_approval {
+        let user = mcp_http_user_approval_actor(auth)
+        if user.is_empty() { "mcp-http:credential:${auth.actor}" } else { user }
+    } else { "" }
+    handle_mcp_jsonrpc_core(mut db, cfg, raw_body, auth.actor, auth.role, auth.scopes, auth.tenant_id, request_id, approval_actor, true)
+}
+
+fn handle_mcp_jsonrpc_stdio(mut db: bsqlite.Database, cfg: TransfusionConfig, raw_body: str, approval_actor: str, request_id: str) -> (Option<str>, bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    handle_mcp_jsonrpc_core(mut db, cfg, raw_body, "stdio", "admin", "*", "default", request_id, approval_actor, true)
 }
 
 fn require_limit_arg(ac: std.json.Cursor) -> Result<u64, (i64, str)> {
@@ -250,10 +277,12 @@ fn handle_mcp_jsonrpc_core(
     role: str,
     scopes: str,
     tenant_id: str,
-    idempotency_ttl_s: i64,
     request_id: str,
-    approval_tok_hex: str,
+    protected_approval_actor: str,
+    can_mint_approval: bool,
 ) -> (Option<str>, bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let idempotency_ttl_s = cfg.idempotency_ttl_s
+    let approval_actor = if protected_approval_actor.is_empty() { actor } else { protected_approval_actor }
     let privileged = role == "admin" || role == "agent"
     let default_priv = privileged && tenant_id == "default" && scopes_allow(scopes, "admin")
     let default_admin = role == "admin" && tenant_id == "default" && scopes_allow(scopes, "admin")
@@ -337,13 +366,20 @@ fn handle_mcp_jsonrpc_core(
                         if (try ac.opt_str("resource")) is .Ok(.Some(rv)) { res = move rv }
                         if (try ac.opt_str("id")) is .Ok(.Some(iv)) { tid = move iv }
                     }
-                    if (res != "project" && res != "item") || !is_ascii_digits(tid.trim()) {
+                    if (res != "project" && res != "item") || !is_mcp_target_id(tid.trim()) {
                         return (.Some(rpc_err(id_raw, -32602i64, "arguments.resource (project|item) and numeric arguments.id are required")), false)
                     }
                     let clean_id = tid.trim()
+                    let approval_step = if protected_approval_actor.starts_with("mcp-stdio:") {
+                        "ask the local operator to run transfusion mcp approve <approval-id> --action delete_${res} --target-id ${clean_id} against the same database"
+                    } else if cfg.mcp_require_approval {
+                        "wait for an independent admin to approve in /admin/approvals or /api/v1/approvals"
+                    } else {
+                        "wait for a default-tenant admin to call approve_action"
+                    }
                     prompt_response(
                         "Approval-gated deletion workflow.",
-                        "To delete ${res} ${clean_id}: 1) inspect via get_${res}; 2) call request_approval with action='delete_${res}' and target_id='${clean_id}'; 3) wait for an admin to call approve_action; 4) call delete_${res} with id=${clean_id}, require_approval=true, and the approved token.",
+                        "To delete ${res} ${clean_id}: 1) inspect via get_${res}; 2) call request_approval with action='delete_${res}' and target_id='${clean_id}'; 3) ${approval_step}; 4) call delete_${res} with id=${clean_id}, require_approval=true, and the approved token.",
                     )
                 },
                 "audit_summary" => {
@@ -521,7 +557,7 @@ fn handle_mcp_jsonrpc_core(
                 },
                 "create_project" => {
                     if !scopes_allow(scopes, "write") { return (.Some(rpc_err(id_raw, -32003i64, "forbidden: write scope required")), false) }
-                    match mcp_mutate_resource(mut db, "projects", "create", 0i64, "create_project", args_json, args_json, dry_run, actor, tenant_id, raw_idem_key, "", false, idempotency_ttl_s, request_id) {
+                    match mcp_mutate_resource(mut db, "projects", "create", 0i64, "create_project", args_json, args_json, dry_run, actor, tenant_id, raw_idem_key, actor, "", false, idempotency_ttl_s, request_id) {
                         .Ok((r, m)) => { mutated = m; r },
                         .Err((code, msg)) => return (.Some(rpc_err(id_raw, code, msg)), false),
                     }
@@ -529,7 +565,7 @@ fn handle_mcp_jsonrpc_core(
                 "update_project" => {
                     if !scopes_allow(scopes, "write") { return (.Some(rpc_err(id_raw, -32003i64, "forbidden: write scope required")), false) }
                     match (try ac.opt_i64("id")) {
-                        .Ok(.Some(id)) if id > 0i64 => match mcp_mutate_resource(mut db, "projects", "patch", id, "update_project", args_json, args_json, dry_run, actor, tenant_id, raw_idem_key, "", false, idempotency_ttl_s, request_id) {
+                        .Ok(.Some(id)) if id > 0i64 => match mcp_mutate_resource(mut db, "projects", "patch", id, "update_project", args_json, args_json, dry_run, actor, tenant_id, raw_idem_key, actor, "", false, idempotency_ttl_s, request_id) {
                             .Ok((r, m)) => { mutated = m; r },
                             .Err((code, msg)) => return (.Some(rpc_err(id_raw, code, msg)), false),
                         },
@@ -541,7 +577,7 @@ fn handle_mcp_jsonrpc_core(
                         return (.Some(rpc_err(id_raw, -32003i64, "forbidden: admin or agent role with delete scope required")), false)
                     }
                     match (try ac.opt_i64("id")) {
-                        .Ok(.Some(id)) if id > 0i64 => match mcp_mutate_resource(mut db, "projects", "delete", id, "delete_project", args_json, "{}", dry_run, actor, tenant_id, raw_idem_key, approval_tok, require_approval, idempotency_ttl_s, request_id) {
+                        .Ok(.Some(id)) if id > 0i64 => match mcp_mutate_resource(mut db, "projects", "delete", id, "delete_project", args_json, "{}", dry_run, actor, tenant_id, raw_idem_key, approval_actor, approval_tok, cfg.mcp_require_approval || require_approval, idempotency_ttl_s, request_id) {
                             .Ok((r, m)) => { mutated = m; r },
                             .Err((code, msg)) => return (.Some(rpc_err(id_raw, code, msg)), false),
                         },
@@ -567,7 +603,7 @@ fn handle_mcp_jsonrpc_core(
                 },
                 "create_item" => {
                     if !scopes_allow(scopes, "write") { return (.Some(rpc_err(id_raw, -32003i64, "forbidden: write scope required")), false) }
-                    match mcp_mutate_resource(mut db, "items", "create", 0i64, "create_item", args_json, args_json, dry_run, actor, tenant_id, raw_idem_key, "", false, idempotency_ttl_s, request_id) {
+                    match mcp_mutate_resource(mut db, "items", "create", 0i64, "create_item", args_json, args_json, dry_run, actor, tenant_id, raw_idem_key, actor, "", false, idempotency_ttl_s, request_id) {
                         .Ok((r, m)) => { mutated = m; r },
                         .Err((code, msg)) => return (.Some(rpc_err(id_raw, code, msg)), false),
                     }
@@ -575,7 +611,7 @@ fn handle_mcp_jsonrpc_core(
                 "update_item" => {
                     if !scopes_allow(scopes, "write") { return (.Some(rpc_err(id_raw, -32003i64, "forbidden: write scope required")), false) }
                     match (try ac.opt_i64("id")) {
-                        .Ok(.Some(id)) if id > 0i64 => match mcp_mutate_resource(mut db, "items", "patch", id, "update_item", args_json, args_json, dry_run, actor, tenant_id, raw_idem_key, "", false, idempotency_ttl_s, request_id) {
+                        .Ok(.Some(id)) if id > 0i64 => match mcp_mutate_resource(mut db, "items", "patch", id, "update_item", args_json, args_json, dry_run, actor, tenant_id, raw_idem_key, actor, "", false, idempotency_ttl_s, request_id) {
                             .Ok((r, m)) => { mutated = m; r },
                             .Err((code, msg)) => return (.Some(rpc_err(id_raw, code, msg)), false),
                         },
@@ -587,7 +623,7 @@ fn handle_mcp_jsonrpc_core(
                         return (.Some(rpc_err(id_raw, -32003i64, "forbidden: admin or agent role with delete scope required")), false)
                     }
                     match (try ac.opt_i64("id")) {
-                        .Ok(.Some(id)) if id > 0i64 => match mcp_mutate_resource(mut db, "items", "delete", id, "delete_item", args_json, "{}", dry_run, actor, tenant_id, raw_idem_key, approval_tok, require_approval, idempotency_ttl_s, request_id) {
+                        .Ok(.Some(id)) if id > 0i64 => match mcp_mutate_resource(mut db, "items", "delete", id, "delete_item", args_json, "{}", dry_run, actor, tenant_id, raw_idem_key, approval_actor, approval_tok, cfg.mcp_require_approval || require_approval, idempotency_ttl_s, request_id) {
                             .Ok((r, m)) => { mutated = m; r },
                             .Err((code, msg)) => return (.Some(rpc_err(id_raw, code, msg)), false),
                         },
@@ -786,12 +822,21 @@ fn handle_mcp_jsonrpc_core(
                         .Ok(.Some(s)) => s,
                         _ => return (.Some(rpc_err(id_raw, -32602i64, "arguments.target_id must be a string")), false),
                     }
+                    if !protected_approval_actor.is_empty() {
+                        if !is_mcp_delete_action(action) || !is_mcp_target_id(target_id) {
+                            return (.Some(rpc_err(id_raw, -32602i64, "approval requires delete_item or delete_project and a positive decimal target_id string")), false)
+                        }
+                        if !privileged || !scopes_allow(scopes, "delete") {
+                            return (.Some(rpc_err(id_raw, -32003i64, "forbidden: admin or agent role with delete scope required")), false)
+                        }
+                    }
                     let ttl_s = match (try ac.opt_i64("ttl_s")) {
                         .Ok(.Some(n)) => n,
                         .Ok(.None) => 300i64,
                         _ => return (.Some(rpc_err(id_raw, -32602i64, "arguments.ttl_s must be an integer")), false),
                     }
-                    match request_approval_with_token_hex_for_tenant(mut db, actor, tenant_id, action, target_id, ttl_s, approval_tok_hex) {
+                    let approval_tok_hex = if can_mint_approval { random_token_hex(24u64) catch { _ => "" } } else { "" }
+                    match request_approval_with_token_hex_for_tenant(mut db, approval_actor, tenant_id, action, target_id, ttl_s, approval_tok_hex) {
                         .Ok((aid, tok)) => {
                             let _ = try record_audit(mut db, request_id, actor, "mcp.request_approval", "transfusion_approvals", "${aid}", false, 201u16)
                             ModelReply { status: 201u16, body: "{\"id\":${aid},\"approval_token\":${json_quote(tok)},\"tenant_id\":${json_quote(tenant_id)},\"action\":${json_quote(action.trim())},\"target_id\":${json_quote(target_id.trim())},\"status\":\"pending\"}", target_id: "${aid}" }
@@ -800,6 +845,12 @@ fn handle_mcp_jsonrpc_core(
                     }
                 },
                 "approve_action" => {
+                    if protected_approval_actor.starts_with("mcp-stdio:") {
+                        return (.Some(rpc_err(id_raw, -32003i64, "stdio approvals require the local mcp approve operator command")), false)
+                    }
+                    if cfg.mcp_require_approval {
+                        return (.Some(rpc_err(id_raw, -32003i64, "approval requires an independent admin through /admin/approvals or /api/v1/approvals")), false)
+                    }
                     if !default_admin {
                         return (.Some(rpc_err(id_raw, -32003i64, "forbidden: default-tenant admin role with admin scope required")), false)
                     }

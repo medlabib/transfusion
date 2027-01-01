@@ -1,0 +1,84 @@
+namespace transfusion
+
+test "resource list statements preserve SQL and typed bindings" {
+    let raw = "title__contains=%25_%5C&status__ne=done&priority__gte=3&sort=-priority,title&limit=20&offset=2"
+    let spec = ba.query_spec_py_parse_query_spec.parse_spec(raw)?
+    let .Ok(plan) = resource_list_stmt(items_orm_model(), ITEM_COLUMNS, spec, "acme") else { assert false; return }
+    assert plan.sql == "SELECT id, title, status, priority, notes, project_id, created_at, updated_at FROM items WHERE tenant_id = ? AND priority >= ? AND status != ? AND title LIKE ? ESCAPE '\\' ORDER BY priority DESC, title ASC LIMIT ? OFFSET ?"
+    assert plan.params.len() == 6u64
+    assert plan.params[0] is .Text(t) && t == "acme"
+    assert plan.params[1] is .Int(v) && v == 3i64
+    assert plan.params[2] is .Text(t) && t == "done"
+    assert plan.params[3] is .Text(t) && t == "%\\%\\_\\\\%"
+    assert plan.params[4] is .Int(v) && v == 20i64
+    assert plan.params[5] is .Int(v) && v == 2i64
+
+    let invalid = ba.query_spec_py_parse_query_spec.parse_spec("priority=no&sort=tenant_id")?
+    assert resource_list_stmt(items_orm_model(), ITEM_COLUMNS, invalid, "acme") is .Err(.UnknownField(e)) && e == "unknown sort field: tenant_id"
+    let wrong_type = ba.query_spec_py_parse_query_spec.parse_spec("priority=no")?
+    assert resource_list_stmt(items_orm_model(), ITEM_COLUMNS, wrong_type, "acme") is .Err(.InvalidQuery(e)) && e == "field 'priority' expects an integer"
+    let hidden = ba.query_spec_py_parse_query_spec.parse_spec("tenant_id=other")?
+    assert resource_list_stmt(projects_orm_model(), PROJECT_COLUMNS, hidden, "acme") is .Err(.UnknownField(e)) && e == "unknown filter field: tenant_id"
+}
+
+test "built-in resource lists preserve dry-run contracts and literal LIKE matches" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let db = bsqlite.Database.open_writer("/orm_bridge_lists.db", "")?
+        defer bsqlite.Database.close(move db)
+        let sql = "SELECT id, name, slug, description, created_at, updated_at FROM projects WHERE tenant_id = ? ORDER BY id DESC LIMIT ? OFFSET ?"
+        let projects_plan = projects_list_for_tenant(mut db, "", true, "r", "acme")
+        assert projects_plan.status == 200u16
+        assert projects_plan.body == "{\"dry_run\":true,\"sql\":${json_quote(sql)},\"param_count\":3}"
+
+        let items_sql = "SELECT id, title, status, priority, notes, project_id, created_at, updated_at FROM items WHERE tenant_id = ? ORDER BY id DESC LIMIT ? OFFSET ?"
+        let items_plan = items_list_for_tenant(mut db, "dry_run=true", false, "r", "acme")
+        assert items_plan.status == 200u16
+        let dry_spec = ba.query_spec_py_parse_query_spec.parse_spec("dry_run=true")?
+        let dry_spec_json = ba.query_spec_py_parse_query_spec.encode_spec(dry_spec)
+        assert items_plan.body == "{\"dry_run\":true,\"sql\":${json_quote(items_sql)},\"param_count\":3,\"query_spec\":${dry_spec_json}}"
+
+        let _ = migrate(mut db)?
+        assert items_create_for_tenant(mut db, "{\"title\":\"Literal %_\\\\ title\",\"priority\":3}", false, "r", "acme").status == 201u16
+        assert items_create_for_tenant(mut db, "{\"title\":\"Wildcard abc\\\\ title\",\"priority\":3}", false, "r", "acme").status == 201u16
+        assert items_create_for_tenant(mut db, "{\"title\":\"Foreign %_\\\\ title\",\"priority\":3}", false, "r", "other").status == 201u16
+        let selected = items_list_for_tenant(mut db, "priority=3&priority__contains=3&title__contains=%25_%5C", false, "r", "acme")
+        assert selected.status == 200u16 && selected.body.contains("\"count\":1")
+        assert selected.body.contains("Literal") && !selected.body.contains("Wildcard") && !selected.body.contains("Foreign")
+        assert selected.body.contains("\"query_spec\":")
+    }
+}
+
+test "built-in resource writes and relationships stay scoped to the tenant" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let db = bsqlite.Database.open_writer("/orm_bridge_writes.db", "")?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("PRAGMA foreign_keys=ON;")?
+        let _ = migrate(mut db)?
+
+        let project = "{\"name\":\"Original\",\"slug\":\"same\"}"
+        assert projects_create_for_tenant(mut db, project, false, "r", "acme").status == 201u16
+        assert projects_create_for_tenant(mut db, project, false, "r", "other").status == 201u16
+        assert projects_create_for_tenant(mut db, project, false, "r", "acme").status == 409u16
+        assert projects_get_for_tenant(mut db, 1i64, "r", "other").status == 404u16
+        assert projects_patch_for_tenant(mut db, 1i64, "{\"name\":\"Foreign\"}", false, "r", "other").status == 404u16
+        assert projects_delete_for_tenant(mut db, 1i64, false, "r", "other").status == 404u16
+        let patched = projects_patch_for_tenant(mut db, 1i64, "{\"name\":\"Renamed\"}", false, "r", "acme")
+        assert patched.status == 200u16 && patched.body.contains("Renamed") && patched.body.contains("\"slug\":\"same\"")
+
+        let item = "{\"title\":\"Linked\",\"project_id\":1}"
+        assert items_create_for_tenant(mut db, item, true, "r", "other").status == 400u16
+        assert items_create_for_tenant(mut db, item, false, "r", "acme").status == 201u16
+        assert items_get_for_tenant(mut db, 1i64, "r", "other").status == 404u16
+        assert items_patch_for_tenant(mut db, 1i64, "{\"status\":\"done\"}", false, "r", "other").status == 404u16
+        assert items_delete_for_tenant(mut db, 1i64, true, "r", "other").status == 404u16
+        assert items_delete_for_tenant(mut db, 1i64, false, "r", "other").status == 404u16
+        assert items_patch_for_tenant(mut db, 1i64, "{\"project_id\":2}", false, "r", "acme").status == 400u16
+        let updated = items_patch_for_tenant(mut db, 1i64, "{\"status\":\"done\"}", false, "r", "acme")
+        assert updated.status == 200u16 && updated.body.contains("\"status\":\"done\"") && updated.body.contains("\"project_id\":1")
+        assert projects_delete_for_tenant(mut db, 1i64, true, "r", "acme").status == 200u16
+        assert projects_get_for_tenant(mut db, 1i64, "r", "acme").status == 200u16
+        assert projects_delete_for_tenant(mut db, 1i64, false, "r", "acme").status == 200u16
+        assert items_get_for_tenant(mut db, 1i64, "r", "acme").body.contains("\"project_id\":null")
+        assert items_delete_for_tenant(mut db, 1i64, false, "r", "acme").status == 200u16
+    }
+}

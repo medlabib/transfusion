@@ -473,7 +473,7 @@ fn matching_field_ids(q: transfusion_graphql.Query, parent_ids: Vec<u64>, concre
     ids
 }
 
-fn batch_load_projects(mut db: bsqlite.Database, raw_ids: Vec<i64>, mut sql_queries: u64) -> Result<Vec<ProjectRec>, GraphqlReply> needs { std.sys.Fs } {
+fn batch_load_projects(mut db: bsqlite.Database, raw_ids: Vec<i64>, tenant_id: str, mut sql_queries: u64) -> Result<Vec<ProjectRec>, GraphqlReply> needs { std.sys.Fs } {
     let unique = Vec.new<i64>()
     for i: u64 in 0..raw_ids.len() {
         push_unique_i64(mut unique, raw_ids[i])
@@ -485,7 +485,8 @@ fn batch_load_projects(mut db: bsqlite.Database, raw_ids: Vec<i64>, mut sql_quer
         let end = if off + MAX_BATCH_IDS < unique.len() { off + MAX_BATCH_IDS } else { unique.len() }
         let sql = std.bytes.Bytes.new()
         let params = Vec.new<bsqlite.OwnedVal>()
-        sql.push_str("SELECT id, name, slug, description, created_at, updated_at FROM projects WHERE id IN (")
+        sql.push_str("SELECT id, name, slug, description, created_at, updated_at FROM projects WHERE tenant_id = ? AND id IN (")
+        params.push(.Text(std.bytes.of_str(tenant_id)))
         for i: u64 in off..end {
             if i > off { sql.push_str(",") }
             sql.push_str("?")
@@ -509,6 +510,7 @@ fn batch_load_projects(mut db: bsqlite.Database, raw_ids: Vec<i64>, mut sql_quer
 fn batch_load_items_by_projects(
     mut db: bsqlite.Database,
     raw_ids: Vec<i64>,
+    tenant_id: str,
     limit: i64,
     offset: i64,
     filter_status: Option<str>,
@@ -534,7 +536,8 @@ fn batch_load_items_by_projects(
         let end = if off + MAX_BATCH_IDS < unique.len() { off + MAX_BATCH_IDS } else { unique.len() }
         let sql = std.bytes.Bytes.new()
         let params = Vec.new<bsqlite.OwnedVal>()
-        sql.push_str("SELECT id, title, status, priority, notes, project_id, created_at, updated_at FROM (SELECT id, title, status, priority, notes, project_id, created_at, updated_at, ROW_NUMBER() OVER (PARTITION BY project_id ORDER BY id DESC) AS rn FROM items WHERE project_id IN (")
+        sql.push_str("SELECT id, title, status, priority, notes, project_id, created_at, updated_at FROM (SELECT id, title, status, priority, notes, project_id, created_at, updated_at, ROW_NUMBER() OVER (PARTITION BY project_id ORDER BY id DESC) AS rn FROM items WHERE tenant_id = ? AND project_id IN (")
+        params.push(.Text(std.bytes.of_str(tenant_id)))
         for i: u64 in off..end {
             if i > off { sql.push_str(",") }
             sql.push_str("?")
@@ -583,6 +586,7 @@ fn render_items_vec(
     q: transfusion_graphql.Query,
     parent_ids: Vec<u64>,
     items: Vec<ItemRec>,
+    tenant_id: str,
     inputs: transfusion_graphql.InputSchema,
     mut sql_queries: u64,
     depth: u64,
@@ -604,11 +608,11 @@ fn render_items_vec(
         for i: u64 in 0..items.len() {
             if items[i].project_id is .Some(pid) { wanted.push(pid) }
         }
-        let loaded = batch_load_projects(mut db, wanted, mut sql_queries)?
+        let loaded = batch_load_projects(mut db, wanted, tenant_id, mut sql_queries)?
         let child_ids = Vec.new<u64>()
         for m: u64 in 0..matching.len() { child_ids.push(matching[m] + 1u64) }
         if gql_take_node(mut node_budget) is .Some(e) { return .Err(gql_error(500u16, e)) }
-        let rendered = render_projects_vec(mut db, q, child_ids, loaded, inputs, mut sql_queries, depth + 1u64, mut node_budget, mut byte_budget)?
+        let rendered = render_projects_vec(mut db, q, child_ids, loaded, tenant_id, inputs, mut sql_queries, depth + 1u64, mut node_budget, mut byte_budget)?
         let pids = Vec.new<i64>()
         for p: u64 in 0..loaded.len() { pids.push(loaded[p].id) }
         rel_keys.push(key.clone())
@@ -671,6 +675,7 @@ fn render_projects_vec(
     q: transfusion_graphql.Query,
     parent_ids: Vec<u64>,
     projects: Vec<ProjectRec>,
+    tenant_id: str,
     inputs: transfusion_graphql.InputSchema,
     mut sql_queries: u64,
     depth: u64,
@@ -696,11 +701,11 @@ fn render_projects_vec(
         }
         let pids = Vec.new<i64>()
         for i: u64 in 0..projects.len() { pids.push(projects[i].id) }
-        let loaded = batch_load_items_by_projects(mut db, pids, limit, offset, st, prio, fpid, mut sql_queries)?
+        let loaded = batch_load_items_by_projects(mut db, pids, tenant_id, limit, offset, st, prio, fpid, mut sql_queries)?
         let child_ids = Vec.new<u64>()
         for m: u64 in 0..matching.len() { child_ids.push(matching[m] + 1u64) }
         if gql_take_node(mut node_budget) is .Some(e) { return .Err(gql_error(500u16, e)) }
-        let rendered = render_items_vec(mut db, q, child_ids, loaded, inputs, mut sql_queries, depth + 1u64, mut node_budget, mut byte_budget)?
+        let rendered = render_items_vec(mut db, q, child_ids, loaded, tenant_id, inputs, mut sql_queries, depth + 1u64, mut node_budget, mut byte_budget)?
         let item_pids = Vec.new<i64>()
         for j: u64 in 0..loaded.len() { item_pids.push(loaded[j].project_id ?? 0i64) }
         rel_keys.push(key.clone())
@@ -886,9 +891,10 @@ fn prepare_mutation_body(field: transfusion_graphql.Field, inputs: transfusion_g
     }
 }
 
-fn namespaced_gql_idem_key(actor: str, idem_key: str) -> str {
+fn namespaced_gql_idem_key(actor: str, tenant_id: str, idem_key: str) -> str {
     if idem_key.is_empty() { return "" }
-    "gql:${actor.len()}:${actor}:${idem_key}"
+    if tenant_id == "default" { return "gql:${actor.len()}:${actor}:${idem_key}" }
+    "gql:tenant:${tenant_id.len()}:${tenant_id}:${actor.len()}:${actor}:${idem_key}"
 }
 
 fn execute_mutation_field(
@@ -896,7 +902,7 @@ fn execute_mutation_field(
     q: transfusion_graphql.Query,
     field_idx: u64,
     field: transfusion_graphql.Field,
-    actor: str,
+    auth: AuthResult,
     idem_key: str,
     body_json: str,
     idem_ttl_s: i64,
@@ -951,7 +957,7 @@ fn execute_mutation_field(
     }
     let path = "/graphql:${field.name}"
     let action = "graphql.${field.name}"
-    let storage_key = namespaced_gql_idem_key(actor, idem_key)
+    let storage_key = namespaced_gql_idem_key(auth.actor, auth.tenant_id, idem_key)
     let bhash = if !storage_key.is_empty() { body_sha256_hex(hash_input) } else { "" }
     let reply = ModelReply { status: 500u16, body: "", target_id: "" }
     let replayed = false
@@ -971,7 +977,7 @@ fn execute_mutation_field(
     }
     if !replayed {
         if gql_take_sql(mut sql_queries) is .Some(e) { return .Err(gql_error(400u16, e)) }
-        reply = run_resource_tx(mut db, resource, op, id, body_json, false, actor, action, "GRAPHQL", path, storage_key, bhash, request_id)
+        reply = run_resource_tx_for_tenant(mut db, resource, op, id, body_json, false, auth.actor, action, "GRAPHQL", path, storage_key, bhash, request_id, auth.tenant_id)
         if reply.status >= 200u16 && reply.status < 300u16 {
             mutated = true
         }
@@ -990,26 +996,64 @@ fn execute_mutation_field(
             .Ok(r) => move r,
             .Err(_) => return .Err(gql_error(500u16, "resolver failed")),
         }
-        let rendered = render_projects_vec(mut db, q, [field_idx + 1u64], [move rec], inputs, mut sql_queries, 2u64, mut node_budget, mut byte_budget)?
+        let rendered = render_projects_vec(mut db, q, [field_idx + 1u64], [move rec], auth.tenant_id, inputs, mut sql_queries, 2u64, mut node_budget, mut byte_budget)?
         return .Ok((rendered[0].clone(), true))
     }
     let rec = match item_rec_from_json(reply.body) {
         .Ok(r) => move r,
         .Err(_) => return .Err(gql_error(500u16, "resolver failed")),
     }
-    let rendered = render_items_vec(mut db, q, [field_idx + 1u64], [move rec], inputs, mut sql_queries, 2u64, mut node_budget, mut byte_budget)?
+    let rendered = render_items_vec(mut db, q, [field_idx + 1u64], [move rec], auth.tenant_id, inputs, mut sql_queries, 2u64, mut node_budget, mut byte_budget)?
     .Ok((rendered[0].clone(), true))
 }
 
-pub fn execute_graphql_with_stats(
+fn check_graphql_scopes(q: transfusion_graphql.Query, types: Vec<str>, auth: AuthResult) -> Option<str> {
+    for i: u64 in 0..q.fields.len() {
+        let field = q.fields[i]
+        if !field.included { continue }
+        let parent_type = types[field.parent]
+        let required_scope = match parent_type {
+            "Query" => {
+                if field.name == "auditEvents" {
+                    if auth.tenant_id != "default" {
+                        return .Some("auditEvents requires the default tenant")
+                    }
+                    "admin"
+                } else { "read" }
+            },
+            "Mutation" => match field.name {
+                "deleteProject" | "deleteItem" => "delete",
+                "__typename" => "read",
+                _ => "write",
+            },
+            "Project" => if field.name == "items" { "read" } else { "" },
+            "Item" => if field.name == "project" { "read" } else { "" },
+            _ => "",
+        }
+        if !required_scope.is_empty() && !has_scope(auth, required_scope) {
+            return .Some("${required_scope} scope required for ${parent_type}.${field.name}")
+        }
+    }
+    .None
+}
+
+fn gql_page_total(mut db: bsqlite.Database, query: transfusion_orm.Query) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let stmt = require_resource_stmt(query.to_count_sql())?
+    let rows = query_orm_stmt(mut db, stmt)?
+    if rows.get(0u64) is .Some(row) { return cell_i64(row, 0u64) }
+    fail bsqlite.Error.Usage
+}
+
+fn execute_scoped_graphql_with_stats(
     mut db: bsqlite.Database,
     raw: str,
-    actor: str,
-    role: str,
+    auth: AuthResult,
     idem_key: str,
     idem_ttl_s: i64,
     request_id: str,
 ) -> (GraphqlReply, bool, u64) needs { std.sys.Fs, std.sys.Clock } {
+    if !auth.ok { return (gql_error(401u16, "authentication required"), false, 0u64) }
+    let tenant_id = auth.tenant_id
     let inputs = graphql_input_schema()
     let rules = graphql_rules()
     let abstracts = transfusion_graphql.AbstractSchema {}
@@ -1021,7 +1065,10 @@ pub fn execute_graphql_with_stats(
         .Ok(v) => move v,
         .Err(e) => return (gql_error(400u16, e), false, 0u64),
     }
-    if transfusion_graphql.check_permissions_with_all_roots(q, rules, "Query", "Mutation", "", ["Long"], role, inputs, abstracts) is .Some(e) {
+    if transfusion_graphql.check_permissions_with_all_roots(q, rules, "Query", "Mutation", "", ["Long"], auth.role, inputs, abstracts) is .Some(e) {
+        return (gql_error(403u16, e), false, 0u64)
+    }
+    if check_graphql_scopes(q, types, auth) is .Some(e) {
         return (gql_error(403u16, e), false, 0u64)
     }
     let roots = 0u64
@@ -1086,7 +1133,7 @@ pub fn execute_graphql_with_stats(
             continue
         }
         if q.operation_type == "mutation" {
-            let (value, budgeted) = match execute_mutation_field(mut db, q, i, field, actor, preflight_keys[i], preflight_bodies[i], idem_ttl_s, request_id, types, inputs, abstracts, mut sql_queries, mut node_budget, mut byte_budget, mut mutated) {
+            let (value, budgeted) = match execute_mutation_field(mut db, q, i, field, auth, preflight_keys[i], preflight_bodies[i], idem_ttl_s, request_id, types, inputs, abstracts, mut sql_queries, mut node_budget, mut byte_budget, mut mutated) {
                 .Ok(v) => move v,
                 .Err(err) => return (err, mutated, sql_queries),
             }
@@ -1116,7 +1163,7 @@ pub fn execute_graphql_with_stats(
         let budgeted = true
         let value = match field.name {
             "projects" => {
-                let result = projects_list(mut db, paging, false, request_id)
+                let result = projects_list_for_tenant(mut db, paging, false, request_id, tenant_id)
                 if result.status != 200u16 { return (gql_error(500u16, "resolver failed"), mutated, sql_queries) }
                 let arr = match gql_list_values(result.body, "projects") {
                     .Ok(v) => move v,
@@ -1126,7 +1173,7 @@ pub fn execute_graphql_with_stats(
                     .Ok(v) => move v,
                     .Err(_) => return (gql_error(500u16, "resolver failed"), mutated, sql_queries),
                 }
-                let rendered = match render_projects_vec(mut db, q, [i + 1u64], recs, inputs, mut sql_queries, 2u64, mut node_budget, mut byte_budget) {
+                let rendered = match render_projects_vec(mut db, q, [i + 1u64], recs, tenant_id, inputs, mut sql_queries, 2u64, mut node_budget, mut byte_budget) {
                     .Ok(v) => move v,
                     .Err(err) => return (err, mutated, sql_queries),
                 }
@@ -1140,7 +1187,7 @@ pub fn execute_graphql_with_stats(
                     .Ok(v) => move v,
                     .Err(e) => return (gql_error(400u16, e), mutated, sql_queries),
                 }
-                let result = items_list(mut db, filter, false, request_id)
+                let result = items_list_for_tenant(mut db, filter, false, request_id, tenant_id)
                 if result.status != 200u16 { return (gql_error(500u16, "resolver failed"), mutated, sql_queries) }
                 let arr = match gql_list_values(result.body, "items") {
                     .Ok(v) => move v,
@@ -1150,7 +1197,7 @@ pub fn execute_graphql_with_stats(
                     .Ok(v) => move v,
                     .Err(_) => return (gql_error(500u16, "resolver failed"), mutated, sql_queries),
                 }
-                let rendered = match render_items_vec(mut db, q, [i + 1u64], recs, inputs, mut sql_queries, 2u64, mut node_budget, mut byte_budget) {
+                let rendered = match render_items_vec(mut db, q, [i + 1u64], recs, tenant_id, inputs, mut sql_queries, 2u64, mut node_budget, mut byte_budget) {
                     .Ok(v) => move v,
                     .Err(err) => return (err, mutated, sql_queries),
                 }
@@ -1160,7 +1207,7 @@ pub fn execute_graphql_with_stats(
                 }
             },
             "project" => {
-                let result = projects_get(mut db, id, request_id)
+                let result = projects_get_for_tenant(mut db, id, request_id, tenant_id)
                 if result.status == 404u16 {
                     budgeted = false
                     "null"
@@ -1171,7 +1218,7 @@ pub fn execute_graphql_with_stats(
                         .Ok(v) => move v,
                         .Err(_) => return (gql_error(500u16, "resolver failed"), mutated, sql_queries),
                     }
-                    let rendered = match render_projects_vec(mut db, q, [i + 1u64], [move rec], inputs, mut sql_queries, 2u64, mut node_budget, mut byte_budget) {
+                    let rendered = match render_projects_vec(mut db, q, [i + 1u64], [move rec], tenant_id, inputs, mut sql_queries, 2u64, mut node_budget, mut byte_budget) {
                         .Ok(v) => move v,
                         .Err(err) => return (err, mutated, sql_queries),
                     }
@@ -1179,7 +1226,7 @@ pub fn execute_graphql_with_stats(
                 }
             },
             "item" => {
-                let result = items_get(mut db, id, request_id)
+                let result = items_get_for_tenant(mut db, id, request_id, tenant_id)
                 if result.status == 404u16 {
                     budgeted = false
                     "null"
@@ -1190,7 +1237,7 @@ pub fn execute_graphql_with_stats(
                         .Ok(v) => move v,
                         .Err(_) => return (gql_error(500u16, "resolver failed"), mutated, sql_queries),
                     }
-                    let rendered = match render_items_vec(mut db, q, [i + 1u64], [move rec], inputs, mut sql_queries, 2u64, mut node_budget, mut byte_budget) {
+                    let rendered = match render_items_vec(mut db, q, [i + 1u64], [move rec], tenant_id, inputs, mut sql_queries, 2u64, mut node_budget, mut byte_budget) {
                         .Ok(v) => move v,
                         .Err(err) => return (err, mutated, sql_queries),
                     }
@@ -1198,10 +1245,11 @@ pub fn execute_graphql_with_stats(
                 }
             },
             "projectsPage" => {
-                let result = projects_list(mut db, paging, false, request_id)
+                let result = projects_list_for_tenant(mut db, paging, false, request_id, tenant_id)
                 if result.status != 200u16 { return (gql_error(500u16, "resolver failed"), mutated, sql_queries) }
                 if gql_take_sql(mut sql_queries) is .Some(e) { return (gql_error(400u16, e), mutated, sql_queries) }
-                let total = QuerySet.for_model(projects_model()).count(mut db) catch {
+                let query = transfusion_orm.Query.from(projects_orm_model()).where_eq("tenant_id", .Text(tenant_id.clone()))
+                let total = gql_page_total(mut db, query) catch {
                     _ => return (gql_error(500u16, "resolver failed"), mutated, sql_queries),
                 }
                 let arr = match gql_list_values(result.body, "projects") {
@@ -1222,7 +1270,7 @@ pub fn execute_graphql_with_stats(
                     let child_ids = Vec.new<u64>()
                     for m: u64 in 0..mids.len() { child_ids.push(mids[m] + 1u64) }
                     if gql_take_node(mut node_budget) is .Some(e) { return (gql_error(500u16, e), mutated, sql_queries) }
-                    let rendered = match render_projects_vec(mut db, q, child_ids, recs, inputs, mut sql_queries, 3u64, mut node_budget, mut byte_budget) {
+                    let rendered = match render_projects_vec(mut db, q, child_ids, recs, tenant_id, inputs, mut sql_queries, 3u64, mut node_budget, mut byte_budget) {
                         .Ok(v) => move v,
                         .Err(err) => return (err, mutated, sql_queries),
                     }
@@ -1243,17 +1291,18 @@ pub fn execute_graphql_with_stats(
                     .Ok(v) => move v,
                     .Err(e) => return (gql_error(400u16, e), mutated, sql_queries),
                 }
-                let result = items_list(mut db, filter, false, request_id)
+                let result = items_list_for_tenant(mut db, filter, false, request_id, tenant_id)
                 if result.status != 200u16 { return (gql_error(500u16, "resolver failed"), mutated, sql_queries) }
                 if gql_take_sql(mut sql_queries) is .Some(e) { return (gql_error(400u16, e), mutated, sql_queries) }
-                let spec = ba.query_spec_py_parse_query_spec.parse_spec(filter) catch {
-                    _ => return (gql_error(400u16, "invalid filter"), mutated, sql_queries),
-                }
-                let qs = match QuerySet.for_model(items_model()).apply_spec(spec) {
-                    .Ok(v) => move v,
+                let (status, priority, project_id) = match gql_filter_parts(field, inputs) {
+                    .Ok(v) => v,
                     .Err(e) => return (gql_error(400u16, e), mutated, sql_queries),
                 }
-                let total = qs.count(mut db) catch {
+                let query = transfusion_orm.Query.from(items_orm_model()).where_eq("tenant_id", .Text(tenant_id.clone()))
+                if status is .Some(st) { query = query.where_eq("status", .Text(st)) }
+                if priority is .Some(prio) { query = query.where_eq("priority", .Int(prio)) }
+                if project_id is .Some(pid) { query = query.where_eq("project_id", .Int(pid)) }
+                let total = gql_page_total(mut db, query) catch {
                     _ => return (gql_error(500u16, "resolver failed"), mutated, sql_queries),
                 }
                 let arr = match gql_list_values(result.body, "items") {
@@ -1274,7 +1323,7 @@ pub fn execute_graphql_with_stats(
                     let child_ids = Vec.new<u64>()
                     for m: u64 in 0..mids.len() { child_ids.push(mids[m] + 1u64) }
                     if gql_take_node(mut node_budget) is .Some(e) { return (gql_error(500u16, e), mutated, sql_queries) }
-                    let rendered = match render_items_vec(mut db, q, child_ids, recs, inputs, mut sql_queries, 3u64, mut node_budget, mut byte_budget) {
+                    let rendered = match render_items_vec(mut db, q, child_ids, recs, tenant_id, inputs, mut sql_queries, 3u64, mut node_budget, mut byte_budget) {
                         .Ok(v) => move v,
                         .Err(err) => return (err, mutated, sql_queries),
                     }
@@ -1321,6 +1370,31 @@ pub fn execute_graphql_with_stats(
         return (gql_error(500u16, e), mutated, sql_queries)
     }
     (GraphqlReply { status: 200u16, body: out.to_str() ?? "{}" }, mutated, sql_queries)
+}
+
+pub fn execute_graphql_with_stats(
+    mut db: bsqlite.Database,
+    raw: str,
+    actor: str,
+    role: str,
+    idem_key: str,
+    idem_ttl_s: i64,
+    request_id: str,
+) -> (GraphqlReply, bool, u64) needs { std.sys.Fs, std.sys.Clock } {
+    let auth = AuthResult { ok: true, actor: actor.clone(), role: role.clone(), is_session: false, csrf_token: "", session_hash: "" }
+    execute_scoped_graphql_with_stats(mut db, raw, auth, idem_key, idem_ttl_s, request_id)
+}
+
+pub fn execute_graphql_for_auth(
+    mut db: bsqlite.Database,
+    raw: str,
+    auth: AuthResult,
+    idem_key: str,
+    idem_ttl_s: i64,
+    request_id: str,
+) -> (GraphqlReply, bool) needs { std.sys.Fs, std.sys.Clock } {
+    let (reply, mutated, _) = execute_scoped_graphql_with_stats(mut db, raw, auth, idem_key, idem_ttl_s, request_id)
+    (reply, mutated)
 }
 
 pub fn execute_graphql_auth(

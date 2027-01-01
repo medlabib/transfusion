@@ -34,10 +34,22 @@ pub struct FixtureSummary {
 }
 
 @derive(Eq, Show)
+struct WatchFileStamp {
+    path: str
+    size: u64
+    modified_ns: i64
+    changed_ns: i64
+    inode: u64
+    inode_hi: u64
+    device: u64
+}
+
+@derive(Eq, Show)
 pub struct WatchSnapshot {
     pub file_count: u64
     pub total_bytes: u64
     pub max_mtime_ns: i64
+    files: Vec<WatchFileStamp>
 }
 
 struct ScaffoldField {
@@ -649,43 +661,77 @@ fn should_skip_watch_entry(name: str) -> bool {
         || name.ends_with(".db")
         || name.ends_with(".db-wal")
         || name.ends_with(".db-shm")
+        || name.ends_with(".db-journal")
 }
 
 /// Bounded iterative stat walk for `transfusion dev --watch`.
 pub fn collect_watch_snapshot(raw_root: str) -> Result<WatchSnapshot, str> needs { std.sys.Fs } {
+    collect_dev_watch_snapshot(raw_root, "", false)
+}
+
+fn watch_file_stamp(path: str, st: std.sys.Stat) -> WatchFileStamp {
+    WatchFileStamp {
+        path: path.clone(), size: st.len, modified_ns: st.modified.ns, changed_ns: st.changed.ns,
+        inode: st.inode, inode_hi: st.inode_hi, device: st.dev,
+    }
+}
+
+fn watch_database_file(path: str, database: str) -> bool {
+    !database.is_empty() && (
+        path == database || path == "${database}-wal" || path == "${database}-shm" || path == "${database}-journal"
+    )
+}
+
+fn collect_dev_watch_snapshot(raw_root: str, db_path: str, allow_missing: bool) -> Result<WatchSnapshot, str> needs { std.sys.Fs } {
     let root = match validate_safe_dir_path(if raw_root.trim().is_empty() { "." } else { raw_root }) {
         .Ok(r) => move r,
         .Err(e) => return .Err(e),
     }
-    let root_st = std.sys.Fs.lstat(root) catch {
-        _ => return .Err("watch path '${root}' does not exist"),
+    let cwd = if db_path.is_empty() || db_path == ":memory:" { "" } else {
+        std.sys.Fs.resolve(".") catch { _ => return .Err("cannot resolve working directory") }
+    }
+    let database = if cwd.is_empty() { "" } else { std.path.normalize(std.path.join(cwd, db_path)) }
+    let files = Vec.new<WatchFileStamp>()
+    let root_st = match (try std.sys.Fs.lstat(root)) {
+        .Ok(st) => st,
+        .Err(std.sys.IoError { kind, .. }) => {
+            if kind is .NotFound && allow_missing {
+                return .Ok(WatchSnapshot { file_count: 0u64, total_bytes: 0u64, max_mtime_ns: 0i64, files: move files })
+            }
+            return .Err("cannot inspect watch path '${root}': ${kind}")
+        },
     }
     if root_st.kind is .Symlink {
         return .Err("refusing symlink watch path '${root}'")
     }
     if root_st.kind is .File {
-        return .Ok(WatchSnapshot { file_count: 1u64, total_bytes: root_st.len, max_mtime_ns: root_st.modified.ns })
+        if watch_database_file(std.path.normalize(std.path.join(cwd, root)), database) {
+            return .Err("watch path '${root}' is the active SQLite database or one of its companion files")
+        }
+        files.push(watch_file_stamp(root, root_st))
+        return .Ok(WatchSnapshot { file_count: 1u64, total_bytes: root_st.len, max_mtime_ns: root_st.modified.ns, files: move files })
     }
     if !(root_st.kind is .Dir) {
         return .Err("watch path '${root}' must be a file or directory")
     }
     let stack = Vec.new<(str, u64)>()
     stack.push((root, 0u64))
-    let count: u64 = 0u64
     let dirs_seen: u64 = 0u64
     let entries_seen: u64 = 0u64
     let bytes: u64 = 0u64
     let max_mtime: i64 = 0i64
-    while !stack.is_empty() && count < MAX_WATCH_FILES && dirs_seen < MAX_WATCH_DIRS && entries_seen < MAX_WATCH_ENTRIES {
+    while !stack.is_empty() && files.len() < MAX_WATCH_FILES && dirs_seen < MAX_WATCH_DIRS && entries_seen < MAX_WATCH_ENTRIES {
         let (dir, depth) = stack.pop() catch { _ => break }
         dirs_seen += 1u64
         let entries = std.sys.Fs.list(dir) catch { _ => continue }
+        std.Vec.sort_by_key(mut entries, |entry| entry.name.clone())
         for i: u64 in 0..entries.len() {
-            if count >= MAX_WATCH_FILES || entries_seen >= MAX_WATCH_ENTRIES { break }
+            if files.len() >= MAX_WATCH_FILES || entries_seen >= MAX_WATCH_ENTRIES { break }
             entries_seen += 1u64
             let ent = entries[i].clone()
             if should_skip_watch_entry(ent.name) { continue }
             let full = join_path(dir, ent.name)
+            if !database.is_empty() && watch_database_file(std.path.normalize(std.path.join(cwd, full)), database) { continue }
             match ent.kind {
                 .Dir => if depth < MAX_WATCH_DEPTH && dirs_seen + stack.len() < MAX_WATCH_DIRS {
                     stack.push((move full, depth + 1u64))
@@ -693,7 +739,7 @@ pub fn collect_watch_snapshot(raw_root: str) -> Result<WatchSnapshot, str> needs
                 .File => {
                     if (try std.sys.Fs.lstat(full)) is .Ok(st) {
                         if st.kind is .File {
-                            count += 1u64
+                            files.push(watch_file_stamp(full, st))
                             bytes += st.len
                             if st.modified.ns > max_mtime { max_mtime = st.modified.ns }
                         }
@@ -703,11 +749,11 @@ pub fn collect_watch_snapshot(raw_root: str) -> Result<WatchSnapshot, str> needs
             }
         }
     }
-    .Ok(WatchSnapshot { file_count: count, total_bytes: bytes, max_mtime_ns: max_mtime })
+    .Ok(WatchSnapshot { file_count: files.len(), total_bytes: bytes, max_mtime_ns: max_mtime, files: move files })
 }
 
 pub fn watch_snapshot_changed(a: WatchSnapshot, b: WatchSnapshot) -> bool {
-    a.file_count != b.file_count || a.total_bytes != b.total_bytes || a.max_mtime_ns != b.max_mtime_ns
+    a.files != b.files
 }
 
 pub fn watch_snapshot_json(path: str, s: WatchSnapshot) -> str {

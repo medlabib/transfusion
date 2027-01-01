@@ -581,13 +581,33 @@ pub fn request_approval_for_tenant(
 }
 
 pub fn approve_action(mut db: bsqlite.Database, approval_id: i64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    approve_action_as(mut db, approval_id, "")
+}
+
+/// Protected HTTP approvals require an independent authenticated admin account.
+/// Protected stdio approvals require the local operator command.
+pub fn approve_action_as(mut db: bsqlite.Database, approval_id: i64, approver: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
     if approval_id <= 0i64 { return false }
     let now = unix_now_s()
     let ch = db.exec_params(
-        "UPDATE transfusion_approvals SET status = 'approved' WHERE id = ? AND status = 'pending' AND expires_at > ?",
-        [.Int(approval_id), .Int(now)],
+        "UPDATE transfusion_approvals SET status = 'approved' WHERE id = ? AND status = 'pending' AND expires_at > ? AND actor NOT LIKE 'mcp-stdio:%' AND (actor NOT LIKE 'mcp-http:%' OR (? != '' AND actor != ?))",
+        [.Int(approval_id), .Int(now), .Text(std.bytes.of_str(approver)), .Text(std.bytes.of_str(approver))],
     ) catch { _ => return false }
     ch > 0i64
+}
+
+pub fn approve_stdio_mcp_action(mut db: bsqlite.Database, approval_id: i64, action: str, target_id: str, request_id: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let now = unix_now_s()
+    db.transaction_immediate() { tx =>
+        let ch = tx.exec_params(
+            "UPDATE transfusion_approvals SET status = 'approved' WHERE id = ? AND action = ? AND target_id = ? AND tenant_id = 'default' AND actor LIKE 'mcp-stdio:%' AND status = 'pending' AND expires_at > ?",
+            [.Int(approval_id), .Text(std.bytes.of_str(action)), .Text(std.bytes.of_str(target_id)), .Int(now)],
+        )?
+        if ch > 0i64 {
+            record_audit(mut tx, request_id, "stdio-operator", "mcp.approve_action", "transfusion_approvals", "${approval_id}", false, 200u16)?
+        }
+        ch > 0i64
+    } catch { _ => false }
 }
 
 pub fn is_approval_valid(mut db: bsqlite.Database, raw_token: str, actor: str, tenant_id: str, action: str, target_id: str) -> bool needs { std.sys.Fs, std.sys.Clock } {

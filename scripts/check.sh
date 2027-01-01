@@ -26,4 +26,4 @@ blood check --all-errors
 blood test
 blood build --release -o transfusion
 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 TRANSFUSION_BIN="$PWD/transfusion" \
-  "$python" -m pytest -q ports/query_spec/test_query_spec.py tests/test_e2e.py
+  "$python" -m pytest -q ports/query_spec/test_query_spec.py tests/

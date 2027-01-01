@@ -18,6 +18,8 @@ struct CliFlags {
     pub label: str
     pub out_dir: str
     pub file: str
+    pub approval_action: str
+    pub approval_target_id: str
     pub watch_path: str
     pub db_url: str
     pub redis_url: str
@@ -60,6 +62,8 @@ fn apply_cli_overrides(mut cfg: TransfusionConfig, args: [str]) -> Result<CliFla
         label: "",
         out_dir: ".",
         file: "",
+        approval_action: "",
+        approval_target_id: "",
         watch_path: ".",
         db_url: "",
         redis_url: "",
@@ -73,6 +77,23 @@ fn apply_cli_overrides(mut cfg: TransfusionConfig, args: [str]) -> Result<CliFla
         } else if a == "--stdio" {
             flags.stdio = true
             i += 1u64
+        } else if a == "--stdout" {
+            flags.to_stdout = true
+            i += 1u64
+        } else if a == "--check-once" {
+            flags.check_once = true
+            i += 1u64
+        } else if a == "--deploy" {
+            flags.deploy = true
+            i += 1u64
+        } else if (a == "--action" || a == "--target-id") && args[0] == "mcp" {
+            if i + 1u64 >= args.len() { return .Err("${a} requires a value") }
+            if a == "--action" {
+                flags.approval_action = args[i + 1u64].clone()
+            } else {
+                flags.approval_target_id = args[i + 1u64].clone()
+            }
+            i += 2u64
         } else if a == "--stdout" {
             flags.to_stdout = true
             i += 1u64
@@ -216,7 +237,7 @@ pub fn find_byte(bs: [u8], target: u8) -> Option<u64> {
     .None
 }
 
-fn handle_stdio_line(mut db: bsqlite.Database, cfg: TransfusionConfig, raw: [u8], mut seq: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+fn handle_stdio_line(mut db: bsqlite.Database, cfg: TransfusionConfig, approval_actor: str, raw: [u8], mut seq: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     if raw.len() > MAX_STDIO_LINE_BYTES {
         println_out("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"line exceeds 1 MiB limit\"}}")
         return
@@ -231,13 +252,13 @@ fn handle_stdio_line(mut db: bsqlite.Database, cfg: TransfusionConfig, raw: [u8]
     if trimmed.is_empty() { return }
     seq += 1u64
     let req_id = make_request_id(seq)
-    let (rpc_opt, _) = handle_mcp_jsonrpc_with_cfg(mut db, cfg, trimmed, "stdio", "admin", "*", "default", req_id)
+    let (rpc_opt, _) = handle_mcp_jsonrpc_stdio(mut db, cfg, trimmed, approval_actor, req_id)
     if rpc_opt is .Some(reply) {
         println_out(reply)
     }
 }
 
-fn run_mcp_stdio(mut db: bsqlite.Database, cfg: TransfusionConfig) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+fn run_mcp_stdio(mut db: bsqlite.Database, cfg: TransfusionConfig, approval_actor: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     let chunk = std.bytes.Bytes.new()
     let pending = std.bytes.Bytes.new()
     let seq: u64 = 0u64
@@ -256,7 +277,7 @@ fn run_mcp_stdio(mut db: bsqlite.Database, cfg: TransfusionConfig) needs { std.s
                 dropping_long = false
                 println_out("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"line exceeds 1 MiB limit\"}}")
             } else {
-                handle_stdio_line(mut db, cfg, line.view_of(), mut seq)
+                handle_stdio_line(mut db, cfg, approval_actor, line.view_of(), mut seq)
             }
         }
         if pending.len() > MAX_STDIO_LINE_BYTES {
@@ -267,12 +288,12 @@ fn run_mcp_stdio(mut db: bsqlite.Database, cfg: TransfusionConfig) needs { std.s
     if dropping_long {
         println_out("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"line exceeds 1 MiB limit\"}}")
     } else if !pending.is_empty() {
-        handle_stdio_line(mut db, cfg, pending.view_of(), mut seq)
+        handle_stdio_line(mut db, cfg, approval_actor, pending.view_of(), mut seq)
     }
 }
 
 fn usage() -> str {
-    "transfusion ${VERSION} - agent-first batteries-included backend in Blood\n\nCommands:\n  serve [--host H] [--port P] [--db PATH] [--apps-dir D] [--static-dir D] [--templates-dir D] [--media-dir D] [--dev] [--tls-cert CERT --tls-key KEY]\n  dev [--host H] [--port P] [--db PATH] [--watch PATH] [--check-once]\n  redis-serve [--host H] [--port P] [--aof PATH]\n  probe [--db-url URL] [--redis-url URL]\n  startproject <dir>\n  startapp <name> [--fields f1:type,f2:type] [--out DIR]\n  apps list [--dir DIR]\n  makemigrations <app> [--fields f1:type,f2:type] [--name LABEL] [--out DIR]\n  showmigrations [--db PATH] [--apps-dir D]\n  new <dir>\n  scaffold model <name> [--fields f1:type,f2:type] [--out DIR] [--stdout]\n  config check\n  migrate [--db PATH] [--apps-dir D]\n  check [--deploy] [--db PATH]\n  dumpdata [--db PATH]\n  loaddata [--db PATH] [--file PATH]\n  fixtures load [--db PATH] [--file PATH]\n  createsuperuser --username U [--password P] [--role admin|user|agent] [--db PATH]\n  changepassword --username U [--password P] [--db PATH]\n  jobs list|run [--db PATH]\n  webhooks dispatch [--db PATH]\n  routes | showurls\n  schema graphql|openapi|json|agent|asyncapi|proto\n  sdk ts\n  mcp --stdio [--db PATH]\n  manage <command> [args...]\n  doctor\n"
+    "transfusion ${VERSION} - agent-first batteries-included backend in Blood\n\nCommands:\n  serve [--host H] [--port P] [--db PATH] [--apps-dir D] [--static-dir D] [--templates-dir D] [--media-dir D] [--dev] [--tls-cert CERT --tls-key KEY]\n  dev [--host H] [--port P] [--db PATH] [--watch PATH] [--check-once]\n  redis-serve [--host H] [--port P] [--aof PATH]\n  probe [--db-url URL] [--redis-url URL]\n  startproject <dir>\n  startapp <name> [--fields f1:type,f2:type] [--out DIR]\n  apps list [--dir DIR]\n  makemigrations <app> [--fields f1:type,f2:type] [--name LABEL] [--out DIR]\n  showmigrations [--db PATH] [--apps-dir D]\n  new <dir>\n  scaffold model <name> [--fields f1:type,f2:type] [--out DIR] [--stdout]\n  config check\n  migrate [--db PATH] [--apps-dir D]\n  check [--deploy] [--db PATH]\n  dumpdata [--db PATH]\n  loaddata [--db PATH] [--file PATH]\n  fixtures load [--db PATH] [--file PATH]\n  createsuperuser --username U [--password P] [--role admin|user|agent] [--db PATH]\n  changepassword --username U [--password P] [--db PATH]\n  jobs list|run [--db PATH]\n  webhooks dispatch [--db PATH]\n  routes | showurls\n  schema graphql|openapi|json|agent|asyncapi|proto\n  sdk ts\n  mcp --stdio [--db PATH]\n  mcp approve <approval-id> --action <delete_item|delete_project> --target-id <id> [--db PATH]\n  manage <command> [args...]\n  doctor\n"
 }
 
 fn fail_exit(msg: str) needs { std.sys.Stdio, std.sys.Process } {
@@ -604,7 +625,7 @@ pub fn run_cli_with_registry(
                 fail_exit("unexpected argument for ${cmd}: ${flags.arg2}")
                 return
             }
-        } else if !flags.subcmd.is_empty() {
+        } else if cmd != "mcp" && !flags.subcmd.is_empty() {
             fail_exit("unexpected argument for ${cmd}: ${flags.subcmd}")
             return
         }
@@ -970,18 +991,39 @@ pub fn run_cli_with_registry(
                 }
             },
             "mcp" => {
-                if !flags.stdio {
-                    fail_exit("mcp requires --stdio (or use POST /mcp while running 'transfusion serve')")
+                let aid = 0i64
+                let approval_actor = ""
+                if flags.stdio && flags.subcmd.is_empty() && flags.approval_action.is_empty() && flags.approval_target_id.is_empty() {
+                    let nonce = random_token_hex(24u64) catch {
+                        _ => {
+                            fail_exit("could not generate stdio approval identity")
+                            return
+                        },
+                    }
+                    approval_actor = "mcp-stdio:${nonce}"
+                } else if !flags.stdio && flags.subcmd == "approve" && is_mcp_target_id(flags.arg2) && is_mcp_delete_action(flags.approval_action) && is_mcp_target_id(flags.approval_target_id) {
+                    aid = std.num.parse_i64(flags.arg2) catch { _ => 0i64 }
+                } else {
+                    fail_exit("use mcp --stdio or mcp approve <approval-id> --action <delete_item|delete_project> --target-id <id> [--db PATH]")
+                    return
                 }
                 match (try open_db(cfg.db_path)) {
                     .Ok(db) => {
-                        if migrate_all(mut db, cfg.apps_dir) is .Err(em) {
+                        if (try migrate(mut db)) is .Err(_) {
                             bsqlite.Database.close(move db)
-                            fail_exit(em)
+                            fail_exit("migration failed")
                             return
                         }
-                        ensure_default_jobs(mut db)
-                        run_mcp_stdio(mut db, cfg)
+                        if flags.stdio {
+                            ensure_default_jobs(mut db)
+                            run_mcp_stdio(mut db, cfg, approval_actor)
+                        } else if approve_stdio_mcp_action(mut db, aid, flags.approval_action, flags.approval_target_id, make_request_id(0u64)) {
+                            println_out("Approved ${flags.approval_action} for target ${flags.approval_target_id} (approval ${aid}).")
+                        } else {
+                            bsqlite.Database.close(move db)
+                            fail_exit("no pending stdio approval matched that ID, action, and target")
+                            return
+                        }
                         bsqlite.Database.close(move db)
                     },
                     .Err(_) => fail_exit("could not open database ${cfg.db_path}"),
@@ -1011,7 +1053,8 @@ pub fn run_cli_with_registry(
                 }
             },
             "dev" => {
-                let snap = match collect_watch_snapshot(flags.watch_path) {
+                let db_path = if flags.check_once { "" } else { cfg.db_path }
+                let snap = match collect_dev_watch_snapshot(flags.watch_path, db_path, false) {
                     .Ok(s) => move s,
                     .Err(msg) => {
                         fail_exit(msg)
@@ -1022,9 +1065,9 @@ pub fn run_cli_with_registry(
                     println_out(watch_snapshot_json(flags.watch_path, snap))
                     return
                 }
-                cfg.require_auth = false
-                std.sys.Stdio.eprintln("dev: watching ${flags.watch_path} (${snap.file_count} files indexed; auto-restart unavailable because Blood 0.0.30 std.sys.Process has no non-blocking child spawn)")
-                run_serve_with(move cfg, move reg, move router, move mw)
+                if run_dev(flags.watch_path, db_path, args.view_of(), move snap) is .Err(msg) {
+                    fail_exit(msg)
+                }
             },
             "serve" => {
                 run_serve_with(move cfg, move reg, move router, move mw)

@@ -143,6 +143,7 @@ pub struct Query {
     pub limit_val: u64
     pub offset_val: u64
     pub has_limit: bool
+    pub has_offset: bool = false
 }
 
 pub fn format_error(err: OrmError) -> str {
@@ -477,6 +478,7 @@ pub fn Query.from(move model: Model) -> Query {
         limit_val: 50u64,
         offset_val: 0u64,
         has_limit: false,
+        has_offset: false,
     }
 }
 
@@ -593,6 +595,13 @@ pub fn Query.limit(move q: Query, n: u64) -> Query {
 pub fn Query.offset(move q: Query, n: u64) -> Query {
     q.offset_val = n
     move q
+}
+
+/// Emits both pagination placeholders, including when the offset is zero.
+pub fn Query.paginate(move q: Query, limit: u64, offset: u64) -> Query {
+    let page = q.limit(limit).offset(offset)
+    page.has_offset = true
+    move page
 }
 
 fn qualify_col(model_table: str, has_joins: bool, col: str) -> str {
@@ -782,7 +791,7 @@ pub fn Query.to_select_sql(q: Query) -> Result<Statement, OrmError> {
         sql.push_str(" LIMIT ")
         params.push(.Int(q.limit_val.to_i64()))
         push_placeholder(mut sql, q.dialect, params.len())
-        if q.offset_val > 0u64 {
+        if q.has_offset || q.offset_val > 0u64 {
             sql.push_str(" OFFSET ")
             params.push(.Int(q.offset_val.to_i64()))
             push_placeholder(mut sql, q.dialect, params.len())
@@ -841,6 +850,11 @@ pub fn Query.to_aggregate_sql(q: Query, agg_fn: str, col: str) -> Result<Stateme
 }
 
 pub fn Query.to_update_sql(q: Query, sets: [Assignment], require_where: bool) -> Result<Statement, OrmError> {
+    q.to_update_returning_sql(sets, [], require_where)
+}
+
+/// Builds a guarded update with a validated RETURNING projection.
+pub fn Query.to_update_returning_sql(q: Query, sets: [Assignment], returning: [str], require_where: bool) -> Result<Statement, OrmError> {
     q.model.validate()?
     if sets.len() == 0u64 { return .Err(.EmptySet) }
     if require_where && q.predicates.is_empty() {
@@ -864,6 +878,7 @@ pub fn Query.to_update_sql(q: Query, sets: [Assignment], require_where: bool) ->
         push_placeholder(mut sql, q.dialect, params.len())
     }
     push_predicates(q.model.clone(), q.dialect, false, q.predicates.view_of(), mut sql, mut params)?
+    push_returning(q.model.clone(), returning, mut sql)?
     .Ok(Statement { sql: sql.to_str() ?? "", params: move params })
 }
 

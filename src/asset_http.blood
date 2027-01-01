@@ -1,0 +1,111 @@
+/// Bounded asset responses and isolated disk media directories.
+namespace transfusion
+
+pub fn tenant_media_dir(raw_media_dir: str, tenant: str) -> Result<str, str> needs { std.sys.Fs } {
+    let base = validate_safe_dir_path(raw_media_dir)?
+    let cur = if base.starts_with("/") { "/" } else { "." }
+    let segments = base.split("/")
+    for i: u64 in 0..segments.len() {
+        if segments[i].is_empty() || segments[i] == "." { continue }
+        cur = join_path(cur, segments[i])
+        reject_if_symlink(cur)?
+    }
+    let dir = join_path(base, "tenant-${body_sha256_hex(tenant)}")
+    reject_if_symlink(dir)?
+    .Ok(dir)
+}
+
+// Only one range is supported. Return inclusive bounds, or none for invalid
+// ranges. Multiple ranges are ignored by the caller (full length response).
+fn asset_range(raw: str, size: u64) -> Option<(u64,u64)> {
+    if size == 0u64 || !raw.starts_with("bytes=") { return .None }
+    let range_text = raw[6u64..raw.len()].clone()
+    let parts = range_text.split("-")
+    if parts.len() != 2u64 { return .None }
+    if parts[0].is_empty() {
+        let n = std.num.parse_u64(parts[1]) catch { _ => return .None }
+        if n == 0u64 { return .None }
+        return .Some((if n >= size { 0u64 } else { size - n }, size - 1u64))
+    }
+    let start = std.num.parse_u64(parts[0]) catch { _ => return .None }
+    if start >= size { return .None }
+    let end = if parts[1].is_empty() { size - 1u64 } else {
+        let n = std.num.parse_u64(parts[1]) catch { _ => return .None }
+        if n >= size { size - 1u64 } else { n }
+    }
+    if end < start { return .None }
+    .Some((start,end))
+}
+
+fn asset_etag_matches(raw: str, etag: str) -> bool {
+    let tags = raw.split(",")
+    for i: u64 in 0..tags.len() {
+        let tag = tags[i].trim()
+        if tag == "*" || tag == etag || tag == "W/${etag}" { return true }
+    }
+    false
+}
+
+fn write_asset_bytes(mut tx: std.bytes.Bytes, status: u16, ct: str, body: [u8], is_head: bool, request_id: str, headers: [(str,str)], date: [u8], close: bool) {
+    let r = http.begin_response(mut tx, status, date)
+    let _ = http.push_header(mut tx, r, "Content-Type", ct)
+    let _ = http.push_header(mut tx, r, "X-Request-Id", request_id)
+    let _ = http.push_header(mut tx, r, "X-Transfusion-Version", VERSION)
+    push_security_headers(mut tx, r)
+    for i: u64 in 0..headers.len() {
+        let _ = http.push_header(mut tx, r, headers[i].0, headers[i].1)
+    }
+    if close { let _ = http.push_header(mut tx, r, "Connection", "close") }
+    if status != 304u16 { let _ = http.push_header(mut tx, r, "Content-Length", "${body.len()}") }
+    http.finish_headers(mut tx, move r)
+    if !is_head && status != 304u16 { tx.push_bytes(body) }
+}
+
+fn serve_static_asset(mut tx: std.bytes.Bytes, ct: str, data: [u8], head: http.RequestHead, rx: [u8], request_id: str, date: [u8], close: bool) {
+    let digest = std.crypto.sha256(data)
+    let etag = "\"${std.enc.hex_str(digest[..])}\""
+    let cache = "public, max-age=300"
+    let is_head = head.method is .Head
+    let if_none = header_opt(rx, head, "If-None-Match") ?? ""
+    if asset_etag_matches(if_none, etag) {
+        write_asset_bytes(mut tx, 304u16, ct, [], true, request_id, [("ETag", etag),("Cache-Control",cache),("Accept-Ranges","bytes")], date, close)
+        return
+    }
+    let ranges = header_opt(rx, head, "Range") ?? ""
+    let if_range = header_opt(rx, head, "If-Range") ?? ""
+    if !is_head && ranges.starts_with("bytes=") && !((try ranges.find(",")) is .Ok(_)) && (if_range.is_empty() || if_range == etag) {
+        if asset_range(ranges, data.len()) is .Some((start,end)) {
+            write_asset_bytes(mut tx, 206u16, ct, data[start..end+1u64], false, request_id, [("ETag",etag),("Cache-Control", cache),("Accept-Ranges","bytes"),("Content-Range","bytes ${start}-${end}/${data.len()}")], date, close)
+        } else {
+            write_asset_bytes(mut tx, 416u16, ct, [], false, request_id, [("ETag",etag),("Cache-Control",cache),("Content-Range","bytes */${data.len()}"),("Accept-Ranges","bytes")], date, close)
+        }
+        return
+    }
+    write_asset_bytes(mut tx, 200u16, ct, data, is_head, request_id, [("ETag", etag),("Cache-Control",cache),("Accept-Ranges","bytes")], date, close)
+}
+
+fn serve_private_media(mut tx: std.bytes.Bytes, cfg: TransfusionConfig, auth: AuthResult, path: str, is_head: bool, request_id: str, date: [u8], close: bool) needs { std.sys.Fs } {
+    if !auth.ok || auth.role != "admin" || !has_scope(auth, "admin") {
+        write_full_response(mut tx, 403u16, "text/plain; charset=utf-8", "", request_id, [], date, close)
+        return
+    }
+    let rel = path[7u64..path.len()].clone()
+    if rel.len() < 18u64 || rel.byte(16u64) != '_' || (try rel.find("/")) is .Ok(_) {
+        write_full_response(mut tx, 404u16, "text/plain; charset=utf-8", "", request_id, [], date, close)
+        return
+    }
+    for i: u64 in 0..16u64 {
+        let c = rel.byte(i)
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+            write_full_response(mut tx, 404u16, "text/plain; charset=utf-8", "", request_id, [], date, close)
+            return
+        }
+    }
+    match tenant_media_dir(cfg.media_dir, auth.tenant_id) {
+        .Ok(dir) => match resolve_static_file(dir, "/static/${rel}") {
+            .Ok((_, data)) => write_asset_bytes(mut tx, 200u16, "application/octet-stream", data.view_of(), is_head, request_id, [("Cache-Control","private, no-store"),("Content-Disposition","attachment")], date, close),
+            .Err(status) => write_full_response(mut tx, status, "text/plain; charset=utf-8", "", request_id, [], date, close),
+        },
+        .Err(_) => write_full_response(mut tx, 404u16, "text/plain; charset=utf-8", "", request_id, [], date, close),
+    }
+}

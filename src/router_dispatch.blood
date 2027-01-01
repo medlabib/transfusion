@@ -543,9 +543,7 @@ fn dispatch_request(
     if (m is .Get || m is .Head) && path.starts_with("/static/") {
         match resolve_static_file(h.cfg.static_dir, path) {
             .Ok((ct, data)) => {
-                let empty_b = Vec.new<u8>()
-                let out_slice = if m is .Head { empty_b.view_of() } else { data.view_of() }
-                write_bytes_response(mut tx, 200u16, ct, out_slice, request_id, [("Cache-Control", "public, max-age=300")], date, close)
+                serve_static_asset(mut tx, ct, data.view_of(), head, rx, request_id, date, close)
             },
             .Err(st) => write_full_response(mut tx, st, "text/plain; charset=utf-8", if st == 400u16 { "bad static path" } else if st == 413u16 { "static file too large" } else { "not found" }, request_id, [], date, close),
         }
@@ -553,6 +551,11 @@ fn dispatch_request(
     }
 
     let auth = resolve_auth(mut h, rx, head)
+
+    if (m is .Get || m is .Head) && path.starts_with("/media/") {
+        serve_private_media(mut tx, h.cfg, auth, path, m is .Head, request_id, date, close)
+        return
+    }
 
     if m is .Get && path == "/metrics" {
         if !h.cfg.public_metrics && (!auth.ok || auth.tenant_id != "default" || (auth.role != "admin" && auth.role != "agent") || !has_scope(auth, "admin")) {
@@ -652,10 +655,6 @@ fn dispatch_request(
     let privileged = auth.role == "admin" || auth.role == "agent"
 
     if path == "/graphql" {
-        if auth.tenant_id != "default" || (!has_scope(auth, "*") && !(has_scope(auth, "read") && has_scope(auth, "write") && has_scope(auth, "delete"))) {
-            write_full_response(mut tx, 403u16, "application/graphql-response+json; charset=utf-8", transfusion_graphql.error_json("tenant-scoped or narrowly-scoped API keys must use /api/v1/* or /mcp"), request_id, [("Cache-Control", "no-store")], date, close)
-            return
-        }
         if !(m is .Post) {
             write_full_response(mut tx, 405u16, "application/graphql-response+json; charset=utf-8", transfusion_graphql.error_json("use POST /graphql"), request_id, [("Allow", "POST"), ("Cache-Control", "no-store")], date, close)
         } else if !media_type_is(rx, head, "application/json") {
@@ -675,7 +674,7 @@ fn dispatch_request(
                 }
                 idem_hdr = move trimmed
             }
-            let (r, mutated) = execute_graphql_auth(mut h.db, body_str, auth.actor, auth.role, idem_hdr, h.cfg.idempotency_ttl_s, request_id)
+            let (r, mutated) = execute_graphql_for_auth(mut h.db, body_str, auth, idem_hdr, h.cfg.idempotency_ttl_s, request_id)
             if mutated { h.query_cache.clear() }
             write_full_response(mut tx, r.status, "application/graphql-response+json; charset=utf-8", r.body, request_id, [("Cache-Control", "no-store")], date, close)
         }
@@ -921,7 +920,7 @@ fn dispatch_request(
                 write_json_response(mut tx, 403u16, error_envelope("forbidden", "default-tenant admin role and admin scope required", "Sign in as a default-tenant admin account.", false, request_id), request_id, false, date, close)
                 return
             }
-            if approve_action(mut h.db, aid) {
+            if approve_action_as(mut h.db, aid, mcp_http_user_approval_actor(auth)) {
                 let _ = try record_audit(mut h.db, request_id, auth.actor, "approval.approve", "transfusion_approvals", "${aid}", false, 200u16)
                 write_json_response(mut tx, 200u16, "{\"approved\":true,\"id\":${aid}}", request_id, false, date, close)
             } else {
@@ -1208,7 +1207,7 @@ fn dispatch_request(
             write_json_response(mut tx, 415u16, error_envelope("unsupported_media_type", "Content-Type must be application/json", "Send 'Content-Type: application/json'.", false, request_id), request_id, false, date, close)
             return
         }
-        let (rpc_opt, mutated) = handle_mcp_jsonrpc_with_cfg(mut h.db, h.cfg, body_str, auth.actor, auth.role, auth.scopes, auth.tenant_id, request_id)
+        let (rpc_opt, mutated) = handle_mcp_jsonrpc_http(mut h.db, h.cfg, body_str, auth, request_id)
         if mutated { h.query_cache.clear() }
         match rpc_opt {
             .Some(rpc_body) => write_json_response(mut tx, 200u16, rpc_body, request_id, false, date, close),

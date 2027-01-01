@@ -687,7 +687,7 @@ fn handle_admin_route(
     if m is .Post {
         if parse_admin_action_id(path, "/admin/approvals/", "/approve") is .Some(aid) {
             if !require_default_admin(auth, request_id, date, close, mut tx) { return }
-            let ok = approve_action(mut h.db, aid)
+            let ok = approve_action_as(mut h.db, aid, mcp_http_user_approval_actor(auth))
             let _ = try record_audit(mut h.db, request_id, auth.actor, "admin.approve_action", "transfusion_approvals", "${aid}", false, if ok { 303u16 } else { 404u16 })
             if ok {
                 redirect_with_flash(mut tx, "/admin/approvals", "Approval #${aid} granted.", h.cfg.cookie_secure, request_id, date, close)

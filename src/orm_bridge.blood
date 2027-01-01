@@ -1,0 +1,139 @@
+/// Built-in resource query plans and their SQLite execution adapters.
+namespace transfusion
+
+const PROJECT_COLUMNS: [str; 6] = ["id", "name", "slug", "description", "created_at", "updated_at"]
+const ITEM_COLUMNS: [str; 8] = ["id", "title", "status", "priority", "notes", "project_id", "created_at", "updated_at"]
+
+fn projects_orm_model() -> transfusion_orm.Model {
+    transfusion_orm.Model {
+        table: "projects",
+        fields: [
+            transfusion_orm.Field { name: "id", kind: .Integer, primary_key: true, autoincrement: true },
+            transfusion_orm.Field { name: "name", kind: .Text },
+            transfusion_orm.Field { name: "slug", kind: .Text },
+            transfusion_orm.Field { name: "description", kind: .Text, default_sql: "''" },
+            transfusion_orm.Field { name: "created_at", kind: .Integer },
+            transfusion_orm.Field { name: "updated_at", kind: .Integer },
+            transfusion_orm.Field { name: "tenant_id", kind: .Text, default_sql: "'default'" },
+        ],
+        index_sql: [
+            "CREATE INDEX IF NOT EXISTS idx_projects_slug ON projects(slug);",
+            "CREATE INDEX IF NOT EXISTS idx_projects_tenant ON projects(tenant_id);",
+        ],
+        unique_together: [["tenant_id", "slug"]],
+    }
+}
+
+fn items_orm_model() -> transfusion_orm.Model {
+    transfusion_orm.Model {
+        table: "items",
+        fields: [
+            transfusion_orm.Field { name: "id", kind: .Integer, primary_key: true, autoincrement: true },
+            transfusion_orm.Field { name: "title", kind: .Text },
+            transfusion_orm.Field { name: "status", kind: .Text, default_sql: "'open'" },
+            transfusion_orm.Field { name: "priority", kind: .Integer, default_sql: "3" },
+            transfusion_orm.Field { name: "notes", kind: .Text, default_sql: "''" },
+            transfusion_orm.Field { name: "project_id", kind: .Integer, nullable: true, fk_table: "projects", fk_col: "id" },
+            transfusion_orm.Field { name: "created_at", kind: .Integer },
+            transfusion_orm.Field { name: "updated_at", kind: .Integer },
+            transfusion_orm.Field { name: "tenant_id", kind: .Text, default_sql: "'default'" },
+        ],
+        index_sql: [
+            "CREATE INDEX IF NOT EXISTS idx_items_status_priority ON items(status, priority);",
+            "CREATE INDEX IF NOT EXISTS idx_items_project ON items(project_id);",
+            "CREATE INDEX IF NOT EXISTS idx_items_tenant ON items(tenant_id);",
+        ],
+    }
+}
+
+enum ResourceListError {
+    UnknownField(str)
+    InvalidQuery(str)
+}
+
+fn resource_has_public_field(cols: [str], name: str) -> bool {
+    for i: u64 in 0..cols.len() {
+        if cols[i] == name { return true }
+    }
+    false
+}
+
+fn resource_list_stmt(
+    move model: transfusion_orm.Model,
+    cols: [str],
+    spec: ba.query_spec_py_parse_query_spec.QuerySpec,
+    tenant_id: str,
+) -> Result<transfusion_orm.Statement, ResourceListError> {
+    // Validate all public names before parsing values to preserve error precedence.
+    for i: u64 in 0..spec.filters.len() {
+        let name = spec.filters[i].field
+        if !resource_has_public_field(cols, name) {
+            return .Err(.UnknownField("unknown filter field: ${name}"))
+        }
+    }
+    for i: u64 in 0..spec.sorts.len() {
+        let name = spec.sorts[i].field
+        if !resource_has_public_field(cols, name) {
+            return .Err(.UnknownField("unknown sort field: ${name}"))
+        }
+    }
+
+    let query = transfusion_orm.Query.from(move model)
+        .select(cols)
+        .where_eq("tenant_id", .Text(tenant_id.clone()))
+    for i: u64 in 0..spec.filters.len() {
+        let filter = spec.filters[i].clone()
+        let .Some(field) = query.model.find_field(filter.field) else {
+            return .Err(.UnknownField("unknown filter field: ${filter.field}"))
+        }
+        let param: transfusion_orm.Param = if filter.op == "contains" || field.kind is .Text {
+            .Text(filter.value.clone())
+        } else {
+            let number = std.num.parse_i64(filter.value) catch {
+                _ => return .Err(.InvalidQuery("field '${filter.field}' expects an integer")),
+            }
+            .Int(number)
+        }
+        query = query.where_cmp(filter.field, filter.op, param)
+    }
+    if spec.sorts.is_empty() {
+        query = query.order_by("id", true)
+    }
+    for i: u64 in 0..spec.sorts.len() {
+        let sort = spec.sorts[i].clone()
+        query = query.order_by(sort.field, sort.dir == "desc")
+    }
+    match query.paginate(spec.limit, spec.offset).to_select_sql() {
+        .Ok(stmt) => .Ok(move stmt),
+        .Err(e) => .Err(.InvalidQuery(transfusion_orm.format_error(e))),
+    }
+}
+
+fn resource_by_id(move model: transfusion_orm.Model, id: i64, tenant_id: str) -> transfusion_orm.Query {
+    transfusion_orm.Query.from(move model)
+        .where_eq("id", .Int(id))
+        .where_eq("tenant_id", .Text(tenant_id.clone()))
+}
+
+fn require_resource_stmt(move plan: Result<transfusion_orm.Statement, transfusion_orm.OrmError>) -> transfusion_orm.Statement fails { bsqlite.Error } {
+    match plan {
+        .Ok(stmt) => move stmt,
+        .Err(_) => fail bsqlite.Error.Usage,
+    }
+}
+
+fn read_resource_row(mut db: bsqlite.Database, move model: transfusion_orm.Model, cols: [str], id: i64, tenant_id: str) -> bsqlite.RowSet needs { std.sys.Fs } fails { bsqlite.Error } {
+    let stmt = require_resource_stmt(resource_by_id(move model, id, tenant_id).select(cols).to_select_sql())?
+    query_orm_stmt(mut db, stmt)?
+}
+
+fn delete_resource_row(mut db: bsqlite.Database, move model: transfusion_orm.Model, id: i64, tenant_id: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let stmt = require_resource_stmt(resource_by_id(move model, id, tenant_id).to_delete_sql(true))?
+    exec_orm_stmt(mut db, stmt)?
+}
+
+fn returning_resource_stmt(mut db: bsqlite.Database, move plan: Result<transfusion_orm.Statement, transfusion_orm.OrmError>) -> bsqlite.RowSet needs { std.sys.Fs } fails { bsqlite.Error } {
+    let stmt = require_resource_stmt(move plan)?
+    let params = orm_params_to_sqlite(stmt.params.view_of())
+    db.returning_params(stmt.sql, params.view_of())?
+}

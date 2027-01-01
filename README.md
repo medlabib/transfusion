@@ -261,17 +261,19 @@ Runtime HTTP persistence uses SQLite (`bsqlite`) and in-process LRU caching. The
 
 `transfusion redis-serve` stores UTF-8 bulk strings only. Enabling `--aof` rewrites a bounded snapshot file on mutation, which works for small embedded datasets rather than heavy write logs.
 
-Blood's `pkg/tls` and `pkg/crypto` are unaudited (`transfusion probe` warns on stderr when running with `tls.Unaudited` and `crypto.Unaudited`). TLS handles one HTTP request per connection (`Connection: close`), and OpenSSL leaf certificates must set `basicConstraints=CA:FALSE`. Terminate TLS at Caddy, nginx, or a load balancer. Behind a reverse proxy, `std.os.peer_addr` sees the proxy IP because `X-Forwarded-For` is not trusted.
+Blood's `pkg/tls` and `pkg/crypto` are unaudited (`transfusion probe` warns on stderr when running with `tls.Unaudited` and `crypto.Unaudited`). TLS supports HTTP keep-alive, and OpenSSL leaf certificates must set `basicConstraints=CA:FALSE`. Terminate TLS at Caddy, nginx, or a load balancer. Behind a reverse proxy, `std.os.peer_addr` sees the proxy IP because `X-Forwarded-For` is not trusted.
 
-The reactor is single-process and single-threaded with `MAX_CONNS = 64`. Requests using `Transfer-Encoding: chunked` return `501`.
+The HTTP reactor is single-threaded with a configurable connection limit (`TRANSFUSION_MAX_CONNECTIONS`, 1–1024, default 64). Chunked request bodies are supported with a 1 MiB decoded limit and a 1088 KiB total wire limit including framing.
 
 Declarative `apps/*/app.toml` manifests cover standard single-table CRUD models. Custom Blood models, views, and middleware wire in by compiling against `run_cli_with_registry` in [`src/main.blood`](src/main.blood).
 
-Blood `0.0.30` exposes RSA, P-256, and P-384 ops on `crypto.Crypto` (unaudited) and an early pure `s3.sigv4` package, neither wired into Transfusion yet; it still lacks WebAuthn primitives, non-blocking child spawn/kill in `std.sys.Process` (so `transfusion dev` checks snapshots instead of auto-restarting), a WASM runtime, vector/HNSW packages, and a CPU/heap profiler. `bsqlite` FTS5 remains unverified at runtime. Tenant-scoped and narrowly scoped API keys are rejected with `403` on `/graphql` (use `/api/v1/*` or `/mcp`), and `mcp --stdio` cannot mint approval tokens.
+Blood `0.0.30` exposes RSA, P-256, and P-384 ops on `crypto.Crypto` (unaudited) and an early pure `s3.sigv4` package, neither wired into Transfusion yet; it still lacks WebAuthn primitives, a WASM runtime, vector/HNSW packages, and a CPU/heap profiler. `bsqlite` FTS5 remains unverified at runtime. Tenant-scoped and narrowly scoped API keys are rejected with `403` on `/graphql` (use `/api/v1/*` or `/mcp`), and `mcp --stdio` cannot mint approval tokens.
 
-[`package.blood`](package.blood) lists `0.3.0`, while `VERSION` in [`src/errors.blood`](src/errors.blood) prints `0.3.0-alpha`. `openapi_json()` lists all live routes but omits full per-response schemas on the newer routes.
+Both package metadata and the runtime report `0.3.0-alpha`. `openapi_json()` lists all live routes but omits full per-response schemas on the newer routes.
 
 ## Further reading
+
+- [MCP approval policy](docs/mcp-approvals.md)
 
 - [Live documentation site](https://medlabib.github.io/transfusion/docs/)
 - [Architecture and audit history](docs/architecture.md)

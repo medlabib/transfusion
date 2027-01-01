@@ -113,6 +113,11 @@ test "GROUP BY, HAVING, aggregates, count, and exists SQL generation" {
 
     let .Ok(ex) = Query.from(im).where_eq("status", .Text("open")).to_exists_sql() else { assert false; return }
     assert ex.sql == "SELECT 1 FROM items WHERE status = ? LIMIT 1"
+
+    let .Ok(page) = Query.from(sample_items_model()).with_dialect(.Postgres).select(["id"])
+        .paginate(20u64, 0u64).to_select_sql() else { assert false; return }
+    assert page.sql == "SELECT id FROM items LIMIT $1 OFFSET $2"
+    assert page.params[1] is .Int(v) && v == 0i64
 }
 
 test "mutations support insert, upsert, batch insert, and block unsafe un-scoped update/delete" {
@@ -156,6 +161,15 @@ test "mutations support insert, upsert, batch insert, and block unsafe un-scoped
     let .Ok(del_ok) = Query.from(pm.clone()).for_tenant("default").where_eq("id", .Int(9i64)).to_delete_sql(true) else { assert false; return }
     assert del_ok.sql == "DELETE FROM projects WHERE tenant_id = ? AND id = ?"
     assert del_ok.params.len() == 2u64
+
+    let updates = [Assignment { col: "name", val: .Text("Updated") }]
+    let scoped = Query.from(pm.clone()).with_dialect(.Postgres).where_eq("id", .Int(9i64)).for_tenant("default")
+    let .Ok(updated) = scoped.to_update_returning_sql(updates, ["id", "slug"], true) else { assert false; return }
+    assert updated.sql == "UPDATE projects SET name = $1 WHERE id = $2 AND tenant_id = $3 RETURNING id, slug"
+    assert updated.params[0] is .Text(v) && v == "Updated"
+    assert updated.params[1] is .Int(v) && v == 9i64
+    assert updated.params[2] is .Text(v) && v == "default"
+    assert scoped.to_update_returning_sql(updates, ["bogus"], true) is .Err(.UnknownField(_))
 }
 
 test "diff_models plans additive migrations and warns on destructive changes" {
