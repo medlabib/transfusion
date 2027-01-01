@@ -1,8 +1,8 @@
 # Pin ubuntu:24.04@sha256:... for strict base-image reproducibility.
 FROM ubuntu:24.04 AS builder
 
-ARG BLOOD_VERSION=0.0.28
-ARG BLOOD_SHA256=6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b
+ARG BLOOD_VERSION=0.0.30
+ARG BLOOD_SHA256=634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates clang curl git lld \

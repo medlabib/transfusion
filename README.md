@@ -12,7 +12,7 @@
   <a href="https://github.com/medlabib/transfusion/actions/workflows/ci.yml"><img src="https://github.com/medlabib/transfusion/actions/workflows/ci.yml/badge.svg" alt="Transfusion CI" /></a>
   <a href="https://github.com/medlabib/transfusion/releases/tag/v0.3.0-alpha"><img src="https://img.shields.io/badge/release-v0.3.0--alpha-991b1b.svg" alt="Release: v0.3.0-alpha" /></a>
   <img src="https://img.shields.io/badge/status-pre--alpha%20%7C%20not%20for%20production-dc2626.svg" alt="Status: pre-alpha, not for production" />
-  <a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/blood-v0.0.28-7f1d1d.svg" alt="Blood v0.0.28" /></a>
+  <a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/blood-v0.0.30-7f1d1d.svg" alt="Blood v0.0.30" /></a>
   <a href="https://github.com/medlabib/bloodanything"><img src="https://img.shields.io/badge/ported%20with-bloodanything%20(8.00x)-b91c1c.svg" alt="Ported with bloodanything (8.00x)" /></a>
   <img src="https://img.shields.io/badge/libs-7%20standalone-6b1414.svg" alt="7 standalone libraries" />
   <img src="https://img.shields.io/badge/MCP-JSON--RPC%202.0-450a0a.svg" alt="MCP JSON-RPC 2.0" />
@@ -37,7 +37,7 @@
 
 ---
 
-Built on [Blood](https://github.com/anomalyco/blood) `0.0.28`, Transfusion (`0.3.0-alpha`) bundles settings, migrations with rollback, an ORM, users, scoped API keys, tenant isolation, CSRF, an HTML admin UI, background jobs, transactional outbox, HTTP/1.1 with graceful shutdown, a pure-Blood RESP2 server, GraphQL queries and mutations, and MCP JSON-RPC 2.0 handlers into one executable.
+Built on [Blood](https://github.com/anomalyco/blood) `0.0.30`, Transfusion (`0.3.0-alpha`) bundles settings, migrations with rollback, an ORM, users, scoped API keys, tenant isolation, CSRF, an HTML admin UI, background jobs, transactional outbox, HTTP/1.1 with graceful shutdown, a pure-Blood RESP2 server, GraphQL queries and mutations, and MCP JSON-RPC 2.0 handlers into one executable.
 
 The query filter parser started in Python ([`ports/query_spec/query_spec.py`](ports/query_spec/query_spec.py)) and was ported to Blood with [medlabib/bloodanything](https://github.com/medlabib/bloodanything).
 
@@ -73,7 +73,7 @@ Networking, outbox, and jobs live in [`src/http_app.blood`](src/http_app.blood),
 
 ## Build and run
 
-Building requires Blood `0.0.28` and Clang 16+. [`package.blood`](package.blood) declares `ffi: Ffi {}` with no custom C symbols solely to call `std.os.peer_addr`.
+Building requires Blood `0.0.30` and Clang 16+ (Clang 18+ or Apple Clang 17+ on non-Windows AArch64). [`package.blood`](package.blood) declares `ffi: Ffi {}` with no custom C symbols solely to call `std.os.peer_addr`.
 
 ```sh
 blood pkg lock
@@ -147,7 +147,7 @@ curl -s http://127.0.0.1:8000/graphql \
 
 Export schemas offline for tooling with `./transfusion schema graphql > schema.graphql`, or use `openapi`, `json`, `agent`, `asyncapi`, or `proto`. Export a standalone TypeScript fetch client with `./transfusion sdk ts`. No server or database is needed.
 
-See [GraphQL usage and limits](docs/graphql.md) for scalars, lists, enums, input objects, fragments, abstract types, lazy introspection, mutations, batched loaders, opt-in single-root subscriptions, and persisted SHA-256 operations. The [roadmap](docs/roadmap.md) tracks what is done and what remains blocked by Blood `0.0.28` or external services.
+See [GraphQL usage and limits](docs/graphql.md) for scalars, lists, enums, input objects, fragments, abstract types, lazy introspection, mutations, batched loaders, opt-in single-root subscriptions, and persisted SHA-256 operations. The [roadmap](docs/roadmap.md) tracks what is done and what remains blocked by Blood `0.0.30` or external services.
 
 ```sh
 # Public discovery and JSON Schemas
@@ -238,7 +238,7 @@ blood test
 python3 -m pytest -q ports/query_spec/test_query_spec.py tests/test_e2e.py
 ```
 
-Latest workspace run on Linux `x86_64` with Blood `0.0.28`: `blood pkg fetch`/`lock` verified 14 dependencies, `blood check --all-errors` returned `ok: check`, `blood test` passed `78/78` (0 failed, 0 skipped, 0 refused, including 4 seeded `verify.property` fuzz tests, `manage_tests.blood`, `orm_tests.blood`, and expanded `schema_tests.blood`), the native release build succeeded, and `pytest` passed `16` tests in `6.89s`. Live HTTPS testing on Render (`free` plan, commit `d369903`) passed `52/52` smoke and negative security checks, confirmed graceful `SIGTERM` draining in deploy logs, and passed `transfusion probe` over TLS against temporary Render Postgres 16 (`pg SELECT 1`) and Key Value (`PONG`) instances. End-to-end tests cover live `transfusion redis-serve` with `.env` `AUTH`, 3-strike disconnects, `--aof` replay across restart, CRLF injection, `WRONGTYPE`, overflow guards, JWT `alg:none` rejection and revocation, HKDF `/api/v1/crypto/*`, CORS, `/metrics`, `/ready` with `traceparent`, `/api/v1/outbox`, scoped `/api/v1/api-keys` tenant isolation and revocation, graceful `SIGTERM` exit `0`, TLS 1.3, Admin UI (all 10 pages, CSRF, RBAC, self-lockout guard), `transfusion manage` (`startproject`, `startapp`, `makemigrations`, `apps list`, `showmigrations`, `dumpdata`/`loaddata` round-trip, `check --deploy`, `showurls`, `changepassword`), env-var admin bootstrap, rate limits, MCP stdio/HTTP (28 annotated tools, 7 resources, 2 templates, 3 prompts), GraphQL queries/mutations/introspection/batching/pagination compared against `graphql-core`, and offline schema export (`graphql`, `openapi`, `json`, `agent`, `asyncapi`, `proto`).
+Latest workspace run on Linux `x86_64` with Blood `0.0.30`: `blood pkg lock` verified 14 dependencies (`c28f09053cb2`), `blood check --all-errors` returned `ok: check`, `blood test` passed `78/78` (0 failed, 0 skipped, 0 refused, including 4 seeded `verify.property` fuzz tests, `manage_tests.blood`, `orm_tests.blood`, and expanded `schema_tests.blood`), the native release build succeeded, and `pytest` passed `16` tests in `6.96s`. Live HTTPS testing on Render (`free` plan, commit `d369903`) passed `52/52` smoke and negative security checks, confirmed graceful `SIGTERM` draining in deploy logs, and passed `transfusion probe` over TLS against temporary Render Postgres 16 (`pg SELECT 1`) and Key Value (`PONG`) instances. End-to-end tests cover live `transfusion redis-serve` with `.env` `AUTH`, 3-strike disconnects, `--aof` replay across restart, CRLF injection, `WRONGTYPE`, overflow guards, JWT `alg:none` rejection and revocation, HKDF `/api/v1/crypto/*`, CORS, `/metrics`, `/ready` with `traceparent`, `/api/v1/outbox`, scoped `/api/v1/api-keys` tenant isolation and revocation, graceful `SIGTERM` exit `0`, TLS 1.3, Admin UI (all 10 pages, CSRF, RBAC, self-lockout guard), `transfusion manage` (`startproject`, `startapp`, `makemigrations`, `apps list`, `showmigrations`, `dumpdata`/`loaddata` round-trip, `check --deploy`, `showurls`, `changepassword`), env-var admin bootstrap, rate limits, MCP stdio/HTTP (28 annotated tools, 7 resources, 2 templates, 3 prompts), GraphQL queries/mutations/introspection/batching/pagination compared against `graphql-core`, and offline schema export (`graphql`, `openapi`, `json`, `agent`, `asyncapi`, `proto`).
 
 Loopback benchmarks ran on the unstripped `0.3.0-alpha` release binary with the rate limit raised (200 keep-alive requests for `/health` and cached `HIT`, 100 for uncached `dry_run=1` `MISS`, 15 cold runs for `transfusion routes`). Latency and RSS were recorded prior to the `19456 KiB` Argon2id, `--aof`, and rename patches.
 
@@ -261,7 +261,7 @@ Blood's `pkg/tls` and `pkg/crypto` are unaudited (`transfusion probe` warns on s
 
 The reactor is single-process and single-threaded with `MAX_CONNS = 64`. Requests using `Transfer-Encoding: chunked` return `501`.
 
-Blood `0.0.28` lacks RSA/P-256/WebAuthn primitives in `std.crypto`, non-blocking child spawn/kill in `std.sys.Process` (so `transfusion dev` checks snapshots instead of auto-restarting), a WASM runtime, S3/SigV4 or vector packages, and a CPU/heap profiler. `bsqlite` FTS5 remains unverified at runtime. Tenant-scoped and narrowly scoped API keys are rejected with `403` on `/graphql` (use `/api/v1/*` or `/mcp`), and `mcp --stdio` cannot mint approval tokens.
+Blood `0.0.30` exposes RSA, P-256, and P-384 ops on `crypto.Crypto` (unaudited) and an early pure `s3.sigv4` package, neither wired into Transfusion yet; it still lacks WebAuthn primitives, non-blocking child spawn/kill in `std.sys.Process` (so `transfusion dev` checks snapshots instead of auto-restarting), a WASM runtime, vector/HNSW packages, and a CPU/heap profiler. `bsqlite` FTS5 remains unverified at runtime. Tenant-scoped and narrowly scoped API keys are rejected with `403` on `/graphql` (use `/api/v1/*` or `/mcp`), and `mcp --stdio` cannot mint approval tokens.
 
 [`package.blood`](package.blood) lists `0.3.0`, while `VERSION` in [`src/errors.blood`](src/errors.blood) prints `0.3.0-alpha`. `openapi_json()` lists all live routes but omits full per-response schemas on the newer routes.
 

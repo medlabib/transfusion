@@ -4,11 +4,11 @@ set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 if ! command -v blood >/dev/null; then
-  echo "Blood 0.0.28 is required. See README.md." >&2
+  echo "Blood 0.0.30 is required. See README.md." >&2
   exit 1
 fi
-if ! blood --version | grep -Eq '^blood 0\.0\.28([[:space:]]|$)'; then
-  echo "Use the pinned Blood 0.0.28 toolchain." >&2
+if ! blood --version | grep -Eq '^blood 0\.0\.30([[:space:]]|$)'; then
+  echo "Use the pinned Blood 0.0.30 toolchain." >&2
   exit 1
 fi
 if ! "${BLOOD_CC:-clang}" --version >/dev/null 2>&1; then
