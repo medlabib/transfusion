@@ -116,14 +116,18 @@ def test_cli_exit_codes_config_precedence_users_and_jobs():
         # Schema export does not load config, touch the database, or require a server.
         schema_env = clean_env(TRANSFUSION_PORT="invalid")
         exports = {}
-        for fmt in ("graphql", "openapi", "json", "agent"):
+        for fmt in ("graphql", "openapi", "json", "agent", "asyncapi", "proto"):
             result = subprocess.run([str(BIN), "schema", fmt], cwd=tmp, env=schema_env,
                                     capture_output=True, text=True, check=True)
             exports[fmt] = result.stdout
         assert "type Query" in exports["graphql"]
-        assert "/graphql" in json.loads(exports["openapi"])["paths"]
+        openapi_doc = json.loads(exports["openapi"])
+        assert "/graphql" in openapi_doc["paths"] and "/api/v1/api-keys" in openapi_doc["paths"] and "/api/v1/outbox" in openapi_doc["paths"]
         assert "Project" in json.loads(exports["json"])["schemas"]
-        assert json.loads(exports["agent"])["protocols"]["graphql"] == "/graphql"
+        agent_doc = json.loads(exports["agent"])
+        assert agent_doc["protocols"]["graphql"] == "/graphql" and len(agent_doc["tools"]) == 16
+        assert json.loads(exports["asyncapi"])["asyncapi"] == "3.0.0"
+        assert "service TransfusionService" in exports["proto"]
         assert not list(Path(tmp).iterdir())
         assert subprocess.run([str(BIN), "schema", "unknown"], cwd=tmp, env=env, capture_output=True).returncode != 0
         assert subprocess.run([str(BIN), "schema", "graphql", "--unexpected"], cwd=tmp, env=env, capture_output=True).returncode != 0
@@ -192,12 +196,16 @@ def test_live_http_full_batteries_admin_csrf_rbac_and_poll_concurrency():
             finally:
                 stalled.close()
 
-            st, _, body = jreq(base, "GET", "/ready")
-            assert st == 200 and body["schema_version"] == 5
+            tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+            st, r_hdrs, body = jreq(base, "GET", "/ready", headers={"traceparent": tp})
+            assert st == 200 and body["schema_version"] == 5 and "pending_jobs" in body and "pending_outbox" in body
+            assert r_hdrs.get("traceparent") == tp
+            st, b_hdrs, _ = jreq(base, "GET", "/ready", headers={"traceparent": "00-INVALID"})
+            assert st == 200 and "traceparent" not in b_hdrs
             st, _, body = jreq(base, "GET", "/.well-known/agent.json")
-            assert st == 200 and "list_projects" in body["tools"] and "run_jobs" in body["tools"]
+            assert st == 200 and "list_projects" in body["tools"] and "request_approval" in body["tools"] and len(body["tools"]) == 16
             st, _, body = jreq(base, "GET", "/openapi.json")
-            assert st == 200 and "sessionCookie" in body["components"]["securitySchemes"]
+            assert st == 200 and "sessionCookie" in body["components"]["securitySchemes"] and "/api/v1/approvals" in body["paths"]
 
             # Projects + items FK relation + query cache HIT/MISS + invalidation on write.
             st, _, proj = jreq(base, "POST", "/api/v1/projects", {"name": "Castle", "slug": "castle", "description": "HQ"}, auth)
@@ -313,10 +321,26 @@ def test_live_http_full_batteries_admin_csrf_rbac_and_poll_concurrency():
             tool_names = [t["name"] for t in tools["result"]["tools"]]
             assert st == 200 and len(tool_names) == 16
             assert {"create_project", "get_project", "update_project", "delete_project", "request_approval", "approve_action"}.issubset(tool_names)
+
+            # Outbox events, scoped tenant API key lifecycle, and revocation over live HTTP.
+            st_ob, _, ob = jreq(base, "GET", "/api/v1/outbox?limit=10", headers=auth)
+            assert st_ob == 200 and len(ob["events"]) >= 1
+            assert jreq(base, "GET", "/api/v1/api-keys", headers=auth)[0] == 403
+            st_ad, _, ad_login = jreq(base, "POST", "/api/v1/auth/login", {"username": "admin", "password": "castle-pass-9"}, opener=opener)
+            assert st_ad == 200
+            ad_csrf = ad_login["csrf_token"]
+            st_ck, _, ck = jreq(base, "POST", "/api/v1/api-keys", {"name": "t-b", "role": "user", "scopes": "read", "tenant_id": "tenant_b", "ttl_s": 300}, {"X-CSRF-Token": ad_csrf}, opener=opener)
+            assert st_ck == 201 and ck["api_key"].startswith("tf_")
+            tb_hdr = {"Authorization": f"Bearer {ck['api_key']}"}
+            assert jreq(base, "GET", "/api/v1/items", headers=tb_hdr)[2]["count"] == 0
+            assert jreq(base, "POST", "/api/v1/items", {"title": "Blocked"}, headers=tb_hdr)[0] == 403
+            assert jreq(base, "DELETE", f"/api/v1/api-keys/{ck['id']}", headers={"X-CSRF-Token": ad_csrf}, opener=opener)[0] == 200
+            assert jreq(base, "GET", "/api/v1/items", headers=tb_hdr)[0] == 401
         finally:
             proc.terminate()
             try:
-                proc.wait(timeout=3)
+                rc = proc.wait(timeout=3)
+                assert rc == 0, f"expected graceful SIGTERM exit 0, got {rc}"
             except subprocess.TimeoutExpired:
                 proc.kill()
 

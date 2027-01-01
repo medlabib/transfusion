@@ -221,7 +221,7 @@ fn run_mcp_stdio(mut db: bsqlite.Database) needs { std.sys.Fs, std.sys.Clock, st
 }
 
 fn usage() -> str {
-    "transfusion ${VERSION} (Transfusion) - agent-first batteries-included backend in Blood\n\nCommands:\n  serve [--host H] [--port P] [--db PATH] [--dev] [--tls-cert CERT --tls-key KEY]\n  dev [--host H] [--port P] [--db PATH] [--watch PATH] [--check-once]\n  redis-serve [--host H] [--port P] [--aof PATH]\n  new <dir>\n  scaffold model <name> [--fields f1:type,f2:type] [--out DIR] [--stdout]\n  config check\n  migrate [--db PATH]\n  check [--db PATH]\n  fixtures load [--db PATH] [--file PATH]\n  createsuperuser --username U [--password P] [--role admin|user|agent] [--db PATH]\n  jobs list|run [--db PATH]\n  routes\n  schema graphql|openapi|json|agent\n  sdk ts\n  mcp --stdio [--db PATH]\n  doctor\n"
+    "transfusion ${VERSION} - agent-first batteries-included backend in Blood\n\nCommands:\n  serve [--host H] [--port P] [--db PATH] [--dev] [--tls-cert CERT --tls-key KEY]\n  dev [--host H] [--port P] [--db PATH] [--watch PATH] [--check-once]\n  redis-serve [--host H] [--port P] [--aof PATH]\n  new <dir>\n  scaffold model <name> [--fields f1:type,f2:type] [--out DIR] [--stdout]\n  config check\n  migrate [--db PATH]\n  check [--db PATH]\n  fixtures load [--db PATH] [--file PATH]\n  createsuperuser --username U [--password P] [--role admin|user|agent] [--db PATH]\n  jobs list|run [--db PATH]\n  routes\n  schema graphql|openapi|json|agent|asyncapi|proto\n  sdk ts\n  mcp --stdio [--db PATH]\n  doctor\n"
 }
 
 fn fail_exit(msg: str) needs { std.sys.Stdio, std.sys.Process } {
@@ -323,7 +323,7 @@ pub fn main() {
         // Offline generators need no DB, secrets, or local transfusion.toml.
         if cmd == "schema" {
             if args.len() != 2u64 {
-                fail_exit("use: transfusion schema graphql|openapi|json|agent")
+                fail_exit("use: transfusion schema graphql|openapi|json|agent|asyncapi|proto")
                 return
             }
             let output = match args[1] {
@@ -331,8 +331,10 @@ pub fn main() {
                 "openapi" => openapi_json(),
                 "json" => schemas_catalog_json(),
                 "agent" => agent_manifest_json(),
+                "asyncapi" => asyncapi_json(),
+                "proto" => proto_schema(),
                 _ => {
-                    fail_exit("unknown schema format (use graphql, openapi, json or agent)")
+                    fail_exit("unknown schema format (use graphql, openapi, json, agent, asyncapi or proto)")
                     return
                 },
             }
