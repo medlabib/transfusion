@@ -1,0 +1,186 @@
+/// Deterministic seeded property/fuzz tests for parsers and trace headers using verify.property.
+namespace transfusion
+
+fn max_field_depth(fields: Vec<transfusion_graphql.Field>) -> u64 {
+    let best: u64 = 0u64
+    for i: u64 in 0..fields.len() {
+        let depth: u64 = 1u64
+        let parent = fields[i].parent
+        let steps: u64 = 0u64
+        while parent > 0u64 && parent <= fields.len() && steps <= transfusion_graphql.MAX_FIELDS {
+            depth += 1u64
+            parent = fields[parent - 1u64].parent
+            steps += 1u64
+        }
+        if steps > transfusion_graphql.MAX_FIELDS { return transfusion_graphql.MAX_DEPTH + 1u64 }
+        if depth > best { best = depth }
+    }
+    best
+}
+
+fn check_graphql_fields_bounded(fields: Vec<transfusion_graphql.Field>) -> bool {
+    if fields.len() > transfusion_graphql.MAX_FIELDS { return false }
+    max_field_depth(fields) <= transfusion_graphql.MAX_DEPTH
+}
+
+fn check_resp_bounds(v: transfusion_redis.RespVal, depth: u64, mut nodes: u64) -> bool {
+    if depth > transfusion_redis.MAX_RESP_DEPTH { return false }
+    nodes += 1u64
+    if nodes > transfusion_redis.MAX_RESP_TOTAL_NODES { return false }
+    match v {
+        .Bulk { s } => s.len() <= transfusion_redis.MAX_RESP_BULK,
+        .Array { items } => {
+            if items.len() > transfusion_redis.MAX_RESP_ARRAY { return false }
+            for i: u64 in 0..items.len() {
+                if !check_resp_bounds(items[i], depth + 1u64, mut nodes) { return false }
+            }
+            true
+        },
+        _ => true,
+    }
+}
+
+fn draw_lower_hex(mut tape: std.Tape, n: u64, non_zero: bool) -> str {
+    let hex = "0123456789abcdef"
+    let hb: [u8] = hex
+    let out = std.bytes.Bytes.with_capacity(n)
+    let all_zero = true
+    for _i: u64 in 0..n {
+        let c = hb[tape.pick(16u64)]
+        if c != '0' { all_zero = false }
+        out.push_byte(c)
+    }
+    let s = out.to_str() ?? ""
+    if non_zero && all_zero && n > 0u64 {
+        let fixed = std.bytes.Bytes.with_capacity(n)
+        for _i: u64 in 0..(n - 1u64) { fixed.push_byte('0') }
+        fixed.push_byte('1')
+        return fixed.to_str() ?? ""
+    }
+    s
+}
+
+fn has_crlf_or_upper_hex(s: str) -> bool {
+    let b: [u8] = s
+    for i: u64 in 0..b.len() {
+        let c = b[i]
+        if c == '\r' || c == '\n' || (c >= 'A' && c <= 'F') { return true }
+    }
+    false
+}
+
+test "fuzz_graphql_parse_enforces_limits" {
+    let oversized = std.bytes.Bytes.with_capacity(transfusion_graphql.MAX_QUERY_BYTES + 16u64)
+    for _i: u64 in 0..(transfusion_graphql.MAX_QUERY_BYTES + 16u64) { oversized.push_byte('a') }
+    let oversized_s = oversized.to_str() ?? ""
+    assert transfusion_graphql.parse(oversized_s) is .Err(_)
+
+    verify.property(.{ name: "graphql_parse_bounded", seed: 0x51a7_0001u64, trials: 120u64 }) { mut tape =>
+        let palette = "{ }():,$@.!=\"\n#ab01_"
+        let pb: [u8] = palette
+        let q = if tape.pick(2u64) == 0u64 {
+            let raw = std.draw.bytes_biased(mut tape, 256u64, pb, 90u64)
+            std.text.from_utf8_slice(raw.view_of()) catch { _ => "" }
+        } else {
+            tape.utf8(256u64)
+        }
+        match transfusion_graphql.parse(q) {
+            .Err(_) => true,
+            .Ok(parsed) => {
+                if q.len() > transfusion_graphql.MAX_QUERY_BYTES { return false }
+                if !check_graphql_fields_bounded(parsed.fields) { return false }
+                for i: u64 in 0..parsed.other_operations.len() {
+                    if !check_graphql_fields_bounded(parsed.other_operations[i]) { return false }
+                }
+                true
+            },
+        }
+    }
+}
+
+test "fuzz_redis_parse_resp_enforces_caps" {
+    // Also exercise the real parser symbol (parse_resp) with both syntax-biased and raw bytes.
+    verify.property(.{ name: "redis_parse_resp_bounded", seed: 0x51a7_0002u64, trials: 120u64 }) { mut tape =>
+        let palette = "+-:$*\r\n01239-a"
+        let pb: [u8] = palette
+        let raw = if tape.pick(2u64) == 0u64 {
+            std.draw.bytes_biased(mut tape, 256u64, pb, 90u64)
+        } else {
+            tape.bytes(256u64)
+        }
+        match transfusion_redis.parse_resp(raw.view_of()) {
+            .Ok { val, consumed } => {
+                if consumed > raw.len() { return false }
+                let nodes: u64 = 0u64
+                check_resp_bounds(val, 0u64, mut nodes)
+            },
+            .NeedMore => true,
+            .Invalid { .. } => true,
+        }
+    }
+}
+
+test "fuzz_query_spec_parse_bounded" {
+    verify.property(.{ name: "query_spec_parse_bounded", seed: 0x51a7_0003u64, trials: 120u64 }) { mut tape =>
+        let palette = "abc019_=&%+,:- \t"
+        let pb: [u8] = palette
+        let q = if tape.pick(2u64) == 0u64 {
+            let raw = std.draw.bytes_biased(mut tape, 192u64, pb, 85u64)
+            std.text.from_utf8_slice(raw.view_of()) catch { _ => "" }
+        } else {
+            tape.utf8(192u64)
+        }
+        match (try ba.query_spec_py_parse_query_spec.parse_spec(q)) {
+            .Err(_) => true,
+            .Ok(spec) => {
+                spec.filters.len() <= 12u64
+                    && spec.sorts.len() <= 4u64
+                    && spec.limit >= 1u64
+                    && spec.limit <= 200u64
+                    && spec.offset <= 1_000_000u64
+            },
+        }
+    }
+}
+
+test "fuzz_obs_traceparent_rejects_bad_and_roundtrips" {
+    verify.property(.{ name: "obs_traceparent_reject_bad", seed: 0x51a7_0004u64, trials: 120u64 }) { mut tape =>
+        let palette = "0123456789abcdefABCDEF-\r\n "
+        let pb: [u8] = palette
+        let hdr = if tape.pick(2u64) == 0u64 {
+            let raw = std.draw.bytes_biased(mut tape, 72u64, pb, 95u64)
+            std.text.from_utf8_slice(raw.view_of()) catch { _ => "" }
+        } else {
+            tape.utf8(72u64)
+        }
+        let bad = hdr.len() != 55u64 || has_crlf_or_upper_hex(hdr)
+        match transfusion_obs.parse_traceparent(hdr) {
+            .None => true,
+            .Some(info) => {
+                !bad
+                    && info.traceparent == hdr
+                    && info.trace_id != "00000000000000000000000000000000"
+                    && info.span_id != "0000000000000000"
+            },
+        }
+    }
+
+    verify.property(.{ name: "obs_traceparent_roundtrip", seed: 0x51a7_0005u64, trials: 120u64 }) { mut tape =>
+        let tid = draw_lower_hex(mut tape, 32u64, true)
+        let sid = draw_lower_hex(mut tape, 16u64, true)
+        let sampled = tape.bool()
+        let flags = if sampled { "01" } else { "00" }
+        let hdr = "00-${tid}-${sid}-${flags}"
+        match transfusion_obs.parse_traceparent(hdr) {
+            .None => false,
+            .Some(info) => {
+                info.trace_id == tid
+                    && info.span_id == sid
+                    && info.sampled == sampled
+                    && info.traceparent == hdr
+                    && (transfusion_obs.parse_traceparent("${hdr}\r\n") is .None)
+                    && (transfusion_obs.parse_traceparent(std.text.ascii_upper_str(hdr)) is .None)
+            },
+        }
+    }
+}

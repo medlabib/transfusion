@@ -10,6 +10,8 @@ const CONN_TIMEOUT_NS: u64 = 15_000_000_000u64
 const IDLE_TIMEOUT_NS: u64 = 60_000_000_000u64
 const LISTENER_TOKEN: u64 = 0u64
 const SCHEDULER_INTERVAL_NS: u64 = 5_000_000_000u64
+const POLL_TIMEOUT_NS: u64 = 250_000_000u64
+const DRAIN_TIMEOUT_NS: u64 = 5_000_000_000u64
 const LINUX_EINTR: i32 = 4i32
 
 linear struct ConnSlot {
@@ -230,114 +232,167 @@ fn tick_scheduler(mut app: TransfusionApp, now_ns: u64) needs { std.sys.Fs, std.
     }
 }
 
+fn check_shutdown_signal(signals: std.sys.SignalWatcher) -> bool needs { std.sys.Signals } {
+    match (try std.sys.Signals.try_recv(signals)) {
+        .Ok(.Some(sig)) => (sig is .Term) || (sig is .Int),
+        _ => false,
+    }
+}
+
+fn begin_drain(
+    listener: std.os.BorrowedFd,
+    mut poller: std.sys.Poller,
+    mut listener_armed: bool,
+    now_ns: u64,
+) -> u64 needs { std.sys.Poll, std.sys.Stdio } {
+    if listener_armed {
+        let _ = try std.sys.Poll.deregister_fd(mut poller, listener)
+        listener_armed = false
+    }
+    std.sys.Stdio.eprintln("shutting down gracefully...")
+    now_ns + DRAIN_TIMEOUT_NS
+}
+
 /// Non-blocking std.sys.Poll server supporting up to 64 concurrent keep-alive sockets,
 /// absolute per-phase deadlines, peer-IP rate limiting, listener backpressure, and job ticking.
-pub fn serve_transfusion(listener: std.os.Fd, mut app: TransfusionApp, max_body: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc } fails { std.sys.IoError } {
-    let safe_max_body = if max_body > std.u32.MAX.to_u64() { std.u32.MAX.to_u64() } else { max_body }
-    let limits = http.ConnLimits { max_head: MAX_HEAD_BYTES, max_headers: 64u64, max_body: safe_max_body }
-    std.sys.Net.set_nonblocking(listener, true)?
-    let poller = std.sys.Poll.open()?
-    defer { let _ = try std.sys.Poll.close(mut poller) }
-    std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: LISTENER_TOKEN }, std.sys.Interest.of(.Readable))?
-    let listener_armed = true
+pub fn serve_transfusion(listener: std.os.Fd, mut app: TransfusionApp, max_body: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc } fails { std.sys.IoError } {
+    provide { std.sys.Signals.Live } {
+        let safe_max_body = if max_body > std.u32.MAX.to_u64() { std.u32.MAX.to_u64() } else { max_body }
+        let limits = http.ConnLimits { max_head: MAX_HEAD_BYTES, max_headers: 64u64, max_body: safe_max_body }
+        std.sys.Net.set_nonblocking(listener, true)?
+        let poller = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut poller) }
+        let signals = std.sys.Signals.open([.Term, .Int])?
+        defer { let _ = try std.sys.Signals.close(move signals) }
+        std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: LISTENER_TOKEN }, std.sys.Interest.of(.Readable))?
+        let listener_armed = true
+        let draining = false
+        let drain_deadline_ns: u64 = 0u64
 
-    let slots = Vec.new_linear<ConnSlot>()
-    let events = Vec.with_capacity<std.sys.PollEvent>(64u64)
-    let dates = http.DateCache.new()
-    let next_id: u64 = 1u64
-    app.last_tick_ns = std.sys.Clock.now()
+        let slots = Vec.new_linear<ConnSlot>()
+        let events = Vec.with_capacity<std.sys.PollEvent>(64u64)
+        let dates = http.DateCache.new()
+        let next_id: u64 = 1u64
+        app.last_tick_ns = std.sys.Clock.now()
 
-    while true {
-        events.clear()
-        match (try std.sys.Poll.wait(mut poller, mut events, .Some(1_000_000_000u64))) {
-            .Ok(_) => {},
-            .Err(e) => if is_eintr(e) { continue } else {
-                Vec.drain_with(move slots) { move s => close_slot(move s, mut poller) }
-                fail e
-            },
-        }
-        let now_ns = std.sys.Clock.now()
-        let date = dates.header(std.sys.Clock.wall())
-        tick_scheduler(mut app, now_ns)
+        while true {
+            events.clear()
+            match (try std.sys.Poll.wait(mut poller, mut events, .Some(POLL_TIMEOUT_NS))) {
+                .Ok(_) => {},
+                .Err(e) => if is_eintr(e) {
+                    let now_ns = std.sys.Clock.now()
+                    if !draining && check_shutdown_signal(signals) {
+                        draining = true
+                        drain_deadline_ns = begin_drain(listener.borrow(), mut poller, mut listener_armed, now_ns)
+                    }
+                    if draining && (slots.is_empty() || now_ns >= drain_deadline_ns) { break }
+                    continue
+                } else {
+                    Vec.drain_with(move slots) { move s => close_slot(move s, mut poller) }
+                    fail e
+                },
+            }
+            let now_ns = std.sys.Clock.now()
+            if !draining && check_shutdown_signal(signals) {
+                draining = true
+                drain_deadline_ns = begin_drain(listener.borrow(), mut poller, mut listener_armed, now_ns)
+            }
+            if draining && (slots.is_empty() || now_ns >= drain_deadline_ns) { break }
+            let date = dates.header(std.sys.Clock.wall())
+            if !draining { tick_scheduler(mut app, now_ns) }
 
-        for i: u64 in 0..events.len() {
-            if events[i].token.raw == LISTENER_TOKEN {
-                while slots.len() < MAX_CONNS {
-                    match (try std.sys.Net.accept_nonblocking(listener)) {
-                        .Ok(conn) => {
-                            if (try std.sys.Net.set_nonblocking(conn, true)) is .Err(_) {
-                                std.sys.Net.close_quiet(move conn)
-                                continue
+            if !draining {
+                for i: u64 in 0..events.len() {
+                    if events[i].token.raw == LISTENER_TOKEN {
+                        while slots.len() < MAX_CONNS {
+                            match (try std.sys.Net.accept_nonblocking(listener)) {
+                                .Ok(conn) => {
+                                    if (try std.sys.Net.set_nonblocking(conn, true)) is .Err(_) {
+                                        std.sys.Net.close_quiet(move conn)
+                                        continue
+                                    }
+                                    let pk = peer_key_of(conn)
+                                    let id = next_id
+                                    next_id += 1u64
+                                    if (try std.sys.Poll.register_fd(mut poller, conn.borrow(), std.sys.Token { raw: id }, std.sys.Interest.of(.Readable))) is .Err(_) {
+                                        std.sys.Net.close_quiet(move conn)
+                                        continue
+                                    }
+                                    slots.push_linear(ConnSlot {
+                                        id: id,
+                                        fd: move conn,
+                                        peer_key: move pk,
+                                        rx: std.bytes.Bytes.with_capacity(4096u64),
+                                        tx: std.bytes.Bytes.with_capacity(4096u64),
+                                        sent: 0u64,
+                                        scan_from: 0u64,
+                                        deadline_ns: now_ns + CONN_TIMEOUT_NS,
+                                        reading_req: true,
+                                        close_after_tx: false,
+                                        has_tx: false,
+                                        writing_err: false,
+                                    })
+                                },
+                                .Err(_) => break,
                             }
-                            let pk = peer_key_of(conn)
-                            let id = next_id
-                            next_id += 1u64
-                            if (try std.sys.Poll.register_fd(mut poller, conn.borrow(), std.sys.Token { raw: id }, std.sys.Interest.of(.Readable))) is .Err(_) {
-                                std.sys.Net.close_quiet(move conn)
-                                continue
-                            }
-                            slots.push_linear(ConnSlot {
-                                id: id,
-                                fd: move conn,
-                                peer_key: move pk,
-                                rx: std.bytes.Bytes.with_capacity(4096u64),
-                                tx: std.bytes.Bytes.with_capacity(4096u64),
-                                sent: 0u64,
-                                scan_from: 0u64,
-                                deadline_ns: now_ns + CONN_TIMEOUT_NS,
-                                reading_req: true,
-                                close_after_tx: false,
-                                has_tx: false,
-                                writing_err: false,
-                            })
-                        },
-                        .Err(_) => break,
+                        }
                     }
                 }
             }
-        }
 
-        let kept = Vec.new_linear<ConnSlot>()
-        while !slots.is_empty() {
-            let s = slots.pop_linear() catch { _ => break }
-            let ev_hit = false
-            let ev_err = false
-            for i: u64 in 0..events.len() {
-                if events[i].token.raw == s.id {
-                    ev_hit = true
-                    ev_err = events[i].error || (events[i].hangup && !events[i].readable)
-                    break
+            let kept = Vec.new_linear<ConnSlot>()
+            while !slots.is_empty() {
+                let s = slots.pop_linear() catch { _ => break }
+                let ev_hit = false
+                let ev_err = false
+                for i: u64 in 0..events.len() {
+                    if events[i].token.raw == s.id {
+                        ev_hit = true
+                        ev_err = events[i].error || (events[i].hangup && !events[i].readable)
+                        break
+                    }
                 }
-            }
-            if ev_err || now_ns >= s.deadline_ns {
-                close_slot(move s, mut poller)
-                continue
-            }
-            let alive = true
-            if ev_hit {
-                if s.has_tx {
-                    alive = step_slot_tx(mut s, now_ns)
+                if ev_err || now_ns >= s.deadline_ns {
+                    close_slot(move s, mut poller)
+                    continue
                 }
-                if alive && !s.has_tx {
-                    alive = process_slot_rx(mut s, mut app, safe_max_body, limits, date, now_ns)
+                let alive = true
+                if ev_hit {
+                    if s.has_tx {
+                        alive = step_slot_tx(mut s, now_ns)
+                    }
+                    if alive && !s.has_tx {
+                        alive = process_slot_rx(mut s, mut app, safe_max_body, limits, date, now_ns)
+                    }
+                    if alive {
+                        let interest = if s.has_tx { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
+                        let _ = try std.sys.Poll.modify_fd(mut poller, s.fd.borrow(), std.sys.Token { raw: s.id }, interest)
+                    }
+                }
+                if alive && draining {
+                    // Close idle keep-alive sockets immediately; force active ones to close after TX.
+                    if !s.has_tx && !s.reading_req {
+                        alive = false
+                    } else {
+                        s.close_after_tx = true
+                    }
                 }
                 if alive {
-                    let interest = if s.has_tx { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
-                    let _ = try std.sys.Poll.modify_fd(mut poller, s.fd.borrow(), std.sys.Token { raw: s.id }, interest)
+                    kept.push_linear(move s)
+                } else {
+                    close_slot(move s, mut poller)
                 }
             }
-            if alive {
-                kept.push_linear(move s)
-            } else {
-                close_slot(move s, mut poller)
+            Vec.drain_with(move slots) { move s => close_slot(move s, mut poller) }
+            slots = move kept
+            app.metrics.active_conns = slots.len()
+            if draining && slots.is_empty() { break }
+            if !draining {
+                sync_listener_arm(mut poller, listener.borrow(), slots.len(), mut listener_armed)
             }
         }
         Vec.drain_with(move slots) { move s => close_slot(move s, mut poller) }
-        slots = move kept
-        app.metrics.active_conns = slots.len()
-        sync_listener_arm(mut poller, listener.borrow(), slots.len(), mut listener_armed)
     }
-    Vec.drain_with(move slots) { move s => close_slot(move s, mut poller) }
 }
 
 fn tls_queue_plain(mut sess: tls.Session, plain: [u8], mut tx_enc: std.bytes.Bytes) -> bool {
@@ -764,133 +819,165 @@ fn process_tls_slot(
 
 /// Non-blocking opt-in TLS 1.3 server using std.sys.Poll and Blood's pkg/tls
 /// (unaudited; recommended for local dev/testing only).
-pub fn serve_transfusion_tls(listener: std.os.Fd, mut app: TransfusionApp, cert_path: str, key_path: str, max_body: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc } fails { std.sys.IoError, tls.ServerConfigError } {
-    let chain_pem = std.sys.Fs.read(cert_path)?
-    let key_pem = std.sys.Fs.read(key_path)?
-    let ident_res = try tls.ServerIdentity.from_pem(chain_pem.view_of(), key_pem.view_of(), [])
-    std.crypto.Wipe.wipe_in_place(mut key_pem)
-    let ident = ident_res?
-    let server = tls.TlsServer.from_config(tls.ServerConfig { identities: [move ident], fallback: .Some(0u64), alpn: ["http/1.1"] })?
-    defer tls.TlsServer.close(move server)
-    let safe_max_body = if max_body > std.u32.MAX.to_u64() { std.u32.MAX.to_u64() } else { max_body }
-    let limits = http.ConnLimits { max_head: MAX_HEAD_BYTES, max_headers: 64u64, max_body: safe_max_body }
-    std.sys.Net.set_nonblocking(listener, true)?
-    let poller = std.sys.Poll.open()?
-    defer { let _ = try std.sys.Poll.close(mut poller) }
-    std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: LISTENER_TOKEN }, std.sys.Interest.of(.Readable))?
-    let listener_armed = true
+pub fn serve_transfusion_tls(listener: std.os.Fd, mut app: TransfusionApp, cert_path: str, key_path: str, max_body: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc } fails { std.sys.IoError, tls.ServerConfigError } {
+    provide { std.sys.Signals.Live } {
+        let chain_pem = std.sys.Fs.read(cert_path)?
+        let key_pem = std.sys.Fs.read(key_path)?
+        let ident_res = try tls.ServerIdentity.from_pem(chain_pem.view_of(), key_pem.view_of(), [])
+        std.crypto.Wipe.wipe_in_place(mut key_pem)
+        let ident = ident_res?
+        let server = tls.TlsServer.from_config(tls.ServerConfig { identities: [move ident], fallback: .Some(0u64), alpn: ["http/1.1"] })?
+        defer tls.TlsServer.close(move server)
+        let safe_max_body = if max_body > std.u32.MAX.to_u64() { std.u32.MAX.to_u64() } else { max_body }
+        let limits = http.ConnLimits { max_head: MAX_HEAD_BYTES, max_headers: 64u64, max_body: safe_max_body }
+        std.sys.Net.set_nonblocking(listener, true)?
+        let poller = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut poller) }
+        let signals = std.sys.Signals.open([.Term, .Int])?
+        defer { let _ = try std.sys.Signals.close(move signals) }
+        std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: LISTENER_TOKEN }, std.sys.Interest.of(.Readable))?
+        let listener_armed = true
+        let draining = false
+        let drain_deadline_ns: u64 = 0u64
 
-    let slots = Vec.new_linear<TlsConnSlot>()
-    let events = Vec.with_capacity<std.sys.PollEvent>(64u64)
-    let dates = http.DateCache.new()
-    let next_id: u64 = 1u64
-    app.last_tick_ns = std.sys.Clock.now()
+        let slots = Vec.new_linear<TlsConnSlot>()
+        let events = Vec.with_capacity<std.sys.PollEvent>(64u64)
+        let dates = http.DateCache.new()
+        let next_id: u64 = 1u64
+        app.last_tick_ns = std.sys.Clock.now()
 
-    while true {
-        events.clear()
-        match (try std.sys.Poll.wait(mut poller, mut events, .Some(1_000_000_000u64))) {
-            .Ok(_) => {},
-            .Err(e) => if is_eintr(e) { continue } else {
-                Vec.drain_with(move slots) { move s => close_tls_slot(move s, mut poller) }
-                fail e
-            },
-        }
-        let now_ns = std.sys.Clock.now()
-        let date = dates.header(std.sys.Clock.wall())
-        tick_scheduler(mut app, now_ns)
+        while true {
+            events.clear()
+            match (try std.sys.Poll.wait(mut poller, mut events, .Some(POLL_TIMEOUT_NS))) {
+                .Ok(_) => {},
+                .Err(e) => if is_eintr(e) {
+                    let now_ns = std.sys.Clock.now()
+                    if !draining && check_shutdown_signal(signals) {
+                        draining = true
+                        drain_deadline_ns = begin_drain(listener.borrow(), mut poller, mut listener_armed, now_ns)
+                    }
+                    if draining && (slots.is_empty() || now_ns >= drain_deadline_ns) { break }
+                    continue
+                } else {
+                    Vec.drain_with(move slots) { move s => close_tls_slot(move s, mut poller) }
+                    fail e
+                },
+            }
+            let now_ns = std.sys.Clock.now()
+            if !draining && check_shutdown_signal(signals) {
+                draining = true
+                drain_deadline_ns = begin_drain(listener.borrow(), mut poller, mut listener_armed, now_ns)
+            }
+            if draining && (slots.is_empty() || now_ns >= drain_deadline_ns) { break }
+            let date = dates.header(std.sys.Clock.wall())
+            if !draining { tick_scheduler(mut app, now_ns) }
 
-        for i: u64 in 0..events.len() {
-            if events[i].token.raw == LISTENER_TOKEN {
-                while slots.len() < MAX_CONNS {
-                    match (try std.sys.Net.accept_nonblocking(listener)) {
-                        .Ok(conn) => {
-                            if (try std.sys.Net.set_nonblocking(conn, true)) is .Err(_) {
-                                std.sys.Net.close_quiet(move conn)
-                                continue
+            if !draining {
+                for i: u64 in 0..events.len() {
+                    if events[i].token.raw == LISTENER_TOKEN {
+                        while slots.len() < MAX_CONNS {
+                            match (try std.sys.Net.accept_nonblocking(listener)) {
+                                .Ok(conn) => {
+                                    if (try std.sys.Net.set_nonblocking(conn, true)) is .Err(_) {
+                                        std.sys.Net.close_quiet(move conn)
+                                        continue
+                                    }
+                                    let seed_vec = std.sys.Random.bytes(32u64) catch {
+                                        _ => { std.sys.Net.close_quiet(move conn); continue },
+                                    }
+                                    let seed = [0u8; 32]
+                                    for j: u64 in 0..32u64 { seed[j] = seed_vec[j] }
+                                    std.crypto.Wipe.wipe_in_place(mut seed_vec)
+                                    let hs = server.handshake(seed)
+                                    std.mem.volatile_zero(mut seed)
+                                    let pk = peer_key_of(conn)
+                                    let id = next_id
+                                    next_id += 1u64
+                                    if (try std.sys.Poll.register_fd(mut poller, conn.borrow(), std.sys.Token { raw: id }, std.sys.Interest.of(.Readable))) is .Err(_) {
+                                        let _ = hs.abort()
+                                        std.sys.Net.close_quiet(move conn)
+                                        continue
+                                    }
+                                    slots.push_linear(TlsConnSlot {
+                                        id: id,
+                                        fd: move conn,
+                                        peer_key: move pk,
+                                        rx_enc: std.bytes.Bytes.with_capacity(8192u64),
+                                        tx_enc: std.bytes.Bytes.with_capacity(8192u64),
+                                        sent: 0u64,
+                                        plain: std.bytes.Bytes.with_capacity(4096u64),
+                                        tx_plain: std.bytes.Bytes.with_capacity(4096u64),
+                                        scan_from: 0u64,
+                                        state: .Handshaking { hs: move hs },
+                                        deadline_ns: now_ns + CONN_TIMEOUT_NS,
+                                        reading_req: true,
+                                        close_after_tx: false,
+                                        has_tx: false,
+                                    })
+                                },
+                                .Err(_) => break,
                             }
-                            let seed_vec = std.sys.Random.bytes(32u64) catch {
-                                _ => { std.sys.Net.close_quiet(move conn); continue },
-                            }
-                            let seed = [0u8; 32]
-                            for j: u64 in 0..32u64 { seed[j] = seed_vec[j] }
-                            std.crypto.Wipe.wipe_in_place(mut seed_vec)
-                            let hs = server.handshake(seed)
-                            std.mem.volatile_zero(mut seed)
-                            let pk = peer_key_of(conn)
-                            let id = next_id
-                            next_id += 1u64
-                            if (try std.sys.Poll.register_fd(mut poller, conn.borrow(), std.sys.Token { raw: id }, std.sys.Interest.of(.Readable))) is .Err(_) {
-                                let _ = hs.abort()
-                                std.sys.Net.close_quiet(move conn)
-                                continue
-                            }
-                            slots.push_linear(TlsConnSlot {
-                                id: id,
-                                fd: move conn,
-                                peer_key: move pk,
-                                rx_enc: std.bytes.Bytes.with_capacity(8192u64),
-                                tx_enc: std.bytes.Bytes.with_capacity(8192u64),
-                                sent: 0u64,
-                                plain: std.bytes.Bytes.with_capacity(4096u64),
-                                tx_plain: std.bytes.Bytes.with_capacity(4096u64),
-                                scan_from: 0u64,
-                                state: .Handshaking { hs: move hs },
-                                deadline_ns: now_ns + CONN_TIMEOUT_NS,
-                                reading_req: true,
-                                close_after_tx: false,
-                                has_tx: false,
-                            })
-                        },
-                        .Err(_) => break,
+                        }
                     }
                 }
             }
-        }
 
-        let kept = Vec.new_linear<TlsConnSlot>()
-        while !slots.is_empty() {
-            let s = slots.pop_linear() catch { _ => break }
-            let ev_hit = false
-            let ev_err = false
-            for i: u64 in 0..events.len() {
-                if events[i].token.raw == s.id {
-                    ev_hit = true
-                    ev_err = events[i].error || (events[i].hangup && !events[i].readable)
-                    break
+            let kept = Vec.new_linear<TlsConnSlot>()
+            while !slots.is_empty() {
+                let s = slots.pop_linear() catch { _ => break }
+                let ev_hit = false
+                let ev_err = false
+                for i: u64 in 0..events.len() {
+                    if events[i].token.raw == s.id {
+                        ev_hit = true
+                        ev_err = events[i].error || (events[i].hangup && !events[i].readable)
+                        break
+                    }
                 }
-            }
-            if ev_err || now_ns >= s.deadline_ns {
-                close_tls_slot(move s, mut poller)
-                continue
-            }
-            if !ev_hit {
-                kept.push_linear(move s)
-                continue
-            }
-            if s.has_tx {
-                if !step_tls_tx(mut s, now_ns) {
+                if ev_err || now_ns >= s.deadline_ns {
                     close_tls_slot(move s, mut poller)
                     continue
                 }
+                if !ev_hit {
+                    if draining && !s.has_tx && !s.reading_req {
+                        close_tls_slot(move s, mut poller)
+                        continue
+                    }
+                    kept.push_linear(move s)
+                    continue
+                }
+                if s.has_tx {
+                    if !step_tls_tx(mut s, now_ns) {
+                        close_tls_slot(move s, mut poller)
+                        continue
+                    }
+                }
+                let next_opt: Option<TlsConnSlot> = if s.has_tx {
+                    .Some(move s)
+                } else {
+                    process_tls_slot(move s, mut app, safe_max_body, limits, date, now_ns, mut poller)
+                }
+                match next_opt {
+                    .Some(ns) => {
+                        if draining && !ns.has_tx && !ns.reading_req {
+                            close_tls_slot(move ns, mut poller)
+                        } else {
+                            let interest = if ns.has_tx { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
+                            let _ = try std.sys.Poll.modify_fd(mut poller, ns.fd.borrow(), std.sys.Token { raw: ns.id }, interest)
+                            kept.push_linear(move ns)
+                        }
+                    },
+                    .None => {},
+                }
             }
-            let next_opt: Option<TlsConnSlot> = if s.has_tx {
-                .Some(move s)
-            } else {
-                process_tls_slot(move s, mut app, safe_max_body, limits, date, now_ns, mut poller)
-            }
-            match next_opt {
-                .Some(ns) => {
-                    let interest = if ns.has_tx { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
-                    let _ = try std.sys.Poll.modify_fd(mut poller, ns.fd.borrow(), std.sys.Token { raw: ns.id }, interest)
-                    kept.push_linear(move ns)
-                },
-                .None => {},
+            Vec.drain_with(move slots) { move s => close_tls_slot(move s, mut poller) }
+            slots = move kept
+            app.metrics.active_conns = slots.len()
+            if draining && slots.is_empty() { break }
+            if !draining {
+                sync_listener_arm(mut poller, listener.borrow(), slots.len(), mut listener_armed)
             }
         }
         Vec.drain_with(move slots) { move s => close_tls_slot(move s, mut poller) }
-        slots = move kept
-        app.metrics.active_conns = slots.len()
-        sync_listener_arm(mut poller, listener.borrow(), slots.len(), mut listener_armed)
     }
-    Vec.drain_with(move slots) { move s => close_tls_slot(move s, mut poller) }
 }
