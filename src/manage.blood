@@ -28,17 +28,22 @@ fn ensure_safe_new_dir(path: str) -> Result<(), str> needs { std.sys.Fs } {
     }
 }
 
-fn render_app_toml(name: str) -> str {
-    "name = \"${name}\"\nversion = \"0.1.0\"\nmodels_file = \"models.blood\"\nroutes_file = \"routes.blood\"\nadmin_file = \"admin.blood\"\nmigrations_dir = \"migrations\"\n"
+fn render_app_toml(name: str, fields_spec: str) -> str {
+    let pascal = to_pascal_case(name)
+    "name = \"${name}\"\nversion = \"0.1.0\"\nmodel = \"${name}\"\ntable = \"${name}s\"\nverbose_model = \"${pascal}\"\nverbose_plural = \"${pascal}s\"\nfields = \"${fields_spec}\"\nmodels_file = \"models.blood\"\nroutes_file = \"routes.blood\"\nadmin_file = \"admin.blood\"\nmigrations_dir = \"migrations\"\n"
 }
 
 fn render_app_models(name: str, fields: [ScaffoldField]) -> str {
-    render_model_blood(name, fields)
+    let out = std.bytes.Bytes.new()
+    out.push_str(render_model_blood(name, fields))
+    out.push_str("\n/// Declarative field descriptor matching app.toml for '${name}'.\n")
+    out.push_str("pub fn ${name}_table_name() -> str { \"${name}s\" }\n")
+    out.to_str() ?? ""
 }
 
 fn render_app_routes(name: str) -> str {
     let pascal = to_pascal_case(name)
-    "/// Modular route descriptor for app '${name}'.\nnamespace apps_${name}\n\npub fn ${name}_routes_prefix() -> str {\n    \"/api/v1/${name}s\"\n}\n\npub fn ${name}_admin_path() -> str {\n    \"/admin/${name}s\"\n}\n\npub fn ${name}_resource_name() -> str {\n    \"${pascal}\"\n}\n"
+    "/// Modular route descriptor for app '${name}'.\nnamespace apps_${name}\n\npub fn ${name}_routes_prefix() -> str {\n    \"/api/v1/apps/${name}/${name}\"\n}\n\npub fn ${name}_admin_path() -> str {\n    \"/admin/${name}/${name}\"\n}\n\npub fn ${name}_resource_name() -> str {\n    \"${pascal}\"\n}\n"
 }
 
 fn render_app_admin(name: str) -> str {
@@ -59,25 +64,26 @@ fn render_migration_sql(table: str, fields: [ScaffoldField]) -> str {
 }
 
 fn render_app_tests(name: str) -> str {
-    "/// Smoke tests for modular app '${name}'.\nnamespace apps_${name}\n\ntest \"${name} app descriptors\" {\n    assert ${name}_routes_prefix() == \"/api/v1/${name}s\"\n    assert ${name}_admin_path() == \"/admin/${name}s\"\n}\n"
+    "/// Smoke tests for modular app '${name}'.\nnamespace apps_${name}\n\ntest \"${name} app descriptors\" {\n    assert ${name}_routes_prefix() == \"/api/v1/apps/${name}/${name}\"\n    assert ${name}_admin_path() == \"/admin/${name}/${name}\"\n}\n"
 }
 
-fn write_app_bundle(app_dir: str, name: str, fields: [ScaffoldField]) -> Result<str, str> needs { std.sys.Fs } {
+fn write_app_bundle(app_dir: str, name: str, fields_spec: str, fields: [ScaffoldField]) -> Result<str, str> needs { std.sys.Fs } {
     let mig_dir = join_path(app_dir, "migrations")
     std.sys.Fs.make_dir_all(mig_dir) catch {
         _ => return .Err("failed to create '${mig_dir}'"),
     }
-    match write_text_file(join_path(app_dir, "app.toml"), render_app_toml(name)) { .Ok(_) => {}, .Err(e) => return .Err(e) }
+    match write_text_file(join_path(app_dir, "app.toml"), render_app_toml(name, fields_spec)) { .Ok(_) => {}, .Err(e) => return .Err(e) }
     match write_text_file(join_path(app_dir, "models.blood"), render_app_models(name, fields)) { .Ok(_) => {}, .Err(e) => return .Err(e) }
     match write_text_file(join_path(app_dir, "routes.blood"), render_app_routes(name)) { .Ok(_) => {}, .Err(e) => return .Err(e) }
     match write_text_file(join_path(app_dir, "admin.blood"), render_app_admin(name)) { .Ok(_) => {}, .Err(e) => return .Err(e) }
     match write_text_file(join_path(app_dir, "tests.blood"), render_app_tests(name)) { .Ok(_) => {}, .Err(e) => return .Err(e) }
     match write_text_file(join_path(mig_dir, "0001_initial.sql"), render_migration_sql("${name}s", fields)) { .Ok(_) => {}, .Err(e) => return .Err(e) }
+    match write_text_file(join_path(mig_dir, ".snapshot.spec"), fields_spec) { .Ok(_) => {}, .Err(e) => return .Err(e) }
     .Ok("created app '${name}' at ${app_dir} (app.toml, models.blood, routes.blood, admin.blood, tests.blood, migrations/0001_initial.sql)")
 }
 
-/// Django `startapp`-equivalent modular app generator under `<out_dir>/apps/<name>/`.
-pub fn startapp(raw_name: str, raw_out_dir: str) -> Result<str, str> needs { std.sys.Fs } {
+/// Django `startapp`-equivalent modular app generator with custom declarative fields.
+pub fn startapp_with_fields(raw_name: str, raw_out_dir: str, raw_fields: str) -> Result<str, str> needs { std.sys.Fs } {
     let name = raw_name.trim()
     if !is_valid_ident(name, 2u64, 41u64) {
         return .Err("invalid app name '${name}' (must match [a-z][a-z0-9_]{1,40})")
@@ -91,8 +97,14 @@ pub fn startapp(raw_name: str, raw_out_dir: str) -> Result<str, str> needs { std
     match reject_if_symlink(out_dir) { .Ok(_) => {}, .Err(e) => return .Err(e) }
     match reject_if_symlink(apps_dir) { .Ok(_) => {}, .Err(e) => return .Err(e) }
     match ensure_safe_new_dir(app_dir) { .Ok(_) => {}, .Err(e) => return .Err(e) }
-    let default_fields = parse_scaffold_fields("name:str")?
-    write_app_bundle(app_dir, name, default_fields.view_of())
+    let fspec = if raw_fields.trim().is_empty() { "name:str" } else { raw_fields.trim() }
+    let parsed_fields = parse_scaffold_fields(fspec)?
+    write_app_bundle(app_dir, name, fspec, parsed_fields.view_of())
+}
+
+/// Django `startapp`-equivalent modular app generator under `<out_dir>/apps/<name>/`.
+pub fn startapp(raw_name: str, raw_out_dir: str) -> Result<str, str> needs { std.sys.Fs } {
+    startapp_with_fields(raw_name, raw_out_dir, "name:str")
 }
 
 /// Django `startproject`-equivalent modular multi-app Blood project scaffold.
@@ -122,40 +134,55 @@ pub fn startproject(raw_dir: str) -> Result<str, str> needs { std.sys.Fs } {
     let src_dir = join_path(dir, "src")
     let cfg_dir = join_path(dir, "config")
     let apps_dir = join_path(dir, "apps")
+    let tpl_dir = join_path(dir, "templates")
+    let static_dir = join_path(dir, "static")
     let core_dir = join_path(apps_dir, "core")
     match reject_if_symlink(src_dir) { .Ok(_) => {}, .Err(e) => return .Err(e) }
     match reject_if_symlink(cfg_dir) { .Ok(_) => {}, .Err(e) => return .Err(e) }
     match reject_if_symlink(apps_dir) { .Ok(_) => {}, .Err(e) => return .Err(e) }
+    match reject_if_symlink(tpl_dir) { .Ok(_) => {}, .Err(e) => return .Err(e) }
+    match reject_if_symlink(static_dir) { .Ok(_) => {}, .Err(e) => return .Err(e) }
     std.sys.Fs.make_dir_all(src_dir) catch { _ => return .Err("failed to create '${src_dir}'") }
     std.sys.Fs.make_dir_all(cfg_dir) catch { _ => return .Err("failed to create '${cfg_dir}'") }
     std.sys.Fs.make_dir_all(apps_dir) catch { _ => return .Err("failed to create '${apps_dir}'") }
+    std.sys.Fs.make_dir_all(tpl_dir) catch { _ => return .Err("failed to create '${tpl_dir}'") }
+    std.sys.Fs.make_dir_all(static_dir) catch { _ => return .Err("failed to create '${static_dir}'") }
 
-    let toml = "host = \"127.0.0.1\"\nport = \"8000\"\ndb_path = \"transfusion.db\"\nrequire_auth = \"true\"\njson_logs = \"false\"\n"
+    let toml = "host = \"127.0.0.1\"\nport = \"8000\"\ndb_path = \"transfusion.db\"\nrequire_auth = \"true\"\njson_logs = \"false\"\napps_dir = \"apps\"\nstatic_dir = \"static\"\ntemplates_dir = \"templates\"\n"
     let settings = "# Django-style module registry for ${project}.\nproject = \"${project}\"\nsettings_version = 1\ninstalled_apps = [\"core\"]\n"
     let manage_sh = "#!/bin/sh\n# Thin launcher matching Django's manage.py using the native transfusion binary.\nexec transfusion \"$@\"\n"
     let env_ex = "# Copy to .env and set secrets before running without --dev.\nTRANSFUSION_API_KEY=\nTRANSFUSION_DB_PATH=transfusion.db\n# TRANSFUSION_ADMIN_USERNAME=admin\n# TRANSFUSION_ADMIN_PASSWORD=\n# TRANSFUSION_JWT_SECRET=\n# TRANSFUSION_ENCRYPTION_KEY=\n# TRANSFUSION_PUBLIC_METRICS=false\n"
     let pkg = "Package {\n    name: \"${project}\"\n    version: \"0.1.0\"\n    src: \"src\"\n    entry: \"${project}.main\"\n    caps: [.Stdio]\n    test_caps: []\n    ffi: Ffi {}\n    deps: []\n    test_deps: []\n}\n"
-    let main_src = "/// Modular project entrypoint created by transfusion startproject.\nnamespace ${project}\n\npub fn main() {\n    provide { std.sys.Host } {\n        let _ = try std.sys.Stdio.write_out(\"${project} ready. Run: sh manage.sh serve --dev --db transfusion.db\\n\")\n    }\n}\n"
-    let readme = "# ${project}\n\nModular Blood + Transfusion project created by `transfusion startproject`.\n\n## Layout\n\n- `transfusion.toml` - server, DB, auth, and security settings\n- `config/settings.toml` - installed modular apps list\n- `manage.sh` - thin Django `manage.py`-style wrapper delegating to `transfusion`\n- `apps/core/` - starter app (`app.toml`, `models.blood`, `routes.blood`, `admin.blood`, `migrations/`, `tests.blood`)\n- `src/main.blood` - Blood package entrypoint\n\n## Common commands\n\n```sh\nsh manage.sh config check\nsh manage.sh apps list\nsh manage.sh startapp blog\nsh manage.sh makemigrations blog --fields title:str,published:bool\nsh manage.sh migrate --db transfusion.db\nsh manage.sh showmigrations --db transfusion.db\nsh manage.sh loaddata --db transfusion.db\nsh manage.sh dumpdata --db transfusion.db > backup.json\nsh manage.sh check --deploy --db transfusion.db\nsh manage.sh showurls\nsh manage.sh serve --dev --db transfusion.db\n```\n"
+    let main_src = "/// Modular project entrypoint created by transfusion startproject.\nnamespace ${project}\n\npub fn main() {\n    provide { std.sys.Host } {\n        let _ = try std.sys.Stdio.write_out(\"${project} ready. Run: sh manage.sh serve --dev --db transfusion.db --apps-dir apps --static-dir static --templates-dir templates\\n\")\n    }\n}\n"
+    let base_tpl = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{% block title %}${project}{% endblock %}</title><link rel=\"stylesheet\" href=\"/static/site.css\"></head><body><main>{% block content %}{% endblock %}</main></body></html>\n"
+    let home_tpl = "{% extends \"base.html\" %}{% block title %}${project} Home{% endblock %}{% block content %}<h1>Welcome to {{ project }}</h1><p><a href=\"/admin\">Open Admin</a></p>{% endblock %}\n"
+    let site_css = "body{margin:0;padding:2rem;background:#0d0e13;color:#eceef6;font:15px/1.6 system-ui,sans-serif}a{color:#f2828a}\n"
+    let readme = "# ${project}\n\nModular Blood + Transfusion project created by `transfusion startproject`.\n\n## Layout\n\n- `transfusion.toml` - server, DB, auth, apps, static, and template settings\n- `config/settings.toml` - installed modular apps list\n- `manage.sh` - thin Django `manage.py`-style wrapper delegating to `transfusion`\n- `apps/core/` - starter declarative app (`app.toml`, `models.blood`, `routes.blood`, `admin.blood`, `migrations/`, `tests.blood`)\n- `templates/` - starter `base.html` and `home.html`\n- `static/site.css` - starter stylesheet served at `/static/site.css`\n- `src/main.blood` - Blood package entrypoint\n\n## Common commands\n\n```sh\nsh manage.sh config check\nsh manage.sh apps list\nsh manage.sh startapp blog --fields title:str,slug:slug,body:text,published:bool\nsh manage.sh makemigrations blog --fields title:str,slug:slug,body:text,published:bool,views:int\nsh manage.sh migrate --db transfusion.db --apps-dir apps\nsh manage.sh showmigrations --db transfusion.db --apps-dir apps\nsh manage.sh loaddata --db transfusion.db\nsh manage.sh dumpdata --db transfusion.db > backup.json\nsh manage.sh check --deploy --db transfusion.db\nsh manage.sh showurls\nsh manage.sh serve --dev --db transfusion.db --apps-dir apps --static-dir static --templates-dir templates\n```\n"
     match write_text_file(join_path(dir, "transfusion.toml"), toml) { .Ok(_) => {}, .Err(e) => return .Err(e) }
     match write_text_file(join_path(cfg_dir, "settings.toml"), settings) { .Ok(_) => {}, .Err(e) => return .Err(e) }
     match write_text_file(join_path(dir, "manage.sh"), manage_sh) { .Ok(_) => {}, .Err(e) => return .Err(e) }
     match write_text_file(join_path(dir, ".env.example"), env_ex) { .Ok(_) => {}, .Err(e) => return .Err(e) }
     match write_text_file(join_path(dir, "package.blood"), pkg) { .Ok(_) => {}, .Err(e) => return .Err(e) }
     match write_text_file(join_path(src_dir, "main.blood"), main_src) { .Ok(_) => {}, .Err(e) => return .Err(e) }
+    match write_text_file(join_path(tpl_dir, "base.html"), base_tpl) { .Ok(_) => {}, .Err(e) => return .Err(e) }
+    match write_text_file(join_path(tpl_dir, "home.html"), home_tpl) { .Ok(_) => {}, .Err(e) => return .Err(e) }
+    match write_text_file(join_path(static_dir, "site.css"), site_css) { .Ok(_) => {}, .Err(e) => return .Err(e) }
     match write_text_file(join_path(dir, "README.md"), readme) { .Ok(_) => {}, .Err(e) => return .Err(e) }
-    let core_fields = parse_scaffold_fields("title:str,slug:slug")?
-    match write_app_bundle(core_dir, "core", core_fields.view_of()) { .Ok(_) => {}, .Err(e) => return .Err(e) }
-    .Ok("created modular project at ${dir}: transfusion.toml, config/settings.toml, manage.sh, apps/core/, package.blood, src/main.blood, .env.example, README.md")
+    let core_spec = "title:str,slug:slug"
+    let core_fields = parse_scaffold_fields(core_spec)?
+    match write_app_bundle(core_dir, "core", core_spec, core_fields.view_of()) { .Ok(_) => {}, .Err(e) => return .Err(e) }
+    .Ok("created modular project at ${dir}: transfusion.toml, config/settings.toml, manage.sh, apps/core/, templates/, static/, package.blood, src/main.blood, .env.example, README.md")
 }
 
 /// Creates a numbered SQL migration file inside `<out_dir>/apps/<app>/migrations/`.
+/// When `raw_label` is empty and `.snapshot.spec` exists, uses `transfusion_orm.diff_models` for same-table evolution.
 pub fn make_migration_file(raw_app: str, fields_spec: str, raw_label: str, raw_out_dir: str) -> Result<str, str> needs { std.sys.Fs } {
     let app = raw_app.trim()
     if !is_valid_ident(app, 2u64, 41u64) {
         return .Err("invalid app name '${app}' (must match [a-z][a-z0-9_]{1,40})")
     }
-    let label = if raw_label.trim().is_empty() { "auto" } else { raw_label.trim() }
+    let label_empty = raw_label.trim().is_empty()
+    let label = if label_empty { "auto" } else { raw_label.trim() }
     if !is_valid_ident(label, 2u64, 41u64) {
         return .Err("invalid migration label '${label}' (must match [a-z][a-z0-9_]{1,40})")
     }
@@ -187,9 +214,73 @@ pub fn make_migration_file(raw_app: str, fields_spec: str, raw_label: str, raw_o
     let fname = "${format_mig_num(next_num)}_${label}.sql"
     let fpath = join_path(mig_dir, fname)
     match ensure_safe_new_dir(fpath) { .Ok(_) => {}, .Err(e) => return .Err(e) }
-    let table_name = if next_num == 1u64 { "${app}s" } else { "${app}_${label}" }
-    match write_text_file(fpath, render_migration_sql(table_name, fields.view_of())) { .Ok(_) => {}, .Err(e) => return .Err(e) }
+
+    let snap_path = join_path(mig_dir, ".snapshot.spec")
+    let sql_out = if label_empty && next_num > 1u64 {
+        match read_bounded_file(snap_path, MAX_APP_TOML_BYTES) {
+            .Ok(prev_spec) => match parse_scaffold_fields(prev_spec) {
+                .Ok(prev_fields) => {
+                    let tname = "${app}s"
+                    match (build_orm_model_from_fields(tname, prev_fields.view_of(), true), build_orm_model_from_fields(tname, fields.view_of(), true)) {
+                        (.Ok(old_m), .Ok(new_m)) => match transfusion_orm.diff_models(old_m, new_m, .Sqlite) {
+                            .Ok(diff) => {
+                                let buf = std.bytes.Bytes.new()
+                                buf.push_str("-- Generated by transfusion makemigrations (diff_models)\n")
+                                for wi: u64 in 0..diff.warnings.len() {
+                                    buf.push_str("-- warning: ")
+                                    buf.push_str(diff.warnings[wi])
+                                    buf.push_str("\n")
+                                }
+                                for oi: u64 in 0..diff.up_sql.len() {
+                                    buf.push_str(diff.up_sql[oi])
+                                    buf.push_str("\n")
+                                }
+                                let trimmed_spec = fields_spec.trim()
+                                let _ = write_text_file(snap_path, trimmed_spec)
+                                let toml_path = join_path(app_dir, "app.toml")
+                                if read_bounded_file(toml_path, MAX_APP_TOML_BYTES) is .Ok(tcontent) {
+                                    let updated_toml = replace_toml_str_val(tcontent, "fields", trimmed_spec)
+                                    let _ = write_text_file(toml_path, updated_toml)
+                                }
+                                buf.to_str() ?? ""
+                            },
+                            .Err(_) => render_migration_sql("${app}s", fields.view_of()),
+                        },
+                        _ => render_migration_sql("${app}s", fields.view_of()),
+                    }
+                },
+                .Err(_) => render_migration_sql("${app}s", fields.view_of()),
+            },
+            .Err(_) => render_migration_sql("${app}s", fields.view_of()),
+        }
+    } else {
+        let table_name = if next_num == 1u64 { "${app}s" } else { "${app}_${label}" }
+        render_migration_sql(table_name, fields.view_of())
+    }
+    match write_text_file(fpath, sql_out) { .Ok(_) => {}, .Err(e) => return .Err(e) }
     .Ok("created ${fpath}")
+}
+
+fn replace_toml_str_val(content: str, key: str, new_val: str) -> str {
+    let lines = content.split("\n")
+    let prefix = "${key} ="
+    let out = std.bytes.Bytes.new()
+    let replaced = false
+    for i: u64 in 0..lines.len() {
+        if i > 0u64 { out.push_byte('\n') }
+        let line = lines[i]
+        if line.trim().starts_with(prefix) {
+            out.push_str("${key} = \"${new_val}\"")
+            replaced = true
+        } else {
+            out.push_str(line)
+        }
+    }
+    if !replaced {
+        if out.len() > 0u64 { out.push_byte('\n') }
+        out.push_str("${key} = \"${new_val}\"\n")
+    }
+    out.to_str() ?? content.clone()
 }
 
 fn extract_toml_str_val(content: str, key: str) -> str {
@@ -257,8 +348,8 @@ pub fn list_installed_apps_json(raw_dir: str) -> Result<str, str> needs { std.sy
     .Ok(out.to_str() ?? "{\"apps\":[],\"count\":0}")
 }
 
-/// Prints Django `showmigrations` output against the SQLite `transfusion_migrations` table.
-pub fn show_migrations_text(mut db: bsqlite.Database) -> str needs { std.sys.Fs } {
+/// Prints Django `showmigrations` output against core `transfusion_migrations` and optional `apps_dir`.
+pub fn show_migrations_with_apps(mut db: bsqlite.Database, apps_dir: str) -> str needs { std.sys.Fs } {
     let ver = current_schema_version(mut db) catch { _ => 0i64 }
     let names = [
         "001_core_tables",
@@ -267,6 +358,7 @@ pub fn show_migrations_text(mut db: bsqlite.Database) -> str needs { std.sys.Fs 
         "004_revoked_jtis",
         "005_platform_tables",
         "006_tenant_scoped_project_slug",
+        "007_django_auth_and_app_migrations",
     ]
     let out = std.bytes.Bytes.new()
     out.push_str("transfusion (schema_version=${ver}/${SCHEMA_VERSION})\n")
@@ -275,7 +367,16 @@ pub fn show_migrations_text(mut db: bsqlite.Database) -> str needs { std.sys.Fs 
         let mark = if ver >= num { "[X]" } else { "[ ]" }
         out.push_str(" ${mark} ${names[i]}\n")
     }
+    let app_status = list_app_migration_status(mut db, apps_dir)
+    if !app_status.is_empty() {
+        out.push_str(app_status)
+    }
     out.to_str() ?? ""
+}
+
+/// Prints Django `showmigrations` output against the SQLite `transfusion_migrations` table.
+pub fn show_migrations_text(mut db: bsqlite.Database) -> str needs { std.sys.Fs } {
+    show_migrations_with_apps(mut db, "")
 }
 
 /// Exports default-tenant projects and items in FixtureSet JSON format (round-trips through `loaddata`).

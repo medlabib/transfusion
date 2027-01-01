@@ -11,6 +11,7 @@ pub struct CreateProjectInput {
 @derive(std.Json)
 pub struct PatchProjectInput {
     pub name: Option<str> = .None
+    pub slug: Option<str> = .None
     pub description: Option<str> = .None
 }
 
@@ -177,18 +178,23 @@ pub fn projects_patch_for_tenant(mut db: bsqlite.Database, id: i64, body_json: s
         return ModelReply { status: 404u16, body: error_envelope("not_found", "project ${id} not found", "Check project id.", false, request_id), target_id: "${id}" }
     }
     let name = match input.name { .Some(n) => n.trim(), .None => cell_str(cur, 1u64) }
+    let slug = match input.slug { .Some(s) => std.text.ascii_lower_str(s.trim()), .None => cell_str(cur, 2u64) }
     let desc = match input.description { .Some(d) => d, .None => cell_str(cur, 3u64) }
     if name.is_empty() || name.len() > 120u64 || desc.len() > 4096u64 {
         return ModelReply { status: 400u16, body: error_envelope("validation_error", "invalid name or description length", "name: 1..120, description: <=4096.", false, request_id), target_id: "${id}" }
+    }
+    if !is_valid_slug(slug) {
+        return ModelReply { status: 400u16, body: error_envelope("validation_error", "slug must match [a-z0-9-]{1,64}", "Use lowercase letters, digits, and hyphens.", false, request_id), target_id: "${id}" }
     }
     if dry_run {
         return ModelReply { status: 200u16, body: "{\"dry_run\":true,\"action\":\"update_project\",\"id\":${id}}", target_id: "${id}" }
     }
     let now = unix_now_s()
     let rs = db.returning_params(
-        "UPDATE projects SET name = ?, description = ?, updated_at = ? WHERE id = ? AND tenant_id = ? RETURNING id, name, slug, description, created_at, updated_at",
-        [.Text(std.bytes.of_str(name)), .Text(std.bytes.of_str(desc)), .Int(now), .Int(id), .Text(std.bytes.of_str(tenant_id))],
+        "UPDATE projects SET name = ?, slug = ?, description = ?, updated_at = ? WHERE id = ? AND tenant_id = ? RETURNING id, name, slug, description, created_at, updated_at",
+        [.Text(std.bytes.of_str(name)), .Text(std.bytes.of_str(slug)), .Text(std.bytes.of_str(desc)), .Int(now), .Int(id), .Text(std.bytes.of_str(tenant_id))],
     ) catch {
+        bsqlite.Error.Constraint => return ModelReply { status: 409u16, body: error_envelope("conflict", "project slug '${slug}' already exists", "Pick a unique slug.", false, request_id), target_id: "${id}" },
         _ => return ModelReply { status: 500u16, body: error_envelope("db_error", "update failed", "Retry.", true, request_id), target_id: "${id}" },
     }
     if rs.get(0u64) is .Some(row) {

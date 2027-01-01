@@ -1,7 +1,7 @@
 /// SQLite (bsqlite) database lifecycle, ORM-driven migrations, audit log, idempotency store, and TTL pruning.
 namespace transfusion
 
-pub const SCHEMA_VERSION: i64 = 6i64
+pub const SCHEMA_VERSION: i64 = 7i64
 
 pub fn open_db(path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Random } fails { bsqlite.Error } {
     let key = std.crypto.SipKey.random() catch { _ => fail bsqlite.Error.UnseededRandom }
@@ -58,7 +58,10 @@ fn is_allowed_table(table: str) -> bool {
     match table {
         "items" | "projects" | "transfusion_users" | "transfusion_sessions" | "transfusion_jobs"
         | "transfusion_audit" | "transfusion_idempotency" | "transfusion_revoked_jtis"
-        | "transfusion_api_keys" | "transfusion_outbox" | "transfusion_webhooks" | "transfusion_approvals" => true,
+        | "transfusion_api_keys" | "transfusion_outbox" | "transfusion_webhooks" | "transfusion_approvals"
+        | "transfusion_groups" | "transfusion_group_permissions" | "transfusion_user_groups"
+        | "transfusion_user_permissions" | "transfusion_app_migrations" | "transfusion_admin_log"
+        | "transfusion_model_snapshots" => true,
         _ => false,
     }
 }
@@ -184,6 +187,16 @@ pub fn migrate(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs, std.sys.Cloc
             )?
             applied += 1i64
         }
+        if ver < 7i64 {
+            let _ = tx.exec(
+                "CREATE TABLE IF NOT EXISTS transfusion_groups (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE NOT NULL, created_at INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS transfusion_group_permissions (id INTEGER PRIMARY KEY AUTOINCREMENT, group_id INTEGER NOT NULL REFERENCES transfusion_groups(id) ON DELETE CASCADE, codename TEXT NOT NULL, UNIQUE(group_id, codename)); CREATE TABLE IF NOT EXISTS transfusion_user_groups (user_id INTEGER NOT NULL REFERENCES transfusion_users(id) ON DELETE CASCADE, group_id INTEGER NOT NULL REFERENCES transfusion_groups(id) ON DELETE CASCADE, PRIMARY KEY (user_id, group_id)); CREATE TABLE IF NOT EXISTS transfusion_user_permissions (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL REFERENCES transfusion_users(id) ON DELETE CASCADE, codename TEXT NOT NULL, UNIQUE(user_id, codename)); CREATE TABLE IF NOT EXISTS transfusion_app_migrations (id INTEGER PRIMARY KEY AUTOINCREMENT, app_label TEXT NOT NULL, name TEXT NOT NULL, checksum TEXT NOT NULL DEFAULT '', applied_at INTEGER NOT NULL, UNIQUE(app_label, name)); CREATE TABLE IF NOT EXISTS transfusion_admin_log (id INTEGER PRIMARY KEY AUTOINCREMENT, actor TEXT NOT NULL, app_label TEXT NOT NULL, model_name TEXT NOT NULL, object_id TEXT NOT NULL, object_repr TEXT NOT NULL DEFAULT '', action_flag TEXT NOT NULL, change_message TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS idx_admin_log_obj ON transfusion_admin_log(app_label, model_name, object_id, id DESC); CREATE TABLE IF NOT EXISTS transfusion_model_snapshots (app_label TEXT NOT NULL, model_name TEXT NOT NULL, table_name TEXT NOT NULL, fields_spec TEXT NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY (app_label, model_name));"
+            )?
+            let _ = tx.exec_params(
+                "INSERT INTO transfusion_migrations (version, name, applied_at) VALUES (?, ?, ?)",
+                [.Int(7i64), .Text(std.bytes.of_str("007_django_auth_and_app_migrations")), .Int(now)],
+            )?
+            applied += 1i64
+        }
         applied
     }?
 }
@@ -198,6 +211,11 @@ pub fn rollback_migration(mut db: bsqlite.Database, target_version: i64) -> i64 
         let cur = current_schema_version(mut tx)?
         if target_version >= cur { return 0i64 }
         let rolled: i64 = 0i64
+        if cur >= 7i64 && target_version < 7i64 {
+            let _ = tx.exec("DROP INDEX IF EXISTS idx_admin_log_obj; DROP TABLE IF EXISTS transfusion_model_snapshots; DROP TABLE IF EXISTS transfusion_admin_log; DROP TABLE IF EXISTS transfusion_app_migrations; DROP TABLE IF EXISTS transfusion_user_permissions; DROP TABLE IF EXISTS transfusion_user_groups; DROP TABLE IF EXISTS transfusion_group_permissions; DROP TABLE IF EXISTS transfusion_groups;")?
+            let _ = tx.exec("DELETE FROM transfusion_migrations WHERE version = 7")?
+            rolled += 1i64
+        }
         if cur >= 6i64 && target_version < 6i64 {
             let _ = tx.exec(
                 "PRAGMA defer_foreign_keys = ON; CREATE TABLE _item_proj_map (item_id INTEGER PRIMARY KEY, project_id INTEGER); INSERT INTO _item_proj_map (item_id, project_id) SELECT id, project_id FROM items WHERE project_id IS NOT NULL; CREATE TABLE projects_v5 (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, slug TEXT UNIQUE NOT NULL, description TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, tenant_id TEXT NOT NULL DEFAULT 'default'); INSERT INTO projects_v5 (id, name, slug, description, created_at, updated_at, tenant_id) SELECT id, name, slug, description, created_at, updated_at, tenant_id FROM projects; DROP TABLE projects; ALTER TABLE projects_v5 RENAME TO projects; CREATE INDEX IF NOT EXISTS idx_projects_slug ON projects(slug); CREATE INDEX IF NOT EXISTS idx_projects_tenant ON projects(tenant_id); UPDATE items SET project_id = (SELECT project_id FROM _item_proj_map WHERE item_id = items.id) WHERE id IN (SELECT item_id FROM _item_proj_map); DROP TABLE _item_proj_map;"
@@ -267,6 +285,32 @@ pub fn record_audit(
             .Int(now),
         ],
     )?
+}
+
+pub fn record_admin_log(
+    mut db: bsqlite.Database,
+    actor: str,
+    app_label: str,
+    model_name: str,
+    object_id: str,
+    object_repr: str,
+    action_flag: str,
+    change_message: str,
+) needs { std.sys.Fs, std.sys.Clock } {
+    let now = unix_now_s()
+    let _ = try db.exec_params(
+        "INSERT INTO transfusion_admin_log (actor, app_label, model_name, object_id, object_repr, action_flag, change_message, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            .Text(std.bytes.of_str(actor)),
+            .Text(std.bytes.of_str(app_label)),
+            .Text(std.bytes.of_str(model_name)),
+            .Text(std.bytes.of_str(object_id)),
+            .Text(std.bytes.of_str(object_repr)),
+            .Text(std.bytes.of_str(action_flag)),
+            .Text(std.bytes.of_str(change_message)),
+            .Int(now),
+        ],
+    )
 }
 
 pub struct CachedReply {

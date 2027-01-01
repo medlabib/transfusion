@@ -1,4 +1,5 @@
-/// Server-rendered Django-style Admin UI with blood-themed dark palette, pkg/html escaping, and CSRF-protected forms.
+/// Server-rendered Django-style Admin UI with blood-themed dark palette, dynamic ModelAdmin views,
+/// pkg/html escaping, accessible Modern Web Guidance forms/tables, zero inline JS, and CSRF protection.
 namespace transfusion
 
 fn admin_css() -> str {
@@ -9,51 +10,73 @@ fn admin_css() -> str {
     out.push_str("a{color:var(--rose);text-decoration:none}a:hover{text-decoration:underline}")
     out.push_str(":focus-visible{outline:2px solid var(--focus);outline-offset:2px}")
     out.push_str(".skip-link{position:absolute;inset-block-start:-100px;inset-inline-start:12px;background:var(--crimson);color:#fff;padding:8px 14px;border-radius:6px;z-index:100;font-weight:600}.skip-link:focus{inset-block-start:12px}")
-    out.push_str(".shell{display:grid;grid-template-columns:236px minmax(0,1fr);min-height:100dvh}")
-    out.push_str(".sidebar{background:var(--rail);border-inline-end:1px solid var(--border);padding:18px 14px;display:flex;flex-direction:column;gap:18px;position:sticky;inset-block-start:0;max-height:100dvh;overflow-y:auto}")
+    out.push_str(".shell{display:grid;grid-template-columns:244px minmax(0,1fr);min-height:100dvh}")
+    out.push_str(".sidebar{background:var(--rail);border-inline-end:1px solid var(--border);padding:18px 14px;display:flex;flex-direction:column;gap:16px;position:sticky;inset-block-start:0;max-height:100dvh;overflow-y:auto}")
     out.push_str(".brand{display:flex;align-items:center;gap:10px;font-weight:700;font-size:15px;color:#fff;letter-spacing:.2px;padding:4px 6px}.brand svg{flex:none}.brand span{color:var(--rose)}")
-    out.push_str(".nav-group{display:flex;flex-direction:column;gap:2px;margin-bottom:14px}.nav-heading{font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:.08em;color:var(--muted);padding:0 10px 6px;margin:0}")
+    out.push_str(".nav-group{display:flex;flex-direction:column;gap:2px;margin-bottom:12px}.nav-heading{font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:.08em;color:var(--muted);padding:0 10px 6px;margin:0}")
     out.push_str(".nav-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:2px}")
-    out.push_str(".nav-list a{display:flex;align-items:center;padding:8px 10px;border-radius:6px;color:var(--text);font-size:13.5px;border-inline-start:3px solid transparent;text-decoration:none}.nav-list a:hover{background:var(--surface);text-decoration:none}")
+    out.push_str(".nav-list a{display:flex;align-items:center;justify-content:space-between;padding:7px 10px;border-radius:6px;color:var(--text);font-size:13.5px;border-inline-start:3px solid transparent;text-decoration:none}.nav-list a:hover{background:var(--surface);text-decoration:none}")
     out.push_str(".nav-list a[aria-current=\"page\"]{background:var(--surface);border-inline-start-color:var(--crimson);color:#fff;font-weight:600}")
+    out.push_str(".nav-sub{font-size:11px;color:var(--muted);font-family:var(--mono)}")
     out.push_str(".sidebar-foot{margin-top:auto;padding:12px 6px 0;border-top:1px solid var(--border);display:flex;flex-direction:column;gap:8px}.actor-line{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12.5px;color:var(--muted)}")
-    out.push_str(".main{padding:28px 32px;max-width:1240px;width:100%}")
-    out.push_str(".page-head{display:flex;align-items:flex-end;justify-content:space-between;gap:16px;flex-wrap:wrap;margin-bottom:20px;padding-bottom:14px;border-bottom:1px solid var(--border)}")
-    out.push_str("h1{font-size:22px;line-height:1.25;margin:0;font-weight:700;color:#fff}h2{font-size:15px;margin:0 0 12px;font-weight:600;color:#fff}")
+    out.push_str(".main{padding:24px 30px;max-width:1320px;width:100%}")
+    out.push_str(".breadcrumbs{display:flex;flex-wrap:wrap;gap:6px;align-items:center;font-size:12.5px;color:var(--muted);margin-bottom:12px}.breadcrumbs span.sep{opacity:.55}")
+    out.push_str(".page-head{display:flex;align-items:flex-end;justify-content:space-between;gap:16px;flex-wrap:wrap;margin-bottom:18px;padding-bottom:12px;border-bottom:1px solid var(--border)}")
+    out.push_str("h1{font-size:22px;line-height:1.25;margin:0;font-weight:700;color:#fff}h2{font-size:15px;margin:0 0 12px;font-weight:600;color:#fff}h3{font-size:13.5px;margin:0 0 8px;font-weight:600;color:#dce1f4}")
     out.push_str(".sub{font-size:13px;color:var(--muted);margin:4px 0 0}")
-    out.push_str(".grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(175px,1fr));gap:12px;margin-bottom:22px}")
+    out.push_str(".grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(168px,1fr));gap:12px;margin-bottom:20px}")
+    out.push_str(".dash-grid{display:grid;grid-template-columns:minmax(0,2fr) minmax(280px,1fr);gap:18px;margin-bottom:20px;align-items:start}")
     out.push_str(".card{background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:16px}.card.panel{margin-bottom:18px}")
-    out.push_str(".stat-top{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px}.stat{font-size:28px;line-height:1.1;font-weight:700;color:#fff;font-variant-numeric:tabular-nums}.label{font-size:11.5px;color:var(--muted);text-transform:uppercase;letter-spacing:.06em;font-weight:600}")
+    out.push_str(".app-card{margin-bottom:14px}.app-model-row{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 0;border-bottom:1px solid #24222c}.app-model-row:last-child{border-bottom:0;padding-bottom:2px}")
+    out.push_str(".app-model-meta{display:flex;align-items:center;gap:10px;flex-wrap:wrap}.app-model-actions{display:flex;gap:8px;align-items:center}")
+    out.push_str(".stat-top{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px}.stat{font-size:26px;line-height:1.1;font-weight:700;color:#fff;font-variant-numeric:tabular-nums}.label{font-size:11.5px;color:var(--muted);text-transform:uppercase;letter-spacing:.06em;font-weight:600}")
     out.push_str(".stat-link{display:inline-block;margin-top:8px;font-size:12.5px;color:var(--rose)}")
     out.push_str(".form-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px;align-items:end}.field{display:flex;flex-direction:column;gap:4px}.field label{font-size:12px;font-weight:600;color:var(--muted)}")
+    out.push_str(".model-form{display:flex;flex-direction:column;gap:14px;max-width:760px}.form-row{display:flex;flex-direction:column;gap:5px}.form-row label,.radio-group legend{font-size:13px;font-weight:600;color:#dce1f4}")
+    out.push_str(".req-mark{color:var(--rose);font-weight:700}.hint{font-size:12px;color:var(--muted)}.field-err{font-size:12.5px;color:var(--err-fg);font-weight:500}")
+    out.push_str(".form-row.has-error input,.form-row.has-error select,.form-row.has-error textarea,[aria-invalid=\"true\"]{border-color:#d95367;background:#1f1116}")
+    out.push_str("input:user-invalid,select:user-invalid,textarea:user-invalid{border-color:#d95367}")
+    out.push_str(".radio-group{border:1px solid var(--border);border-radius:8px;padding:12px 14px;margin:0}.radio-list{display:flex;flex-wrap:wrap;gap:12px;margin-top:4px}.radio-opt{display:inline-flex;align-items:center;gap:7px;font-weight:500;cursor:pointer;padding:4px 8px;border-radius:6px;background:var(--elev)}.radio-opt input[type=\"radio\"]{width:auto;min-height:auto;margin:0}")
+    out.push_str(".check-row{display:flex;align-items:center;gap:8px}.check-row input[type=\"checkbox\"]{width:auto;min-height:auto;margin:0}.check-cell{width:34px;text-align:center}.check-cell input[type=\"checkbox\"]{width:auto;min-height:auto;margin:0}")
+    out.push_str(".form-actions{display:flex;flex-wrap:wrap;gap:10px;align-items:center;padding-top:6px}")
+    out.push_str(".perm-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px;margin-top:8px}.perm-box{border:1px solid var(--border);border-radius:6px;padding:10px;background:#13151e}.perm-box label{display:flex;align-items:center;gap:8px;font-size:12.5px;font-family:var(--mono);font-weight:400;padding:3px 0}")
     out.push_str(".search-bar{display:flex;gap:10px;flex-wrap:wrap;align-items:end;margin-bottom:14px}.search-bar .field{flex:1;min-width:220px}")
-    out.push_str("input,select{background:#0f1017;border:1px solid #3c333b;color:var(--text);padding:8px 10px;border-radius:6px;font:inherit;font-size:max(14px,1em);min-height:38px;width:100%}input:hover,select:hover{border-color:#5a3b45}")
-    out.push_str("button{background:var(--crimson);color:#fff;border:1px solid transparent;border-radius:6px;padding:8px 14px;font:inherit;font-weight:600;font-size:13px;min-height:38px;cursor:pointer;white-space:nowrap}button:hover{background:var(--crimson-hover)}")
-    out.push_str("button.ghost{background:var(--elev);color:var(--text);border-color:#3a323b}button.ghost:hover{background:#2a2e3e}")
-    out.push_str("button.danger{background:#521c27;color:#fecaca;border-color:#7d2a3a}button.danger:hover{background:#6d2433}")
-    out.push_str("button.small{padding:4px 10px;font-size:12px;min-height:30px}")
+    out.push_str(".changelist-grid{display:grid;grid-template-columns:minmax(0,1fr) 220px;gap:16px;align-items:start}")
+    out.push_str(".filter-rail{background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:14px}.filter-group{margin-bottom:14px}.filter-group:last-child{margin-bottom:0}.filter-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:4px}.filter-list a{display:block;padding:4px 8px;border-radius:5px;color:var(--text);font-size:12.5px}.filter-list a:hover{background:var(--elev);text-decoration:none}.filter-list a.active{background:var(--crimson);color:#fff;font-weight:600}")
+    out.push_str(".bulk-bar{display:flex;flex-wrap:wrap;gap:10px;align-items:center;background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:10px 12px;margin-bottom:12px}.bulk-bar select{width:auto;min-width:190px}")
+    out.push_str(".pagination{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-top:12px;font-size:13px;color:var(--muted)}.page-links{display:flex;gap:8px;align-items:center}")
+    out.push_str("input,select,textarea{background:#0f1017;border:1px solid #3c333b;color:var(--text);padding:8px 10px;border-radius:6px;font:inherit;font-size:max(14px,1em);min-height:38px;width:100%}textarea{min-height:110px;resize:vertical}input:hover,select:hover,textarea:hover{border-color:#5a3b45}")
+    out.push_str("button,.btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;background:var(--crimson);color:#fff;border:1px solid transparent;border-radius:6px;padding:8px 14px;font:inherit;font-weight:600;font-size:13px;min-height:38px;cursor:pointer;white-space:nowrap;text-decoration:none}button:hover,.btn:hover{background:var(--crimson-hover);text-decoration:none}")
+    out.push_str("button.ghost,.btn.ghost{background:var(--elev);color:var(--text);border-color:#3a323b}button.ghost:hover,.btn.ghost:hover{background:#2a2e3e}")
+    out.push_str("button.danger,.btn.danger{background:#521c27;color:#fecaca;border-color:#7d2a3a}button.danger:hover,.btn.danger:hover{background:#6d2433}")
+    out.push_str("button.small,.btn.small{padding:4px 10px;font-size:12px;min-height:30px}")
     out.push_str(".table-wrap{overflow:auto;max-inline-size:100%;max-block-size:min(620px,72dvh);border:1px solid var(--border);border-radius:8px;background:var(--surface);container-type:inline-size}")
     out.push_str("table{width:100%;border-collapse:separate;border-spacing:0}caption{caption-side:top;text-align:left;padding:10px 14px;font-size:12px;color:var(--muted);background:var(--surface);border-bottom:1px solid var(--border);font-weight:600}")
     out.push_str("thead{position:sticky;inset-block-start:0;z-index:1}th,td{padding:10px 12px;border-bottom:1px solid #24222c;text-align:left;vertical-align:top;font-size:13px}")
-    out.push_str("th{background:var(--elev);color:#c2c7dc;font-weight:600;font-size:12px;letter-spacing:.03em;white-space:nowrap}tbody tr:hover td{background:#1d202d}tbody tr:last-child td{border-bottom:0}")
+    out.push_str("th{background:var(--elev);color:#c2c7dc;font-weight:600;font-size:12px;letter-spacing:.03em;white-space:nowrap}th a.sort-link{color:inherit;display:inline-flex;align-items:center;gap:4px}th[aria-sort] a.sort-link{color:#fff}tbody tr:hover td{background:#1d202d}tbody tr:last-child td{border-bottom:0}")
     out.push_str(".empty{color:var(--muted);padding:18px 14px;font-size:13px}")
     out.push_str(".badge{display:inline-block;padding:2px 8px;border-radius:99px;font-size:11px;font-weight:600;background:#2a2d40;color:#dce1f4;white-space:nowrap}")
-    out.push_str(".badge.open,.badge.pending,.badge.processing{background:var(--info-bg);color:var(--info-fg)}")
-    out.push_str(".badge.in_progress{background:var(--warn-bg);color:var(--warn-fg)}")
+    out.push_str(".badge.open,.badge.pending,.badge.processing,.badge.add{background:var(--info-bg);color:var(--info-fg)}")
+    out.push_str(".badge.in_progress,.badge.change{background:var(--warn-bg);color:var(--warn-fg)}")
     out.push_str(".badge.done,.badge.delivered,.badge.sent,.badge.approved,.badge.active,.badge.succeeded{background:var(--ok-bg);color:var(--ok-fg)}")
-    out.push_str(".badge.failed,.badge.dead_letter,.badge.revoked,.badge.expired{background:var(--err-bg);color:var(--err-fg)}")
+    out.push_str(".badge.failed,.badge.dead_letter,.badge.revoked,.badge.expired,.badge.delete{background:var(--err-bg);color:var(--err-fg)}")
     out.push_str(".badge.consumed,.badge.inactive{background:#2a242c;color:#c2b7c4}")
     out.push_str(".err{background:var(--err-bg);border:1px solid #7f2938;color:var(--err-fg);padding:10px 12px;border-radius:6px;margin-bottom:14px;font-size:13px}")
-    out.push_str(".notice{background:var(--ok-bg);border:1px solid #235c43;color:var(--ok-fg);padding:12px 14px;border-radius:6px;margin-bottom:14px;font-size:13px;word-break:break-all}")
+    out.push_str(".notice,.flash-banner{background:var(--ok-bg);border:1px solid #235c43;color:var(--ok-fg);padding:12px 14px;border-radius:6px;margin-bottom:14px;font-size:13px;word-break:break-word}")
     out.push_str(".warn{background:var(--warn-bg);border:1px solid #6e4e18;color:var(--warn-fg);padding:10px 12px;border-radius:6px;margin-bottom:14px;font-size:13px}")
+    out.push_str(".timeline,.action-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:10px}.timeline li,.action-list li{border-inline-start:2px solid var(--border-strong);padding:4px 0 4px 12px;font-size:13px}.action-meta{font-size:12px;color:var(--muted)}")
+    out.push_str(".inline-card{margin-top:20px;background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:16px}")
     out.push_str(".login-wrap{min-height:100dvh;display:flex;align-items:center;justify-content:center;padding:24px}")
     out.push_str(".login-box{width:100%;max-width:400px;background:var(--surface);border:1px solid var(--border-strong);border-radius:10px;padding:28px}")
     out.push_str(".login-box .brand{padding:0;margin-bottom:6px;font-size:17px}.login-box .field{margin-bottom:14px}")
-    out.push_str(".mono{font-family:var(--mono);font-size:12px}.inline{display:inline}.actions{display:flex;gap:6px;flex-wrap:wrap}.wrap-text{max-width:280px;word-break:break-word}")
+    out.push_str(".mono{font-family:var(--mono);font-size:12px}.inline{display:inline}.actions{display:flex;gap:6px;flex-wrap:wrap;align-items:center}.wrap-text{max-width:280px;word-break:break-word}")
     out.push_str(".links-row{display:flex;flex-wrap:wrap;gap:10px;align-items:center;font-size:13px}.pill-link{background:var(--elev);border:1px solid var(--border);padding:5px 10px;border-radius:6px;color:var(--text)}.pill-link:hover{border-color:var(--crimson);text-decoration:none}")
+    out.push_str(".impact-list{margin:10px 0 16px;padding-inline-start:20px}")
+    out.push_str(".sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap;border:0}")
     out.push_str("@container (width < 640px){table,thead,tbody,tr,th,td{display:block}thead{display:none}tbody tr{border-bottom:1px solid var(--border-strong);padding:10px 12px}tbody td{border:0;padding:4px 0}td[data-label]::before{content:attr(data-label) \": \";font-weight:600;color:var(--muted);font-size:12px}}")
-    out.push_str("@media (max-width:860px){.shell{grid-template-columns:1fr}.sidebar{position:static;max-height:none;border-inline-end:0;border-bottom:1px solid var(--border);gap:10px}.nav-group{margin-bottom:6px}.nav-list{flex-direction:row;flex-wrap:wrap}.nav-list a{border-inline-start:0;border-bottom:2px solid transparent;padding:6px 10px}.nav-list a[aria-current=\"page\"]{border-bottom-color:var(--crimson)}.main{padding:20px 16px}.sidebar-foot{padding-top:8px}}")
-    out.push_str("@media (pointer:coarse){input,select,button{min-height:44px;font-size:1rem}}")
+    out.push_str("@media (max-width:980px){.dash-grid,.changelist-grid{grid-template-columns:1fr}}")
+    out.push_str("@media (max-width:860px){.shell{grid-template-columns:1fr}.sidebar{position:static;max-height:none;border-inline-end:0;border-bottom:1px solid var(--border);gap:10px}.nav-group{margin-bottom:6px}.nav-list{flex-direction:row;flex-wrap:wrap}.nav-list a{border-inline-start:0;border-bottom:2px solid transparent;padding:6px 10px}.nav-list a[aria-current=\"page\"]{border-bottom-color:var(--crimson)}.main{padding:18px 14px}.sidebar-foot{padding-top:8px}}")
+    out.push_str("@media (pointer:coarse){input,select,textarea,button,.btn{min-height:44px;font-size:1rem}}")
     out.push_str("@media (forced-colors:active){.nav-list a[aria-current=\"page\"]{outline:2px solid Highlight}}")
     out.to_str() ?? ""
 }
@@ -64,10 +87,24 @@ fn brand_mark_svg() -> str {
 
 fn nav_link(href: str, label: str, active_path: str) -> str {
     let cur = if href == active_path { " aria-current=\"page\"" } else { "" }
-    "<li><a href=\"${href}\"${cur}>${html.escape_text(label)}</a></li>"
+    "<li><a href=\"${html.escape_attr(href)}\"${cur}>${html.escape_text(label)}</a></li>"
 }
 
-fn page_layout_active(title: str, active_path: str, user_name: str, csrf_token: str, content: str) -> str {
+fn nav_link_with_tag(href: str, label: str, tag: str, active_path: str) -> str {
+    let cur = if href == active_path { " aria-current=\"page\"" } else { "" }
+    "<li><a href=\"${html.escape_attr(href)}\"${cur}><span>${html.escape_text(label)}</span><span class=\"nav-sub\">${html.escape_text(tag)}</span></a></li>"
+}
+
+pub fn page_layout_with_registry(
+    reg: AppRegistry,
+    title: str,
+    active_path: str,
+    user_name: str,
+    role: str,
+    csrf_token: str,
+    flash_msg: str,
+    content: str,
+) -> str {
     let t = html.escape_text(title)
     let out = std.bytes.Bytes.new()
     out.push_str("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta name=\"color-scheme\" content=\"dark\"><title>")
@@ -87,22 +124,38 @@ fn page_layout_active(title: str, active_path: str, user_name: str, csrf_token: 
     out.push_str(brand_mark_svg())
     out.push_str("<div><span>Transfusion</span> Admin</div></div>")
     out.push_str("<nav aria-label=\"Admin navigation\">")
-    out.push_str("<div class=\"nav-group\"><p class=\"nav-heading\">Workspace</p><ul class=\"nav-list\">")
+    out.push_str("<div class=\"nav-group\"><p class=\"nav-heading\">Applications</p><ul class=\"nav-list\">")
     out.push_str(nav_link("/admin", "Dashboard", active_path))
-    out.push_str(nav_link("/admin/projects", "Projects", active_path))
-    out.push_str(nav_link("/admin/items", "Items", active_path))
+    let apps = reg.app_labels()
+    for ai: u64 in 0..apps.len() {
+        let app_lbl = apps[ai]
+        let models = reg.models_for_app(app_lbl)
+        for mi: u64 in 0..models.len() {
+            let spec = models[mi]
+            let href = spec.admin_base_url()
+            let tag = if spec.builtin { "" } else { app_lbl.clone() }
+            if tag.is_empty() {
+                out.push_str(nav_link(href, spec.verbose_plural, active_path))
+            } else {
+                out.push_str(nav_link_with_tag(href, spec.verbose_plural, tag, active_path))
+            }
+        }
+    }
     out.push_str("</ul></div>")
-    out.push_str("<div class=\"nav-group\"><p class=\"nav-heading\">Operations</p><ul class=\"nav-list\">")
-    out.push_str(nav_link("/admin/jobs", "Jobs", active_path))
-    out.push_str(nav_link("/admin/outbox", "Outbox", active_path))
-    out.push_str(nav_link("/admin/webhooks", "Webhooks", active_path))
-    out.push_str(nav_link("/admin/approvals", "Approvals", active_path))
-    out.push_str("</ul></div>")
-    out.push_str("<div class=\"nav-group\"><p class=\"nav-heading\">Access</p><ul class=\"nav-list\">")
-    out.push_str(nav_link("/admin/audit", "Audit log", active_path))
-    out.push_str(nav_link("/admin/api-keys", "API keys", active_path))
-    out.push_str(nav_link("/admin/users", "Users", active_path))
-    out.push_str("</ul></div>")
+    if role == "admin" || role.is_empty() {
+        out.push_str("<div class=\"nav-group\"><p class=\"nav-heading\">Auth &amp; Permissions</p><ul class=\"nav-list\">")
+        out.push_str(nav_link("/admin/users", "Users", active_path))
+        out.push_str(nav_link("/admin/groups", "Groups", active_path))
+        out.push_str(nav_link("/admin/api-keys", "API keys", active_path))
+        out.push_str("</ul></div>")
+        out.push_str("<div class=\"nav-group\"><p class=\"nav-heading\">Operations</p><ul class=\"nav-list\">")
+        out.push_str(nav_link("/admin/jobs", "Jobs", active_path))
+        out.push_str(nav_link("/admin/outbox", "Outbox", active_path))
+        out.push_str(nav_link("/admin/webhooks", "Webhooks", active_path))
+        out.push_str(nav_link("/admin/approvals", "Approvals", active_path))
+        out.push_str(nav_link("/admin/audit", "Audit log", active_path))
+        out.push_str("</ul></div>")
+    }
     out.push_str("<div class=\"nav-group\"><p class=\"nav-heading\">Contracts</p><ul class=\"nav-list\">")
     out.push_str("<li><a href=\"/openapi.json\">OpenAPI 3.1</a></li>")
     out.push_str("<li><a href=\"/.well-known/agent.json\">Agent JSON</a></li>")
@@ -117,9 +170,33 @@ fn page_layout_active(title: str, active_path: str, user_name: str, csrf_token: 
     out.push_str(html.escape_attr(csrf_token))
     out.push_str("\"><button type=\"submit\" class=\"ghost small\" style=\"width:100%\">Sign out</button></form></div></aside>")
     out.push_str("<main id=\"main-content\" class=\"main\">")
+    if !flash_msg.is_empty() {
+        out.push_str("<div class=\"flash-banner\" role=\"status\">")
+        out.push_str(html.escape_text(flash_msg))
+        out.push_str("</div>")
+    }
     out.push_str(content)
     out.push_str("</main></div></body></html>")
     out.to_str() ?? ""
+}
+
+fn page_layout_active(title: str, active_path: str, user_name: str, csrf_token: str, content: str) -> str {
+    page_layout_with_registry(default_app_registry(), title, active_path, user_name, "admin", csrf_token, "", content)
+}
+
+fn push_breadcrumbs(mut out: std.bytes.Bytes, crumbs: [(str, str)]) {
+    out.push_str("<nav class=\"breadcrumbs\" aria-label=\"Breadcrumb\">")
+    for i: u64 in 0..crumbs.len() {
+        if i > 0u64 { out.push_str("<span class=\"sep\" aria-hidden=\"true\">/</span>") }
+        let href = crumbs[i].0
+        let lbl = html.escape_text(crumbs[i].1)
+        if href.is_empty() {
+            out.push_str("<span>${lbl}</span>")
+        } else {
+            out.push_str("<a href=\"${html.escape_attr(href)}\">${lbl}</a>")
+        }
+    }
+    out.push_str("</nav>")
 }
 
 fn push_err_banner(mut out: std.bytes.Bytes, err_msg: str) {
@@ -135,7 +212,7 @@ fn push_stat_card(mut out: std.bytes.Bytes, label: str, val: i64, href: str, lin
     out.push_str(html.escape_text(label))
     out.push_str("</span></div><div class=\"stat\">${val}</div>")
     if !href.is_empty() {
-        out.push_str("<a class=\"stat-link\" href=\"${href}\">${html.escape_text(link_label)}</a>")
+        out.push_str("<a class=\"stat-link\" href=\"${html.escape_attr(href)}\">${html.escape_text(link_label)}</a>")
     }
     out.push_str("</div>")
 }
@@ -145,7 +222,7 @@ fn push_stat_card_u64(mut out: std.bytes.Bytes, label: str, val: u64, href: str,
     out.push_str(html.escape_text(label))
     out.push_str("</span></div><div class=\"stat\">${val}</div>")
     if !href.is_empty() {
-        out.push_str("<a class=\"stat-link\" href=\"${href}\">${html.escape_text(link_label)}</a>")
+        out.push_str("<a class=\"stat-link\" href=\"${html.escape_attr(href)}\">${html.escape_text(link_label)}</a>")
     }
     out.push_str("</div>")
 }
@@ -154,6 +231,90 @@ fn push_table_open(mut out: std.bytes.Bytes, region_id: str, caption: str) {
     out.push_str("<div tabindex=\"0\" role=\"region\" aria-labelledby=\"${region_id}\" class=\"table-wrap\"><table><caption id=\"${region_id}\">")
     out.push_str(html.escape_text(caption))
     out.push_str("</caption>")
+}
+
+fn build_query_string(search: str, filters: Map<str, str>, sort: str, page: u64, q_legacy: str) -> str {
+    let out = std.bytes.Bytes.new()
+    if !search.trim().is_empty() {
+        out.push_str(if out.len() == 0u64 { "?" } else { "&" })
+        out.push_str("search=")
+        out.push_str(percent_encode_component(search.trim()))
+    }
+    if !q_legacy.trim().is_empty() {
+        out.push_str(if out.len() == 0u64 { "?" } else { "&" })
+        out.push_str("q=")
+        out.push_str(percent_encode_component(q_legacy.trim()))
+    }
+    let fkeys = filters.keys()
+    for i: u64 in 0..fkeys.len() {
+        let k = fkeys[i]
+        let .Some(v) = filters.lookup(k) else { continue }
+        if v.is_empty() { continue }
+        out.push_str(if out.len() == 0u64 { "?" } else { "&" })
+        out.push_str("filter_")
+        out.push_str(percent_encode_component(k))
+        out.push_str("=")
+        out.push_str(percent_encode_component(v))
+    }
+    if !sort.trim().is_empty() {
+        out.push_str(if out.len() == 0u64 { "?" } else { "&" })
+        out.push_str("sort=")
+        out.push_str(percent_encode_component(sort.trim()))
+    }
+    if page > 1u64 {
+        out.push_str(if out.len() == 0u64 { "?" } else { "&" })
+        out.push_str("page=${page}")
+    }
+    out.to_str() ?? ""
+}
+
+fn distinct_filter_choices(mut db: bsqlite.Database, spec: ModelAdminSpec, col: str, tenant_id: str) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let out = Vec.new<(str, str)>()
+    if spec.find_field_spec(col) is .Some(fs) {
+        if !fs.choices.is_empty() {
+            for i: u64 in 0..fs.choices.len() {
+                out.push((fs.choices[i].clone(), fs.choices[i].clone()))
+            }
+            return move out
+        }
+        if fs.widget is .Checkbox {
+            out.push(("1", "Yes"))
+            out.push(("0", "No"))
+            return move out
+        }
+        if fs.widget is .ForeignKey {
+            let opts = registry_fk_options(mut db, fs.fk_table, fs.fk_display_col, tenant_id, fs.fk_tenant_scoped)
+            for i: u64 in 0..opts.len() {
+                out.push(("${opts[i].0}", opts[i].1.clone()))
+            }
+            if fs.nullable {
+                out.push(("__null__", "(None)"))
+            }
+            return move out
+        }
+    }
+    if !transfusion_orm.is_safe_ident(spec.model.table) || !transfusion_orm.is_safe_ident(col) {
+        return move out
+    }
+    let has_tenant = spec.tenant_scoped && spec.model.has_field("tenant_id") && col != "tenant_id"
+    let rs = if has_tenant {
+        db.query_params(
+            "SELECT DISTINCT ${col} FROM ${spec.model.table} WHERE tenant_id = ? ORDER BY ${col} ASC LIMIT 25",
+            [.Text(std.bytes.of_str(tenant_id))],
+        ) catch { _ => return move out }
+    } else {
+        db.query("SELECT DISTINCT ${col} FROM ${spec.model.table} ORDER BY ${col} ASC LIMIT 25") catch { _ => return move out }
+    }
+    for i: u64 in 0..rs.len() {
+        let .Some(row) = rs.get(i) else { continue }
+        let sval = format_row_cell(row, 0u64)
+        if sval.is_empty() {
+            out.push(("__null__", "(Empty)"))
+        } else {
+            out.push((sval.clone(), sval))
+        }
+    }
+    move out
 }
 
 pub fn render_login_page(csrf_token: str, err_msg: str) -> str {
@@ -167,38 +328,89 @@ pub fn render_login_page(csrf_token: str, err_msg: str) -> str {
     out.push_str("\"><div class=\"field\"><label for=\"login-username\">Username</label><input id=\"login-username\" name=\"username\" required autocomplete=\"username\" autocorrect=\"off\" autocapitalize=\"none\" spellcheck=\"false\" enterkeyhint=\"next\"></div>")
     out.push_str("<div class=\"field\"><label for=\"login-password\">Password</label><input id=\"login-password\" type=\"password\" name=\"password\" required autocomplete=\"current-password\" enterkeyhint=\"done\"></div>")
     out.push_str("<button type=\"submit\" style=\"width:100%\">Sign in</button></form></div>")
-    page_layout_active("Sign in", "/admin/login", "", csrf_token, out.to_str() ?? "")
+    page_layout_with_registry(default_app_registry(), "Sign in", "/admin/login", "", "", csrf_token, "", out.to_str() ?? "")
 }
 
-pub fn render_dashboard(mut db: bsqlite.Database, user_name: str, csrf_token: str, cache_len: u64) -> str needs { std.sys.Fs } {
-    let proj_n = count_table(mut db, "projects")
-    let items_n = count_table(mut db, "items")
-    let jobs_n = count_table(mut db, "transfusion_jobs")
-    let outbox_n = count_table(mut db, "transfusion_outbox")
-    let webhooks_n = count_table(mut db, "transfusion_webhooks")
-    let pending_apr_n = count_where_status(mut db, "transfusion_approvals", "pending")
-    let audit_n = count_table(mut db, "transfusion_audit")
-    let keys_n = count_table(mut db, "transfusion_api_keys")
-    let users_n = count_table(mut db, "transfusion_users")
-    let sess_n = count_table(mut db, "transfusion_sessions")
-    let idem_n = count_table(mut db, "transfusion_idempotency")
+pub fn render_dashboard_with_registry(
+    mut db: bsqlite.Database,
+    reg: AppRegistry,
+    user_name: str,
+    role: str,
+    tenant_id: str,
+    csrf_token: str,
+    flash_msg: str,
+    cache_len: u64,
+    media_enabled: bool,
+) -> str needs { std.sys.Fs } {
     let schema_v = current_schema_version(mut db) catch { _ => 0i64 }
     let out = std.bytes.Bytes.new()
-    out.push_str("<div class=\"page-head\"><div><h1>Dashboard</h1><p class=\"sub\">SQLite schema v${schema_v} · ${html.escape_text(user_name)}</p></div><span class=\"badge done\">Transfusion ${VERSION}</span></div>")
-    out.push_str("<div class=\"grid\">")
-    push_stat_card(mut out, "Projects", proj_n, "/admin/projects", "Manage projects")
-    push_stat_card(mut out, "Items", items_n, "/admin/items", "Manage items")
-    push_stat_card(mut out, "Jobs", jobs_n, "/admin/jobs", "Inspect jobs")
-    push_stat_card(mut out, "Outbox events", outbox_n, "/admin/outbox", "Inspect outbox")
-    push_stat_card(mut out, "Webhooks", webhooks_n, "/admin/webhooks", "Manage webhooks")
-    push_stat_card(mut out, "Pending approvals", pending_apr_n, "/admin/approvals", "Review requests")
-    push_stat_card(mut out, "Audit events", audit_n, "/admin/audit", "View log")
-    push_stat_card(mut out, "API keys", keys_n, "/admin/api-keys", "Manage keys")
-    push_stat_card(mut out, "Users", users_n, "/admin/users", "Manage users")
-    push_stat_card(mut out, "Active sessions", sess_n, "", "")
-    push_stat_card(mut out, "Idempotency keys", idem_n, "", "")
-    push_stat_card_u64(mut out, "Cached queries", cache_len, "", "")
-    out.push_str("</div>")
+    out.push_str("<div class=\"page-head\"><div><h1>Site administration</h1><p class=\"sub\">SQLite schema v${schema_v} · tenant <span class=\"mono\">${html.escape_text(tenant_id)}</span> · ${html.escape_text(user_name)} (${html.escape_text(role)})</p></div><span class=\"badge done\">Transfusion ${VERSION}</span></div>")
+
+    out.push_str("<div class=\"dash-grid\"><div>")
+    out.push_str("<h2>Applications &amp; models</h2>")
+    let apps = reg.app_labels()
+    for ai: u64 in 0..apps.len() {
+        let app_lbl = apps[ai]
+        out.push_str("<section class=\"card app-card\" aria-label=\"${html.escape_attr(app_lbl)} app\"><h3 class=\"mono\">${html.escape_text(app_lbl)}</h3>")
+        let models = reg.models_for_app(app_lbl)
+        for mi: u64 in 0..models.len() {
+            let spec = models[mi]
+            let base = spec.admin_base_url()
+            let cnt = registry_count_rows(mut db, spec, tenant_id)
+            out.push_str("<div class=\"app-model-row\"><div class=\"app-model-meta\"><a href=\"${html.escape_attr(base)}\"><strong>${html.escape_text(spec.verbose_plural)}</strong></a><span class=\"badge\">${cnt}</span></div>")
+            out.push_str("<div class=\"app-model-actions\"><a class=\"btn ghost small\" href=\"${html.escape_attr(base)}\">Manage</a><a class=\"btn small\" href=\"${html.escape_attr(base)}/add\">+ Add</a></div></div>")
+        }
+        out.push_str("</section>")
+    }
+    if role == "admin" {
+        let groups_n = count_table(mut db, "transfusion_groups")
+        let users_n = count_table(mut db, "transfusion_users")
+        let keys_n = count_table(mut db, "transfusion_api_keys")
+        let jobs_n = count_table(mut db, "transfusion_jobs")
+        let outbox_n = count_table(mut db, "transfusion_outbox")
+        let webhooks_n = count_table(mut db, "transfusion_webhooks")
+        let pending_apr_n = count_where_status(mut db, "transfusion_approvals", "pending")
+        let audit_n = count_table(mut db, "transfusion_audit")
+        out.push_str("<div class=\"grid\">")
+        push_stat_card(mut out, "Users", users_n, "/admin/users", "Manage users")
+        push_stat_card(mut out, "Groups", groups_n, "/admin/groups", "Manage groups")
+        push_stat_card(mut out, "API keys", keys_n, "/admin/api-keys", "Manage keys")
+        push_stat_card(mut out, "Jobs", jobs_n, "/admin/jobs", "Inspect jobs")
+        push_stat_card(mut out, "Outbox events", outbox_n, "/admin/outbox", "Inspect outbox")
+        push_stat_card(mut out, "Webhooks", webhooks_n, "/admin/webhooks", "Manage webhooks")
+        push_stat_card(mut out, "Pending approvals", pending_apr_n, "/admin/approvals", "Review requests")
+        push_stat_card(mut out, "Audit events", audit_n, "/admin/audit", "View log")
+        push_stat_card_u64(mut out, "Cached queries", cache_len, "", "")
+        out.push_str("</div>")
+    }
+    out.push_str("</div><aside class=\"card\"><h2>Recent actions</h2>")
+    let logs = registry_recent_actions(mut db, 12u64)
+    if logs.is_empty() {
+        out.push_str("<p class=\"empty\">No admin changes logged yet.</p>")
+    } else {
+        out.push_str("<ul class=\"action-list\">")
+        for li: u64 in 0..logs.len() {
+            let e = logs[li]
+            let target_base = if reg.find_model(e.app_label, e.model_name) is .Some(sp) {
+                sp.admin_base_url()
+            } else {
+                "/admin/${e.app_label}/${e.model_name}"
+            }
+            out.push_str("<li><div><span class=\"badge ${html.escape_attr(e.action_flag)}\">${html.escape_text(e.action_flag)}</span> ")
+            if e.action_flag != "delete" && !e.object_id.is_empty() {
+                out.push_str("<a href=\"${html.escape_attr(target_base)}/${html.escape_attr(e.object_id)}/change\">${html.escape_text(e.object_repr)}</a>")
+            } else {
+                out.push_str(html.escape_text(e.object_repr))
+            }
+            out.push_str("</div><div class=\"action-meta\">${html.escape_text(e.actor)} · ${html.escape_text(e.app_label)}.${html.escape_text(e.model_name)} · ${html.escape_text(e.change_message)}</div></li>")
+        }
+        out.push_str("</ul>")
+    }
+    out.push_str("</aside></div>")
+
+    if media_enabled {
+        out.push_str("<div class=\"card panel\"><h2>Upload media file</h2><form method=\"post\" action=\"/admin/upload\" enctype=\"multipart/form-data\" class=\"form-grid\"><input type=\"hidden\" name=\"csrf_token\" value=\"${html.escape_attr(csrf_token)}\"><div class=\"field\"><label for=\"upload-file\">File</label><input id=\"upload-file\" type=\"file\" name=\"file\" required></div><div><button type=\"submit\" class=\"ghost\">Upload file</button></div></form></div>")
+    }
     out.push_str("<div class=\"card panel\"><h2>Protocols and discovery</h2><div class=\"links-row mono\">")
     out.push_str("<a class=\"pill-link\" href=\"/.well-known/agent.json\">/.well-known/agent.json</a>")
     out.push_str("<a class=\"pill-link\" href=\"/openapi.json\">/openapi.json</a>")
@@ -207,111 +419,395 @@ pub fn render_dashboard(mut db: bsqlite.Database, user_name: str, csrf_token: st
     out.push_str("<span class=\"badge\">POST /mcp</span>")
     out.push_str("<span class=\"badge\">POST /graphql</span>")
     out.push_str("</div></div>")
-    page_layout_active("Dashboard", "/admin", user_name, csrf_token, out.to_str() ?? "")
+    page_layout_with_registry(reg, "Dashboard", "/admin", user_name, role, csrf_token, flash_msg, out.to_str() ?? "")
+}
+
+pub fn render_dashboard(mut db: bsqlite.Database, user_name: str, csrf_token: str, cache_len: u64) -> str needs { std.sys.Fs } {
+    render_dashboard_with_registry(mut db, default_app_registry(), user_name, "admin", "default", csrf_token, "", cache_len, false)
+}
+
+pub fn render_model_changelist(
+    mut db: bsqlite.Database,
+    reg: AppRegistry,
+    spec: ModelAdminSpec,
+    user_name: str,
+    role: str,
+    tenant_id: str,
+    csrf_token: str,
+    flash_msg: str,
+    err_msg: str,
+    search: str,
+    filters: Map<str, str>,
+    sort: str,
+    page: u64,
+    legacy_q: str,
+    can_add: bool,
+    can_delete: bool,
+    quick_create_html: str,
+) -> str needs { std.sys.Fs } {
+    let base = spec.admin_base_url()
+    let out = std.bytes.Bytes.new()
+    push_breadcrumbs(mut out, [("/admin", "Home"), ("", spec.app_label.clone()), ("", spec.verbose_plural.clone())])
+    out.push_str("<div class=\"page-head\"><div><h1>${html.escape_text(spec.verbose_plural)}</h1><p class=\"sub\">Model <span class=\"mono\">${html.escape_text(spec.app_label)}.${html.escape_text(spec.model_name)}</span> · table <span class=\"mono\">${html.escape_text(spec.model.table)}</span></p></div>")
+    if can_add {
+        out.push_str("<a class=\"btn\" href=\"${html.escape_attr(base)}/add\">+ Add ${html.escape_text(spec.verbose_name)}</a>")
+    }
+    out.push_str("</div>")
+    push_err_banner(mut out, err_msg)
+    if !quick_create_html.is_empty() {
+        out.push_str(quick_create_html)
+    }
+
+    // Search form (modern <search> landmark, GET preserves filters and sort).
+    out.push_str("<search><form method=\"get\" action=\"${html.escape_attr(base)}\" class=\"search-bar\">")
+    out.push_str("<div class=\"field\"><label for=\"cl-search\">Search ${html.escape_text(spec.verbose_plural)}</label><input id=\"cl-search\" type=\"search\" name=\"search\" placeholder=\"Search...\" value=\"${html.escape_attr(search)}\"></div>")
+    if spec.app_label == "workspace" && spec.model_name == "items" {
+        out.push_str("<div class=\"field\"><label for=\"cl-q\">query_spec filter</label><input id=\"cl-q\" type=\"search\" name=\"q\" placeholder=\"status__eq=open&amp;sort=-priority\" value=\"${html.escape_attr(legacy_q)}\" autocorrect=\"off\" autocapitalize=\"none\" spellcheck=\"false\"></div>")
+    }
+    let fkeys = filters.keys()
+    for fi: u64 in 0..fkeys.len() {
+        let fk = fkeys[fi]
+        let .Some(fv) = filters.lookup(fk) else { continue }
+        if !fv.is_empty() {
+            out.push_str("<input type=\"hidden\" name=\"filter_${html.escape_attr(fk)}\" value=\"${html.escape_attr(fv)}\">")
+        }
+    }
+    if !sort.is_empty() {
+        out.push_str("<input type=\"hidden\" name=\"sort\" value=\"${html.escape_attr(sort)}\">")
+    }
+    out.push_str("<div><button type=\"submit\" class=\"ghost\">Search</button></div>")
+    if !search.is_empty() || !legacy_q.is_empty() || !fkeys.is_empty() || !sort.is_empty() {
+        out.push_str("<div><a class=\"btn ghost\" href=\"${html.escape_attr(base)}\">Clear</a></div>")
+    }
+    out.push_str("</form></search>")
+
+    let list_res = match registry_list_rows(mut db, spec, tenant_id, search, filters, sort, page, ADMIN_PAGE_SIZE, legacy_q) {
+        .Ok(r) => move r,
+        .Err(em) => {
+            out.push_str("<div class=\"err\" role=\"alert\">${html.escape_text(em)}</div>")
+            return page_layout_with_registry(reg, spec.verbose_plural, base, user_name, role, csrf_token, flash_msg, out.to_str() ?? "")
+        },
+    }
+
+    let has_filter_rail = !spec.list_filter.is_empty()
+    if has_filter_rail {
+        out.push_str("<div class=\"changelist-grid\"><div>")
+    }
+
+    // Separate bulk action form (checkboxes bind via form="bulk-action-form" so zero nested <form> tags).
+    if can_delete {
+        out.push_str("<form id=\"bulk-action-form\" method=\"post\" action=\"${html.escape_attr(base)}/action\" class=\"bulk-bar\">")
+        out.push_str("<input type=\"hidden\" name=\"csrf_token\" value=\"${html.escape_attr(csrf_token)}\">")
+        out.push_str("<label for=\"bulk-act\" class=\"label\">Action</label><select id=\"bulk-act\" name=\"action\"><option value=\"\">Choose action...</option><option value=\"delete_selected\">Delete selected ${html.escape_text(spec.verbose_plural)}</option></select>")
+        out.push_str("<button type=\"submit\" class=\"ghost small\">Go</button></form>")
+    }
+
+    push_table_open(mut out, "cl-tbl-cap", "${spec.verbose_plural} (${list_res.total} total)")
+    out.push_str("<thead><tr>")
+    if can_delete {
+        out.push_str("<th scope=\"col\" class=\"check-cell\"><span class=\"sr-only\">Select</span></th>")
+    }
+    let sort_desc = sort.starts_with("-")
+    let sort_col = if sort_desc { sort[1u64..sort.len()].clone() } else { sort.clone() }
+    let list_cols = Vec.new<AdminFieldSpec>()
+    for fi: u64 in 0..spec.field_specs.len() {
+        let fs = spec.field_specs[fi]
+        if !fs.show_in_list { continue }
+        list_cols.push(fs.clone())
+        let is_sorted = !sort_col.is_empty() && sort_col == fs.name
+        let aria_sort = if is_sorted {
+            if sort_desc { " aria-sort=\"descending\"" } else { " aria-sort=\"ascending\"" }
+        } else {
+            ""
+        }
+        out.push_str("<th scope=\"col\"${aria_sort}>")
+        if spec.is_sortable(fs.name) {
+            let next_sort = if is_sorted && !sort_desc { "-${fs.name}" } else { fs.name.clone() }
+            let qs = build_query_string(search, filters, next_sort, 1u64, legacy_q)
+            let arrow = if is_sorted { if sort_desc { " ↓" } else { " ↑" } } else { "" }
+            out.push_str("<a class=\"sort-link\" href=\"${html.escape_attr(base)}${html.escape_attr(qs)}\">${html.escape_text(fs.label)}${arrow}</a>")
+        } else {
+            out.push_str(html.escape_text(fs.label))
+        }
+        out.push_str("</th>")
+    }
+    out.push_str("<th scope=\"col\">Actions</th></tr></thead><tbody>")
+
+    if list_res.rows.is_empty() {
+        let span = list_cols.len() + 1u64 + (if can_delete { 1u64 } else { 0u64 })
+        out.push_str("<tr><td colspan=\"${span}\" class=\"empty\">No matching ${html.escape_text(spec.verbose_plural)}.</td></tr>")
+    }
+    for ri: u64 in 0..list_res.rows.len() {
+        let row = list_res.rows[ri]
+        out.push_str("<tr>")
+        if can_delete {
+            out.push_str("<td data-label=\"Select\" class=\"check-cell\"><input type=\"checkbox\" form=\"bulk-action-form\" name=\"selected_ids\" value=\"${row.id}\" aria-label=\"Select ${html.escape_attr(spec.verbose_name)} ${row.id}\"></td>")
+        }
+        for ci: u64 in 0..list_cols.len() {
+            let fs = list_cols[ci]
+            let raw = row.cells.lookup(fs.name) ?? ""
+            out.push_str("<td data-label=\"${html.escape_attr(fs.label)}\"")
+            if fs.name == "id" || fs.widget is .Number || fs.widget is .Float || fs.widget is .Slug || fs.name == "tenant_id" {
+                out.push_str(" class=\"mono\"")
+            } else if fs.widget is .Textarea {
+                out.push_str(" class=\"wrap-text\"")
+            }
+            out.push_str(">")
+            if fs.name == spec.primary_display_col {
+                let disp = if raw.is_empty() { "${spec.verbose_name} #${row.id}" } else { raw }
+                out.push_str("<a href=\"${html.escape_attr(base)}/${row.id}/change\"><strong>${html.escape_text(disp)}</strong></a>")
+            } else if fs.widget is .ForeignKey {
+                if raw.is_empty() {
+                    out.push_str("-")
+                } else {
+                    let lbl = row.fk_labels.lookup(fs.name) ?? "#${raw}"
+                    if !fs.fk_admin_slug.is_empty() {
+                        out.push_str("<a href=\"${html.escape_attr(fs.fk_admin_slug)}/${html.escape_attr(raw)}/change\">${html.escape_text(lbl)}</a>")
+                    } else {
+                        out.push_str(html.escape_text(lbl))
+                    }
+                }
+            } else if fs.widget is .Select || fs.name == "status" {
+                out.push_str("<span class=\"badge ${html.escape_attr(raw)}\">${html.escape_text(raw)}</span>")
+            } else if fs.widget is .Checkbox {
+                let is_on = raw == "1" || raw == "true"
+                out.push_str("<span class=\"badge ${if is_on { "active" } else { "inactive" }}\">${if is_on { "yes" } else { "no" }}</span>")
+            } else {
+                out.push_str(html.escape_text(raw))
+            }
+            out.push_str("</td>")
+        }
+        out.push_str("<td data-label=\"Actions\"><div class=\"actions\">")
+        out.push_str("<a class=\"btn ghost small\" href=\"${html.escape_attr(base)}/${row.id}/change\">Edit</a>")
+        if spec.app_label == "workspace" && spec.model_name == "items" {
+            let st = row.cells.lookup("status") ?? "open"
+            let next_st = if st == "done" { "open" } else { "done" }
+            out.push_str("<form method=\"post\" action=\"/admin/items/${row.id}/status\" class=\"inline\"><input type=\"hidden\" name=\"csrf_token\" value=\"${html.escape_attr(csrf_token)}\"><input type=\"hidden\" name=\"status\" value=\"${next_st}\"><button type=\"submit\" class=\"ghost small\">${if st == "done" { "Reopen" } else { "Mark done" }}</button></form>")
+        }
+        if can_delete {
+            out.push_str("<a class=\"btn danger small\" href=\"${html.escape_attr(base)}/${row.id}/delete\">Delete</a>")
+        }
+        out.push_str("</div></td></tr>")
+    }
+    out.push_str("</tbody></table></div>")
+
+    let total_pages = if list_res.total <= 0i64 { 1u64 } else { ((list_res.total.to_u64() + list_res.page_size - 1u64) / list_res.page_size) }
+    out.push_str("<div class=\"pagination\"><span>Page ${list_res.page} of ${total_pages} (${list_res.total} records)</span><div class=\"page-links\">")
+    if list_res.page > 1u64 {
+        let pqs = build_query_string(search, filters, sort, list_res.page - 1u64, legacy_q)
+        out.push_str("<a class=\"btn ghost small\" href=\"${html.escape_attr(base)}${html.escape_attr(pqs)}\">Previous</a>")
+    }
+    if list_res.page < total_pages {
+        let nqs = build_query_string(search, filters, sort, list_res.page + 1u64, legacy_q)
+        out.push_str("<a class=\"btn ghost small\" href=\"${html.escape_attr(base)}${html.escape_attr(nqs)}\">Next</a>")
+    }
+    out.push_str("</div></div>")
+
+    if has_filter_rail {
+        out.push_str("</div><aside class=\"filter-rail\" aria-label=\"Filters\"><h2>Filter</h2>")
+        for fi: u64 in 0..spec.list_filter.len() {
+            let fcol = spec.list_filter[fi]
+            let lbl = if spec.find_field_spec(fcol) is .Some(fs) { fs.label } else { fcol.clone() }
+            let cur = filters.lookup(fcol) ?? ""
+            out.push_str("<div class=\"filter-group\"><h3>By ${html.escape_text(lbl)}</h3><ul class=\"filter-list\">")
+            let cleared = Map.new<str, str>()
+            let ex_keys = filters.keys()
+            for ki: u64 in 0..ex_keys.len() {
+                if ex_keys[ki] != fcol {
+                    if filters.lookup(ex_keys[ki]) is .Some(ev) {
+                        cleared.insert(ex_keys[ki].clone(), move ev)
+                    }
+                }
+            }
+            let all_qs = build_query_string(search, cleared, sort, 1u64, legacy_q)
+            out.push_str("<li><a class=\"${if cur.is_empty() { "active" } else { "" }}\" href=\"${html.escape_attr(base)}${html.escape_attr(all_qs)}\">All</a></li>")
+            let choices = distinct_filter_choices(mut db, spec, fcol, tenant_id)
+            for ci: u64 in 0..choices.len() {
+                let cval = choices[ci].0
+                let clbl = choices[ci].1
+                let next_f = Map.new<str, str>()
+                for ki: u64 in 0..ex_keys.len() {
+                    if ex_keys[ki] != fcol {
+                        if filters.lookup(ex_keys[ki]) is .Some(ev) {
+                            next_f.insert(ex_keys[ki].clone(), move ev)
+                        }
+                    }
+                }
+                next_f.insert(fcol.clone(), cval.clone())
+                let fqs = build_query_string(search, next_f, sort, 1u64, legacy_q)
+                out.push_str("<li><a class=\"${if cur == cval { "active" } else { "" }}\" href=\"${html.escape_attr(base)}${html.escape_attr(fqs)}\">${html.escape_text(clbl)}</a></li>")
+            }
+            out.push_str("</ul></div>")
+        }
+        out.push_str("</aside></div>")
+    }
+    page_layout_with_registry(reg, spec.verbose_plural, base, user_name, role, csrf_token, flash_msg, out.to_str() ?? "")
+}
+
+pub fn render_model_add_page(
+    mut db: bsqlite.Database,
+    reg: AppRegistry,
+    spec: ModelAdminSpec,
+    user_name: str,
+    role: str,
+    tenant_id: str,
+    csrf_token: str,
+    flash_msg: str,
+    form_state: FormState,
+) -> str needs { std.sys.Fs } {
+    let base = spec.admin_base_url()
+    let out = std.bytes.Bytes.new()
+    push_breadcrumbs(mut out, [("/admin", "Home"), ("", spec.app_label.clone()), (base.clone(), spec.verbose_plural.clone()), ("", "Add ${spec.verbose_name}")])
+    out.push_str("<div class=\"page-head\"><div><h1>Add ${html.escape_text(spec.verbose_name)}</h1></div></div>")
+    out.push_str("<div class=\"card panel\">")
+    out.push_str(render_model_form_html(mut db, spec, "add-model-form", "${base}/add", csrf_token, form_state, tenant_id, "Save ${spec.verbose_name}", base))
+    out.push_str("</div>")
+    page_layout_with_registry(reg, "Add ${spec.verbose_name}", base, user_name, role, csrf_token, flash_msg, out.to_str() ?? "")
+}
+
+pub fn render_model_change_page(
+    mut db: bsqlite.Database,
+    reg: AppRegistry,
+    spec: ModelAdminSpec,
+    id: i64,
+    user_name: str,
+    role: str,
+    tenant_id: str,
+    csrf_token: str,
+    flash_msg: str,
+    form_state: FormState,
+    can_delete: bool,
+) -> str needs { std.sys.Fs } {
+    let base = spec.admin_base_url()
+    let title_val = registry_row_repr(spec, form_state.values)
+    let out = std.bytes.Bytes.new()
+    push_breadcrumbs(mut out, [("/admin", "Home"), ("", spec.app_label.clone()), (base.clone(), spec.verbose_plural.clone()), ("", title_val.clone())])
+    out.push_str("<div class=\"page-head\"><div><h1>Edit ${html.escape_text(spec.verbose_name)}</h1><p class=\"sub mono\">${html.escape_text(spec.app_label)}.${html.escape_text(spec.model_name)} #${id}</p></div><div class=\"actions\">")
+    out.push_str("<a class=\"btn ghost small\" href=\"${html.escape_attr(base)}/${id}/history\">History</a>")
+    if can_delete {
+        out.push_str("<a class=\"btn danger small\" href=\"${html.escape_attr(base)}/${id}/delete\">Delete</a>")
+    }
+    out.push_str("</div></div>")
+    out.push_str("<div class=\"card panel\">")
+    out.push_str(render_model_form_html(mut db, spec, "change-model-form", "${base}/${id}/change", csrf_token, form_state, tenant_id, "Save changes", base))
+    out.push_str("</div>")
+
+    for ii: u64 in 0..spec.inlines.len() {
+        let inl = spec.inlines[ii]
+        let .Some(child_spec) = reg.find_model(inl.child_app, inl.child_model) else { continue }
+        let child_base = child_spec.admin_base_url()
+        let f_map = Map.new<str, str>()
+        f_map.insert(inl.fk_col.clone(), "${id}")
+        let child_rows = registry_list_rows(mut db, child_spec, tenant_id, "", f_map, "id", 1u64, 50u64, "")
+        out.push_str("<section class=\"inline-card\"><h2>${html.escape_text(inl.title)}</h2>")
+        if child_rows is .Ok(cres) {
+            if cres.rows.is_empty() {
+                out.push_str("<p class=\"empty\">No related ${html.escape_text(child_spec.verbose_plural)} yet.</p>")
+            } else {
+                push_table_open(mut out, "inl-${ii}-cap", "${inl.title} (${cres.total})")
+                out.push_str("<thead><tr><th scope=\"col\">ID</th><th scope=\"col\">${html.escape_text(child_spec.primary_display_col)}</th><th scope=\"col\">Status</th><th scope=\"col\">Actions</th></tr></thead><tbody>")
+                for ci: u64 in 0..cres.rows.len() {
+                    let crow = cres.rows[ci]
+                    let cdisp = registry_row_repr(child_spec, crow.cells)
+                    let cst = crow.cells.lookup("status") ?? ""
+                    out.push_str("<tr><td data-label=\"ID\" class=\"mono\">${crow.id}</td><td data-label=\"Name\"><a href=\"${html.escape_attr(child_base)}/${crow.id}/change\">${html.escape_text(cdisp)}</a></td><td data-label=\"Status\">")
+                    if !cst.is_empty() {
+                        out.push_str("<span class=\"badge ${html.escape_attr(cst)}\">${html.escape_text(cst)}</span>")
+                    } else {
+                        out.push_str("-")
+                    }
+                    out.push_str("</td><td data-label=\"Actions\"><a class=\"btn ghost small\" href=\"${html.escape_attr(child_base)}/${crow.id}/change\">Edit</a></td></tr>")
+                }
+                out.push_str("</tbody></table></div>")
+            }
+        }
+        // Quick inline add form for child records bound to this parent FK.
+        if inl.child_app == "workspace" && inl.child_model == "items" {
+            out.push_str("<h3 style=\"margin-top:16px\">Add related item</h3><form method=\"post\" action=\"${html.escape_attr(base)}/${id}/inlines/items/add\" class=\"form-grid\">")
+            out.push_str("<input type=\"hidden\" name=\"csrf_token\" value=\"${html.escape_attr(csrf_token)}\">")
+            out.push_str("<div class=\"field\"><label for=\"inl-title-${ii}\">Title</label><input id=\"inl-title-${ii}\" name=\"title\" required></div>")
+            out.push_str("<div class=\"field\"><label for=\"inl-status-${ii}\">Status</label><select id=\"inl-status-${ii}\" name=\"status\"><option value=\"open\">open</option><option value=\"in_progress\">in_progress</option><option value=\"done\">done</option></select></div>")
+            out.push_str("<div class=\"field\"><label for=\"inl-prio-${ii}\">Priority</label><input id=\"inl-prio-${ii}\" name=\"priority\" type=\"number\" min=\"1\" max=\"5\" value=\"3\"></div>")
+            out.push_str("<div><button type=\"submit\" class=\"small\">Add item</button></div></form>")
+        }
+        out.push_str("</section>")
+    }
+    page_layout_with_registry(reg, "Edit ${spec.verbose_name}", base, user_name, role, csrf_token, flash_msg, out.to_str() ?? "")
+}
+
+pub fn render_model_delete_confirm_page(
+    reg: AppRegistry,
+    spec: ModelAdminSpec,
+    id: i64,
+    obj_repr: str,
+    impacts: [DeleteImpactRow],
+    user_name: str,
+    role: str,
+    csrf_token: str,
+) -> str {
+    let base = spec.admin_base_url()
+    let out = std.bytes.Bytes.new()
+    push_breadcrumbs(mut out, [("/admin", "Home"), ("", spec.app_label.clone()), (base.clone(), spec.verbose_plural.clone()), ("${base}/${id}/change", obj_repr.clone()), ("", "Delete")])
+    out.push_str("<div class=\"page-head\"><div><h1>Confirm deletion</h1><p class=\"sub\">Are you sure you want to delete ${html.escape_text(spec.verbose_name)} <strong>${html.escape_text(obj_repr)}</strong> (#${id})?</p></div></div>")
+    out.push_str("<div class=\"card panel\">")
+    if impacts.len() > 0u64 {
+        out.push_str("<div class=\"warn\">Related records affected by deleting this object:</div><ul class=\"impact-list\">")
+        for i: u64 in 0..impacts.len() {
+            let imp = impacts[i]
+            out.push_str("<li>${imp.count} row(s) in <strong>${html.escape_text(imp.model_label)}</strong> via <span class=\"mono\">${html.escape_text(imp.fk_col)}</span></li>")
+        }
+        out.push_str("</ul>")
+    } else {
+        out.push_str("<p class=\"sub\" style=\"margin-bottom:16px\">No related child records reference this object.</p>")
+    }
+    out.push_str("<form method=\"post\" action=\"${html.escape_attr(base)}/${id}/delete\" class=\"form-actions\"><input type=\"hidden\" name=\"csrf_token\" value=\"${html.escape_attr(csrf_token)}\"><button type=\"submit\" class=\"danger\">Yes, delete ${html.escape_text(spec.verbose_name)}</button><a class=\"btn ghost\" href=\"${html.escape_attr(base)}/${id}/change\">Cancel</a></form></div>")
+    page_layout_with_registry(reg, "Delete ${spec.verbose_name}", base, user_name, role, csrf_token, "", out.to_str() ?? "")
+}
+
+pub fn render_model_history_page(
+    reg: AppRegistry,
+    spec: ModelAdminSpec,
+    id: i64,
+    obj_repr: str,
+    entries: [AdminLogEntry],
+    user_name: str,
+    role: str,
+    csrf_token: str,
+) -> str {
+    let base = spec.admin_base_url()
+    let out = std.bytes.Bytes.new()
+    push_breadcrumbs(mut out, [("/admin", "Home"), ("", spec.app_label.clone()), (base.clone(), spec.verbose_plural.clone()), ("${base}/${id}/change", obj_repr.clone()), ("", "History")])
+    out.push_str("<div class=\"page-head\"><div><h1>Change history: ${html.escape_text(obj_repr)}</h1><p class=\"sub mono\">${html.escape_text(spec.app_label)}.${html.escape_text(spec.model_name)} #${id}</p></div><a class=\"btn ghost small\" href=\"${html.escape_attr(base)}/${id}/change\">Back to edit</a></div>")
+    out.push_str("<div class=\"card panel\">")
+    if entries.len() == 0u64 {
+        out.push_str("<p class=\"empty\">No change history recorded for this object.</p>")
+    } else {
+        out.push_str("<ul class=\"timeline\">")
+        for i: u64 in 0..entries.len() {
+            let e = entries[i]
+            out.push_str("<li><div><span class=\"badge ${html.escape_attr(e.action_flag)}\">${html.escape_text(e.action_flag)}</span> <strong>${html.escape_text(e.actor)}</strong>: ${html.escape_text(e.change_message)}</div><div class=\"action-meta mono\">ts=${e.created_at} · ${html.escape_text(e.object_repr)}</div></li>")
+        }
+        out.push_str("</ul>")
+    }
+    out.push_str("</div>")
+    page_layout_with_registry(reg, "History", base, user_name, role, csrf_token, "", out.to_str() ?? "")
 }
 
 pub fn render_projects_page(mut db: bsqlite.Database, user_name: str, csrf_token: str, err_msg: str) -> str needs { std.sys.Fs } {
-    let out = std.bytes.Bytes.new()
-    out.push_str("<div class=\"page-head\"><div><h1>Projects</h1><p class=\"sub\">Tenant-scoped project slugs (unique per tenant_id).</p></div></div>")
-    push_err_banner(mut out, err_msg)
-    out.push_str("<div class=\"card panel\"><h2 id=\"proj-form-h\">Create project</h2><form aria-labelledby=\"proj-form-h\" method=\"post\" action=\"/admin/projects\" class=\"form-grid\"><input type=\"hidden\" name=\"csrf_token\" value=\"")
-    out.push_str(html.escape_attr(csrf_token))
-    out.push_str("\"><div class=\"field\"><label for=\"proj-name\">Name</label><input id=\"proj-name\" name=\"name\" required></div>")
-    out.push_str("<div class=\"field\"><label for=\"proj-slug\">Slug</label><input id=\"proj-slug\" name=\"slug\" required autocorrect=\"off\" autocapitalize=\"none\" spellcheck=\"false\"></div>")
-    out.push_str("<div class=\"field\"><label for=\"proj-desc\">Description</label><input id=\"proj-desc\" name=\"description\"></div>")
-    out.push_str("<div><button type=\"submit\">Create project</button></div></form></div>")
-    push_table_open(mut out, "proj-tbl-cap", "Recent projects (latest 100)")
-    out.push_str("<thead><tr><th>ID</th><th>Name</th><th>Slug</th><th>Tenant</th><th>Description</th><th>Actions</th></tr></thead><tbody>")
-    let rs = db.query("SELECT id, name, slug, tenant_id, description FROM projects ORDER BY id DESC LIMIT 100") catch {
-        _ => return page_layout_active("Projects", "/admin/projects", user_name, csrf_token, "<div class=\"err\" role=\"alert\">Database error.</div>"),
-    }
-    if rs.is_empty() {
-        out.push_str("<tr><td colspan=\"6\" class=\"empty\">No projects yet.</td></tr>")
-    }
-    for i: u64 in 0..rs.len() {
-        let .Some(row) = rs.get(i) else { continue }
-        let id = cell_i64(row, 0u64)
-        out.push_str("<tr><td data-label=\"ID\" class=\"mono\">${id}</td><td data-label=\"Name\">")
-        out.push_str(html.escape_text(cell_str(row, 1u64)))
-        out.push_str("</td><td data-label=\"Slug\" class=\"mono\">")
-        out.push_str(html.escape_text(cell_str(row, 2u64)))
-        out.push_str("</td><td data-label=\"Tenant\" class=\"mono\">")
-        out.push_str(html.escape_text(cell_str(row, 3u64)))
-        out.push_str("</td><td data-label=\"Description\" class=\"wrap-text\">")
-        out.push_str(html.escape_text(cell_str(row, 4u64)))
-        out.push_str("</td><td data-label=\"Actions\"><form method=\"post\" action=\"/admin/projects/${id}/delete\" class=\"inline\"><input type=\"hidden\" name=\"csrf_token\" value=\"")
-        out.push_str(html.escape_attr(csrf_token))
-        out.push_str("\"><button type=\"submit\" class=\"danger small\">Delete</button></form></td></tr>")
-    }
-    out.push_str("</tbody></table></div>")
-    page_layout_active("Projects", "/admin/projects", user_name, csrf_token, out.to_str() ?? "")
+    let reg = default_app_registry()
+    let spec = workspace_projects_admin()
+    let quick = "<div class=\"card panel\"><h2 id=\"proj-form-h\">Quick create project</h2><form aria-labelledby=\"proj-form-h\" method=\"post\" action=\"/admin/projects\" class=\"form-grid\"><input type=\"hidden\" name=\"csrf_token\" value=\"${html.escape_attr(csrf_token)}\"><div class=\"field\"><label for=\"proj-name\">Name</label><input id=\"proj-name\" name=\"name\" required></div><div class=\"field\"><label for=\"proj-slug\">Slug</label><input id=\"proj-slug\" name=\"slug\" required autocorrect=\"off\" autocapitalize=\"none\" spellcheck=\"false\"></div><div class=\"field\"><label for=\"proj-desc\">Description</label><input id=\"proj-desc\" name=\"description\"></div><div><button type=\"submit\">Create project</button></div></form></div>"
+    render_model_changelist(mut db, reg, spec, user_name, "admin", "default", csrf_token, "", err_msg, "", Map.new<str, str>(), "", 1u64, "", true, true, quick)
 }
 
 pub fn render_items_page(mut db: bsqlite.Database, user_name: str, csrf_token: str, raw_query: str, err_msg: str) -> str needs { std.sys.Fs } {
-    let out = std.bytes.Bytes.new()
-    out.push_str("<div class=\"page-head\"><div><h1>Items</h1><p class=\"sub\">Create items or filter using Django-style query_spec expressions.</p></div></div>")
-    push_err_banner(mut out, err_msg)
-    out.push_str("<div class=\"card panel\"><h2 id=\"item-form-h\">Add item</h2><form aria-labelledby=\"item-form-h\" method=\"post\" action=\"/admin/items\" class=\"form-grid\"><input type=\"hidden\" name=\"csrf_token\" value=\"")
-    out.push_str(html.escape_attr(csrf_token))
-    out.push_str("\"><div class=\"field\"><label for=\"item-title\">Title</label><input id=\"item-title\" name=\"title\" required></div>")
-    out.push_str("<div class=\"field\"><label for=\"item-status\">Status</label><select id=\"item-status\" name=\"status\"><option value=\"open\">open</option><option value=\"in_progress\">in_progress</option><option value=\"done\">done</option></select></div>")
-    out.push_str("<div class=\"field\"><label for=\"item-prio\">Priority (1..5)</label><input id=\"item-prio\" name=\"priority\" type=\"number\" min=\"1\" max=\"5\" value=\"3\"></div>")
-    out.push_str("<div class=\"field\"><label for=\"item-proj\">Project ID</label><input id=\"item-proj\" name=\"project_id\" type=\"number\" min=\"1\"></div>")
-    out.push_str("<div class=\"field\"><label for=\"item-notes\">Notes</label><input id=\"item-notes\" name=\"notes\"></div>")
-    out.push_str("<div><button type=\"submit\">Add item</button></div></form></div>")
-    out.push_str("<search><form method=\"get\" action=\"/admin/items\" class=\"search-bar\"><div class=\"field\"><label for=\"item-filter\">Filter query</label><input id=\"item-filter\" type=\"search\" name=\"q\" placeholder=\"status__eq=open&amp;sort=-priority\" value=\"")
-    out.push_str(html.escape_attr(raw_query))
-    out.push_str("\" autocorrect=\"off\" autocapitalize=\"none\" spellcheck=\"false\"></div><div><button type=\"submit\" class=\"ghost\">Apply filter</button></div></form></search>")
-    let spec = ba.query_spec_py_parse_query_spec.parse_spec(raw_query) catch {
-        _ => {
-            out.push_str("<div class=\"err\" role=\"alert\">Invalid filter query.</div>")
-            return page_layout_active("Items", "/admin/items", user_name, csrf_token, out.to_str() ?? "")
-        },
-    }
-    let qs = match QuerySet.for_model(items_model()).apply_spec(spec) {
-        .Ok(q) => move q,
-        .Err(_) => {
-            out.push_str("<div class=\"err\" role=\"alert\">Unknown filter field.</div>")
-            return page_layout_active("Items", "/admin/items", user_name, csrf_token, out.to_str() ?? "")
-        },
-    }
-    let rs = qs.all(mut db, ["id", "title", "status", "priority", "project_id", "notes"]) catch {
-        _ => return page_layout_active("Items", "/admin/items", user_name, csrf_token, "<div class=\"err\" role=\"alert\">Database error.</div>"),
-    }
-    push_table_open(mut out, "items-tbl-cap", "Items")
-    out.push_str("<thead><tr><th>ID</th><th>Title</th><th>Status</th><th>Priority</th><th>Project</th><th>Notes</th><th>Actions</th></tr></thead><tbody>")
-    if rs.is_empty() {
-        out.push_str("<tr><td colspan=\"7\" class=\"empty\">No matching items.</td></tr>")
-    }
-    for i: u64 in 0..rs.len() {
-        let .Some(row) = rs.get(i) else { continue }
-        let id = cell_i64(row, 0u64)
-        let st = cell_str(row, 2u64)
-        out.push_str("<tr><td data-label=\"ID\" class=\"mono\">${id}</td><td data-label=\"Title\">")
-        out.push_str(html.escape_text(cell_str(row, 1u64)))
-        out.push_str("</td><td data-label=\"Status\"><span class=\"badge ")
-        out.push_str(html.escape_attr(st))
-        out.push_str("\">")
-        out.push_str(html.escape_text(st))
-        out.push_str("</span></td><td data-label=\"Priority\" class=\"mono\">${cell_i64(row, 3u64)}</td><td data-label=\"Project\" class=\"mono\">")
-        match cell_opt_i64(row, 4u64) { .Some(pid) => out.push_i64(pid), .None => out.push_str("-") }
-        out.push_str("</td><td data-label=\"Notes\" class=\"wrap-text\">")
-        out.push_str(html.escape_text(cell_str(row, 5u64)))
-        out.push_str("</td><td data-label=\"Actions\"><div class=\"actions\"><form method=\"post\" action=\"/admin/items/${id}/status\" class=\"inline\"><input type=\"hidden\" name=\"csrf_token\" value=\"")
-        out.push_str(html.escape_attr(csrf_token))
-        out.push_str("\"><input type=\"hidden\" name=\"status\" value=\"")
-        out.push_str(if st == "done" { "open" } else { "done" })
-        out.push_str("\"><button type=\"submit\" class=\"ghost small\">")
-        out.push_str(if st == "done" { "Reopen" } else { "Mark done" })
-        out.push_str("</button></form><form method=\"post\" action=\"/admin/items/${id}/delete\" class=\"inline\"><input type=\"hidden\" name=\"csrf_token\" value=\"")
-        out.push_str(html.escape_attr(csrf_token))
-        out.push_str("\"><button type=\"submit\" class=\"danger small\">Delete</button></form></div></td></tr>")
-    }
-    out.push_str("</tbody></table></div>")
-    page_layout_active("Items", "/admin/items", user_name, csrf_token, out.to_str() ?? "")
+    let reg = default_app_registry()
+    let spec = workspace_items_admin()
+    let quick = "<div class=\"card panel\"><h2 id=\"item-form-h\">Quick add item</h2><form aria-labelledby=\"item-form-h\" method=\"post\" action=\"/admin/items\" class=\"form-grid\"><input type=\"hidden\" name=\"csrf_token\" value=\"${html.escape_attr(csrf_token)}\"><div class=\"field\"><label for=\"item-title\">Title</label><input id=\"item-title\" name=\"title\" required></div><div class=\"field\"><label for=\"item-status\">Status</label><select id=\"item-status\" name=\"status\"><option value=\"open\">open</option><option value=\"in_progress\">in_progress</option><option value=\"done\">done</option></select></div><div class=\"field\"><label for=\"item-prio\">Priority (1..5)</label><input id=\"item-prio\" name=\"priority\" type=\"number\" min=\"1\" max=\"5\" value=\"3\"></div><div class=\"field\"><label for=\"item-proj\">Project ID</label><input id=\"item-proj\" name=\"project_id\" type=\"number\" min=\"1\"></div><div class=\"field\"><label for=\"item-notes\">Notes</label><input id=\"item-notes\" name=\"notes\"></div><div><button type=\"submit\">Add item</button></div></form></div>"
+    render_model_changelist(mut db, reg, spec, user_name, "admin", "default", csrf_token, "", err_msg, "", Map.new<str, str>(), "", 1u64, raw_query, true, true, quick)
 }
 
-pub fn render_jobs_page(mut db: bsqlite.Database, user_name: str, csrf_token: str) -> str needs { std.sys.Fs } {
+pub fn render_jobs_page_with_registry(mut db: bsqlite.Database, reg: AppRegistry, user_name: str, csrf_token: str, flash_msg: str) -> str needs { std.sys.Fs } {
     let out = std.bytes.Bytes.new()
     out.push_str("<div class=\"page-head\"><div><h1>Background jobs</h1><p class=\"sub\">Cron and one-shot tasks with stale-lease recovery and dead-letter replay.</p></div><form method=\"post\" action=\"/admin/jobs/run\"><input type=\"hidden\" name=\"csrf_token\" value=\"")
     out.push_str(html.escape_attr(csrf_token))
@@ -319,7 +815,7 @@ pub fn render_jobs_page(mut db: bsqlite.Database, user_name: str, csrf_token: st
     push_table_open(mut out, "jobs-tbl-cap", "Recent jobs (latest 100)")
     out.push_str("<thead><tr><th>ID</th><th>Name</th><th>Cron</th><th>Status</th><th>Attempts</th><th>Last error</th><th>Actions</th></tr></thead><tbody>")
     let rs = db.query("SELECT id, name, cron_expr, status, attempts, max_attempts, last_error FROM transfusion_jobs ORDER BY id DESC LIMIT 100") catch {
-        _ => return page_layout_active("Jobs", "/admin/jobs", user_name, csrf_token, "<div class=\"err\" role=\"alert\">Database error.</div>"),
+        _ => return page_layout_with_registry(reg, "Jobs", "/admin/jobs", user_name, "admin", csrf_token, flash_msg, "<div class=\"err\" role=\"alert\">Database error.</div>"),
     }
     if rs.is_empty() {
         out.push_str("<tr><td colspan=\"7\" class=\"empty\">No jobs queued.</td></tr>")
@@ -349,17 +845,21 @@ pub fn render_jobs_page(mut db: bsqlite.Database, user_name: str, csrf_token: st
         out.push_str("</td></tr>")
     }
     out.push_str("</tbody></table></div>")
-    page_layout_active("Jobs", "/admin/jobs", user_name, csrf_token, out.to_str() ?? "")
+    page_layout_with_registry(reg, "Jobs", "/admin/jobs", user_name, "admin", csrf_token, flash_msg, out.to_str() ?? "")
 }
 
-pub fn render_outbox_page(mut db: bsqlite.Database, user_name: str, csrf_token: str, err_msg: str) -> str needs { std.sys.Fs } {
+pub fn render_jobs_page(mut db: bsqlite.Database, user_name: str, csrf_token: str) -> str needs { std.sys.Fs } {
+    render_jobs_page_with_registry(mut db, default_app_registry(), user_name, csrf_token, "")
+}
+
+pub fn render_outbox_page_with_registry(mut db: bsqlite.Database, reg: AppRegistry, user_name: str, csrf_token: str, flash_msg: str, err_msg: str) -> str needs { std.sys.Fs } {
     let out = std.bytes.Bytes.new()
     out.push_str("<div class=\"page-head\"><div><h1>Transactional outbox</h1><p class=\"sub\">Domain events written atomically with mutations. Run <span class=\"mono\">transfusion webhooks dispatch</span> to deliver.</p></div></div>")
     push_err_banner(mut out, err_msg)
     push_table_open(mut out, "outbox-tbl-cap", "Recent outbox events (latest 100)")
     out.push_str("<thead><tr><th>ID</th><th>Event</th><th>Resource</th><th>Tenant</th><th>Status</th><th>Attempts</th><th>Last error</th><th>Actions</th></tr></thead><tbody>")
     let rs = db.query("SELECT id, event_type, resource, target_id, tenant_id, status, attempts, max_attempts, last_error FROM transfusion_outbox ORDER BY id DESC LIMIT 100") catch {
-        _ => return page_layout_active("Outbox", "/admin/outbox", user_name, csrf_token, "<div class=\"err\" role=\"alert\">Database error.</div>"),
+        _ => return page_layout_with_registry(reg, "Outbox", "/admin/outbox", user_name, "admin", csrf_token, flash_msg, "<div class=\"err\" role=\"alert\">Database error.</div>"),
     }
     if rs.is_empty() {
         out.push_str("<tr><td colspan=\"8\" class=\"empty\">No outbox events recorded.</td></tr>")
@@ -393,14 +893,26 @@ pub fn render_outbox_page(mut db: bsqlite.Database, user_name: str, csrf_token: 
         out.push_str("</td></tr>")
     }
     out.push_str("</tbody></table></div>")
-    page_layout_active("Outbox", "/admin/outbox", user_name, csrf_token, out.to_str() ?? "")
+    page_layout_with_registry(reg, "Outbox", "/admin/outbox", user_name, "admin", csrf_token, flash_msg, out.to_str() ?? "")
 }
 
-pub fn render_webhooks_page(mut db: bsqlite.Database, user_name: str, csrf_token: str, err_msg: str, enc_configured: bool) -> str needs { std.sys.Fs } {
+pub fn render_outbox_page(mut db: bsqlite.Database, user_name: str, csrf_token: str, err_msg: str) -> str needs { std.sys.Fs } {
+    render_outbox_page_with_registry(mut db, default_app_registry(), user_name, csrf_token, "", err_msg)
+}
+
+pub fn render_webhooks_page_with_registry(
+    mut db: bsqlite.Database,
+    reg: AppRegistry,
+    user_name: str,
+    csrf_token: str,
+    flash_msg: str,
+    err_msg: str,
+    enc_configured: bool,
+) -> str needs { std.sys.Fs } {
     let out = std.bytes.Bytes.new()
     out.push_str("<div class=\"page-head\"><div><h1>Webhooks</h1><p class=\"sub\">HTTPS :443 endpoints with SSRF filtering and encrypted HMAC-SHA256 signing secrets.</p></div></div>")
     if !enc_configured {
-        out.push_str("<div class=\"warn\">TRANSFUSION_ENCRYPTION_KEY (64 hex chars) is not set; creating webhooks requires it.</div>")
+        out.push_str("<div class=\"warn\">TRANSFUSION_ENCRYPTION_KEY (64 hex chars) is not set; creating webhooks or rotating secrets requires it.</div>")
     }
     push_err_banner(mut out, err_msg)
     out.push_str("<div class=\"card panel\"><h2 id=\"wh-form-h\">Register webhook</h2><form aria-labelledby=\"wh-form-h\" method=\"post\" action=\"/admin/webhooks\" class=\"form-grid\"><input type=\"hidden\" name=\"csrf_token\" value=\"")
@@ -410,38 +922,72 @@ pub fn render_webhooks_page(mut db: bsqlite.Database, user_name: str, csrf_token
     out.push_str("<div class=\"field\"><label for=\"wh-events\">Events (CSV or *)</label><input id=\"wh-events\" name=\"events\" value=\"*\" autocorrect=\"off\" autocapitalize=\"none\" spellcheck=\"false\"></div>")
     out.push_str("<div><button type=\"submit\">Add webhook</button></div></form></div>")
     push_table_open(mut out, "wh-tbl-cap", "Registered webhooks (secrets hidden)")
-    out.push_str("<thead><tr><th>ID</th><th>URL</th><th>Events</th><th>Active</th></tr></thead><tbody>")
+    out.push_str("<thead><tr><th>ID</th><th>URL</th><th>Events</th><th>Active</th><th>Actions</th></tr></thead><tbody>")
     let rs = db.query("SELECT id, url, events, active FROM transfusion_webhooks ORDER BY id DESC LIMIT 100") catch {
-        _ => return page_layout_active("Webhooks", "/admin/webhooks", user_name, csrf_token, "<div class=\"err\" role=\"alert\">Database error.</div>"),
+        _ => return page_layout_with_registry(reg, "Webhooks", "/admin/webhooks", user_name, "admin", csrf_token, flash_msg, "<div class=\"err\" role=\"alert\">Database error.</div>"),
     }
     if rs.is_empty() {
-        out.push_str("<tr><td colspan=\"4\" class=\"empty\">No webhooks registered.</td></tr>")
+        out.push_str("<tr><td colspan=\"5\" class=\"empty\">No webhooks registered.</td></tr>")
     }
     for i: u64 in 0..rs.len() {
         let .Some(row) = rs.get(i) else { continue }
+        let id = cell_i64(row, 0u64)
         let active = cell_i64(row, 3u64) != 0i64
-        out.push_str("<tr><td data-label=\"ID\" class=\"mono\">${cell_i64(row, 0u64)}</td><td data-label=\"URL\" class=\"mono wrap-text\">")
-        out.push_str(html.escape_text(cell_str(row, 1u64)))
+        out.push_str("<tr><td data-label=\"ID\" class=\"mono\">${id}</td><td data-label=\"URL\" class=\"mono wrap-text\">")
+        out.push_str("<a href=\"/admin/webhooks/${id}/change\">${html.escape_text(cell_str(row, 1u64))}</a>")
         out.push_str("</td><td data-label=\"Events\" class=\"mono\">")
         out.push_str(html.escape_text(cell_str(row, 2u64)))
-        out.push_str("</td><td data-label=\"Active\"><span class=\"badge ")
-        out.push_str(if active { "active" } else { "inactive" })
-        out.push_str("\">")
-        out.push_str(if active { "active" } else { "inactive" })
-        out.push_str("</span></td></tr>")
+        out.push_str("</td><td data-label=\"Active\"><span class=\"badge ${if active { "active" } else { "inactive" }}\">${if active { "active" } else { "inactive" }}</span></td>")
+        out.push_str("<td data-label=\"Actions\"><div class=\"actions\"><a class=\"btn ghost small\" href=\"/admin/webhooks/${id}/change\">Edit</a>")
+        out.push_str("<form method=\"post\" action=\"/admin/webhooks/${id}/toggle\" class=\"inline\"><input type=\"hidden\" name=\"csrf_token\" value=\"${html.escape_attr(csrf_token)}\"><input type=\"hidden\" name=\"active\" value=\"${if active { "0" } else { "1" }}\"><button type=\"submit\" class=\"ghost small\">${if active { "Pause" } else { "Enable" }}</button></form>")
+        out.push_str("<form method=\"post\" action=\"/admin/webhooks/${id}/delete\" class=\"inline\"><input type=\"hidden\" name=\"csrf_token\" value=\"${html.escape_attr(csrf_token)}\"><button type=\"submit\" class=\"danger small\">Delete</button></form></div></td></tr>")
     }
     out.push_str("</tbody></table></div>")
-    page_layout_active("Webhooks", "/admin/webhooks", user_name, csrf_token, out.to_str() ?? "")
+    page_layout_with_registry(reg, "Webhooks", "/admin/webhooks", user_name, "admin", csrf_token, flash_msg, out.to_str() ?? "")
 }
 
-pub fn render_approvals_page(mut db: bsqlite.Database, user_name: str, csrf_token: str, err_msg: str) -> str needs { std.sys.Fs } {
+pub fn render_webhooks_page(mut db: bsqlite.Database, user_name: str, csrf_token: str, err_msg: str, enc_configured: bool) -> str needs { std.sys.Fs } {
+    render_webhooks_page_with_registry(mut db, default_app_registry(), user_name, csrf_token, "", err_msg, enc_configured)
+}
+
+pub fn render_webhook_change_page(
+    reg: AppRegistry,
+    id: i64,
+    url: str,
+    events: str,
+    active: bool,
+    user_name: str,
+    csrf_token: str,
+    flash_msg: str,
+    err_msg: str,
+    enc_configured: bool,
+) -> str {
+    let out = std.bytes.Bytes.new()
+    push_breadcrumbs(mut out, [("/admin", "Home"), ("/admin/webhooks", "Webhooks"), ("", "Webhook #${id}")])
+    out.push_str("<div class=\"page-head\"><div><h1>Edit webhook #${id}</h1><p class=\"sub\">Leave signing secret blank to preserve the encrypted secret (re-sealed automatically on URL change).</p></div></div>")
+    if !enc_configured {
+        out.push_str("<div class=\"warn\">TRANSFUSION_ENCRYPTION_KEY (64 hex chars) is not set; changing URL or rotating secret requires it.</div>")
+    }
+    push_err_banner(mut out, err_msg)
+    out.push_str("<div class=\"card panel\"><form method=\"post\" action=\"/admin/webhooks/${id}/change\" class=\"model-form\">")
+    out.push_str("<input type=\"hidden\" name=\"csrf_token\" value=\"${html.escape_attr(csrf_token)}\">")
+    out.push_str("<div class=\"form-row\"><label for=\"wh-edit-url\">HTTPS URL (:443)</label><input id=\"wh-edit-url\" type=\"url\" name=\"url\" value=\"${html.escape_attr(url)}\" required autocorrect=\"off\" autocapitalize=\"none\" spellcheck=\"false\"></div>")
+    out.push_str("<div class=\"form-row\"><label for=\"wh-edit-events\">Events (CSV or *)</label><input id=\"wh-edit-events\" name=\"events\" value=\"${html.escape_attr(events)}\" required autocorrect=\"off\" autocapitalize=\"none\" spellcheck=\"false\"></div>")
+    out.push_str("<div class=\"form-row\"><div class=\"check-row\"><input id=\"wh-edit-active\" type=\"checkbox\" name=\"active\" value=\"1\"${if active { " checked" } else { "" }}><label for=\"wh-edit-active\">Active subscription</label></div></div>")
+    out.push_str("<div class=\"form-row\"><label for=\"wh-edit-secret\">New signing secret (optional, 16+ chars)</label><input id=\"wh-edit-secret\" type=\"password\" name=\"secret\" minlength=\"16\" autocomplete=\"new-password\"></div>")
+    out.push_str("<div class=\"form-actions\"><button type=\"submit\">Save webhook</button><a class=\"btn ghost\" href=\"/admin/webhooks\">Cancel</a></div></form></div>")
+    out.push_str("<div class=\"card panel\"><h2>Delete webhook</h2><form method=\"post\" action=\"/admin/webhooks/${id}/delete\"><input type=\"hidden\" name=\"csrf_token\" value=\"${html.escape_attr(csrf_token)}\"><button type=\"submit\" class=\"danger\">Delete webhook #${id}</button></form></div>")
+    page_layout_with_registry(reg, "Edit webhook #${id}", "/admin/webhooks", user_name, "admin", csrf_token, flash_msg, out.to_str() ?? "")
+}
+
+pub fn render_approvals_page_with_registry(mut db: bsqlite.Database, reg: AppRegistry, user_name: str, csrf_token: str, flash_msg: str, err_msg: str) -> str needs { std.sys.Fs } {
     let out = std.bytes.Bytes.new()
     out.push_str("<div class=\"page-head\"><div><h1>Approvals</h1><p class=\"sub\">Single-use, actor- and tenant-bound approval requests for sensitive MCP mutations.</p></div></div>")
     push_err_banner(mut out, err_msg)
     push_table_open(mut out, "apr-tbl-cap", "Recent approval requests (latest 100)")
     out.push_str("<thead><tr><th>ID</th><th>Actor</th><th>Tenant</th><th>Action</th><th>Target</th><th>Status</th><th>Expires</th><th>Actions</th></tr></thead><tbody>")
     let rs = db.query("SELECT id, actor, tenant_id, action, target_id, status, expires_at FROM transfusion_approvals ORDER BY id DESC LIMIT 100") catch {
-        _ => return page_layout_active("Approvals", "/admin/approvals", user_name, csrf_token, "<div class=\"err\" role=\"alert\">Database error.</div>"),
+        _ => return page_layout_with_registry(reg, "Approvals", "/admin/approvals", user_name, "admin", csrf_token, flash_msg, "<div class=\"err\" role=\"alert\">Database error.</div>"),
     }
     if rs.is_empty() {
         out.push_str("<tr><td colspan=\"8\" class=\"empty\">No approval requests yet.</td></tr>")
@@ -473,16 +1019,20 @@ pub fn render_approvals_page(mut db: bsqlite.Database, user_name: str, csrf_toke
         out.push_str("</td></tr>")
     }
     out.push_str("</tbody></table></div>")
-    page_layout_active("Approvals", "/admin/approvals", user_name, csrf_token, out.to_str() ?? "")
+    page_layout_with_registry(reg, "Approvals", "/admin/approvals", user_name, "admin", csrf_token, flash_msg, out.to_str() ?? "")
 }
 
-pub fn render_audit_page(mut db: bsqlite.Database, user_name: str, csrf_token: str) -> str needs { std.sys.Fs } {
+pub fn render_approvals_page(mut db: bsqlite.Database, user_name: str, csrf_token: str, err_msg: str) -> str needs { std.sys.Fs } {
+    render_approvals_page_with_registry(mut db, default_app_registry(), user_name, csrf_token, "", err_msg)
+}
+
+pub fn render_audit_page_with_registry(mut db: bsqlite.Database, reg: AppRegistry, user_name: str, csrf_token: str, flash_msg: str) -> str needs { std.sys.Fs } {
     let out = std.bytes.Bytes.new()
     out.push_str("<div class=\"page-head\"><div><h1>Audit log</h1><p class=\"sub\">Append-only record of auth, REST, GraphQL, MCP, and admin actions.</p></div></div>")
     push_table_open(mut out, "audit-tbl-cap", "Recent audit events (latest 100)")
     out.push_str("<thead><tr><th>ID</th><th>Actor</th><th>Action</th><th>Resource</th><th>Target</th><th>Dry run</th><th>Status</th><th>Request ID</th></tr></thead><tbody>")
     let rs = db.query("SELECT id, actor, action, resource, target_id, dry_run, status, request_id FROM transfusion_audit ORDER BY id DESC LIMIT 100") catch {
-        _ => return page_layout_active("Audit log", "/admin/audit", user_name, csrf_token, "<div class=\"err\" role=\"alert\">Database error.</div>"),
+        _ => return page_layout_with_registry(reg, "Audit log", "/admin/audit", user_name, "admin", csrf_token, flash_msg, "<div class=\"err\" role=\"alert\">Database error.</div>"),
     }
     if rs.is_empty() {
         out.push_str("<tr><td colspan=\"8\" class=\"empty\">No audit events recorded.</td></tr>")
@@ -504,10 +1054,14 @@ pub fn render_audit_page(mut db: bsqlite.Database, user_name: str, csrf_token: s
         out.push_str("</td></tr>")
     }
     out.push_str("</tbody></table></div>")
-    page_layout_active("Audit log", "/admin/audit", user_name, csrf_token, out.to_str() ?? "")
+    page_layout_with_registry(reg, "Audit log", "/admin/audit", user_name, "admin", csrf_token, flash_msg, out.to_str() ?? "")
 }
 
-pub fn render_api_keys_page(mut db: bsqlite.Database, user_name: str, csrf_token: str, err_msg: str, created_raw_key: str) -> str needs { std.sys.Fs } {
+pub fn render_audit_page(mut db: bsqlite.Database, user_name: str, csrf_token: str) -> str needs { std.sys.Fs } {
+    render_audit_page_with_registry(mut db, default_app_registry(), user_name, csrf_token, "")
+}
+
+pub fn render_api_keys_page_with_registry(mut db: bsqlite.Database, reg: AppRegistry, user_name: str, csrf_token: str, flash_msg: str, err_msg: str, created_raw_key: str) -> str needs { std.sys.Fs } {
     let out = std.bytes.Bytes.new()
     out.push_str("<div class=\"page-head\"><div><h1>API keys</h1><p class=\"sub\">SHA-256-hashed, scoped, tenant-bound <span class=\"mono\">tf_</span> bearer keys.</p></div></div>")
     if !created_raw_key.is_empty() {
@@ -527,7 +1081,7 @@ pub fn render_api_keys_page(mut db: bsqlite.Database, user_name: str, csrf_token
     push_table_open(mut out, "ak-tbl-cap", "API keys (hashes hidden)")
     out.push_str("<thead><tr><th>ID</th><th>Name</th><th>Role</th><th>Scopes</th><th>Tenant</th><th>Status</th><th>Actions</th></tr></thead><tbody>")
     let rs = db.query("SELECT id, name, role, scopes, tenant_id, revoked_at FROM transfusion_api_keys ORDER BY id DESC LIMIT 100") catch {
-        _ => return page_layout_active("API keys", "/admin/api-keys", user_name, csrf_token, "<div class=\"err\" role=\"alert\">Database error.</div>"),
+        _ => return page_layout_with_registry(reg, "API keys", "/admin/api-keys", user_name, "admin", csrf_token, flash_msg, "<div class=\"err\" role=\"alert\">Database error.</div>"),
     }
     if rs.is_empty() {
         out.push_str("<tr><td colspan=\"7\" class=\"empty\">No scoped API keys created.</td></tr>")
@@ -559,10 +1113,21 @@ pub fn render_api_keys_page(mut db: bsqlite.Database, user_name: str, csrf_token
         out.push_str("</td></tr>")
     }
     out.push_str("</tbody></table></div>")
-    page_layout_active("API keys", "/admin/api-keys", user_name, csrf_token, out.to_str() ?? "")
+    page_layout_with_registry(reg, "API keys", "/admin/api-keys", user_name, "admin", csrf_token, flash_msg, out.to_str() ?? "")
 }
 
-pub fn render_users_page(mut db: bsqlite.Database, user_name: str, csrf_token: str, err_msg: str) -> str needs { std.sys.Fs } {
+pub fn render_api_keys_page(mut db: bsqlite.Database, user_name: str, csrf_token: str, err_msg: str, created_raw_key: str) -> str needs { std.sys.Fs } {
+    render_api_keys_page_with_registry(mut db, default_app_registry(), user_name, csrf_token, "", err_msg, created_raw_key)
+}
+
+pub fn render_users_page_with_registry(
+    mut db: bsqlite.Database,
+    reg: AppRegistry,
+    user_name: str,
+    csrf_token: str,
+    flash_msg: str,
+    err_msg: str,
+) -> str needs { std.sys.Fs } {
     let out = std.bytes.Bytes.new()
     out.push_str("<div class=\"page-head\"><div><h1>Users</h1><p class=\"sub\">Accounts hashed with Argon2id (19 MiB). Deactivating revokes sessions immediately.</p></div></div>")
     push_err_banner(mut out, err_msg)
@@ -575,22 +1140,20 @@ pub fn render_users_page(mut db: bsqlite.Database, user_name: str, csrf_token: s
     push_table_open(mut out, "users-tbl-cap", "Users")
     out.push_str("<thead><tr><th>ID</th><th>Username</th><th>Role</th><th>Status</th><th>Action</th></tr></thead><tbody>")
     let rs = db.query("SELECT id, username, role, is_active FROM transfusion_users ORDER BY id ASC LIMIT 100") catch {
-        _ => return page_layout_active("Users", "/admin/users", user_name, csrf_token, "<div class=\"err\" role=\"alert\">Database error.</div>"),
+        _ => return page_layout_with_registry(reg, "Users", "/admin/users", user_name, "admin", csrf_token, flash_msg, "<div class=\"err\" role=\"alert\">Database error.</div>"),
     }
     for i: u64 in 0..rs.len() {
         let .Some(row) = rs.get(i) else { continue }
         let uid = cell_i64(row, 0u64)
         let uname = cell_str(row, 1u64)
         let active = cell_i64(row, 3u64) != 0i64
-        out.push_str("<tr><td data-label=\"ID\" class=\"mono\">${uid}</td><td data-label=\"Username\">")
-        out.push_str(html.escape_text(uname))
-        out.push_str("</td><td data-label=\"Role\"><span class=\"badge\">")
+        out.push_str("<tr><td data-label=\"ID\" class=\"mono\">${uid}</td><td data-label=\"Username\"><a href=\"/admin/users/${uid}/change\">${html.escape_text(uname)}</a></td><td data-label=\"Role\"><span class=\"badge\">")
         out.push_str(html.escape_text(cell_str(row, 2u64)))
         out.push_str("</span></td><td data-label=\"Status\"><span class=\"badge ")
         out.push_str(if active { "active" } else { "inactive" })
         out.push_str("\">")
         out.push_str(if active { "active" } else { "inactive" })
-        out.push_str("</span></td><td data-label=\"Action\">")
+        out.push_str("</span></td><td data-label=\"Action\"><div class=\"actions\"><a class=\"btn ghost small\" href=\"/admin/users/${uid}/change\">Edit</a>")
         if uname != user_name {
             out.push_str("<form method=\"post\" action=\"/admin/users/${uid}/toggle\" class=\"inline\"><input type=\"hidden\" name=\"csrf_token\" value=\"")
             out.push_str(html.escape_attr(csrf_token))
@@ -602,8 +1165,140 @@ pub fn render_users_page(mut db: bsqlite.Database, user_name: str, csrf_token: s
         } else {
             out.push_str("<span class=\"mono\" style=\"color:var(--muted)\">current</span>")
         }
-        out.push_str("</td></tr>")
+        out.push_str("</div></td></tr>")
     }
     out.push_str("</tbody></table></div>")
-    page_layout_active("Users", "/admin/users", user_name, csrf_token, out.to_str() ?? "")
+    page_layout_with_registry(reg, "Users", "/admin/users", user_name, "admin", csrf_token, flash_msg, out.to_str() ?? "")
+}
+
+pub fn render_users_page(mut db: bsqlite.Database, user_name: str, csrf_token: str, err_msg: str) -> str needs { std.sys.Fs } {
+    render_users_page_with_registry(mut db, default_app_registry(), user_name, csrf_token, "", err_msg)
+}
+
+fn push_perm_checkboxes(mut out: std.bytes.Bytes, reg: AppRegistry, selected: [str]) {
+    out.push_str("<div class=\"perm-grid\">")
+    let apps = reg.app_labels()
+    for ai: u64 in 0..apps.len() {
+        let app_lbl = apps[ai]
+        out.push_str("<fieldset class=\"perm-box\"><legend class=\"mono\">${html.escape_text(app_lbl)}</legend>")
+        let models = reg.models_for_app(app_lbl)
+        let acts = ["view", "add", "change", "delete"]
+        for mi: u64 in 0..models.len() {
+            let m = models[mi]
+            for xi: u64 in 0..acts.len() {
+                let code = perm_codename(m.app_label, m.model_name, acts[xi])
+                let checked = if vec_contains_str(selected, code) { " checked" } else { "" }
+                out.push_str("<label><input type=\"checkbox\" name=\"permissions\" value=\"${html.escape_attr(code)}\"${checked}><span>${html.escape_text(code)}</span></label>")
+            }
+        }
+        out.push_str("</fieldset>")
+    }
+    out.push_str("</div>")
+}
+
+pub fn render_user_change_page(
+    mut db: bsqlite.Database,
+    reg: AppRegistry,
+    uid: i64,
+    target_username: str,
+    target_role: str,
+    target_active: bool,
+    actor_username: str,
+    csrf_token: str,
+    flash_msg: str,
+    err_msg: str,
+) -> str needs { std.sys.Fs } {
+    let groups = list_groups(mut db)
+    let user_gids = get_user_group_ids(mut db, uid)
+    let direct_perms = get_user_direct_permissions(mut db, uid)
+    let is_self = target_username == actor_username
+
+    let out = std.bytes.Bytes.new()
+    push_breadcrumbs(mut out, [("/admin", "Home"), ("/admin/users", "Users"), ("", target_username.clone())])
+    out.push_str("<div class=\"page-head\"><div><h1>Edit user: ${html.escape_text(target_username)}</h1><p class=\"sub\">Manage role, status, group memberships, and direct model permissions.</p></div></div>")
+    push_err_banner(mut out, err_msg)
+    out.push_str("<div class=\"card panel\"><form method=\"post\" action=\"/admin/users/${uid}/change\" class=\"model-form\">")
+    out.push_str("<input type=\"hidden\" name=\"csrf_token\" value=\"${html.escape_attr(csrf_token)}\">")
+    out.push_str("<div class=\"form-row\"><label for=\"ue-role\">Role</label><select id=\"ue-role\" name=\"role\">")
+    let roles = ["user", "agent", "admin"]
+    for ri: u64 in 0..roles.len() {
+        let rv = roles[ri]
+        out.push_str("<option value=\"${rv}\"${if target_role == rv { " selected" } else { "" }}>${rv}</option>")
+    }
+    out.push_str("</select></div>")
+    out.push_str("<div class=\"form-row\"><div class=\"check-row\"><input id=\"ue-active\" type=\"checkbox\" name=\"active\" value=\"1\"${if target_active { " checked" } else { "" }}><label for=\"ue-active\">Active account</label></div>")
+    if is_self {
+        out.push_str("<span class=\"hint\">Self-protection: you cannot deactivate your own account or remove your own admin role.</span>")
+    }
+    out.push_str("</div>")
+    out.push_str("<fieldset class=\"radio-group\"><legend>Groups</legend>")
+    if groups.is_empty() {
+        out.push_str("<p class=\"hint\">No groups yet. <a href=\"/admin/groups\">Create a group</a>.</p>")
+    } else {
+        out.push_str("<div class=\"perm-grid\">")
+        for gi: u64 in 0..groups.len() {
+            let g = groups[gi]
+            let chk = if vec_contains_i64(user_gids.view_of(), g.id) { " checked" } else { "" }
+            out.push_str("<div class=\"perm-box\"><label><input type=\"checkbox\" name=\"groups\" value=\"${g.id}\"${chk}><span>${html.escape_text(g.name)} (${g.perm_count} perms)</span></label></div>")
+        }
+        out.push_str("</div>")
+    }
+    out.push_str("</fieldset>")
+    out.push_str("<div class=\"form-row\"><label>Direct model permissions</label>")
+    push_perm_checkboxes(mut out, reg, direct_perms.view_of())
+    out.push_str("</div>")
+    out.push_str("<div class=\"form-actions\"><button type=\"submit\">Save user</button><a class=\"btn ghost\" href=\"/admin/users\">Cancel</a></div></form></div>")
+
+    out.push_str("<div class=\"card panel\"><h2>Reset password</h2><p class=\"sub\" style=\"margin-bottom:12px\">Re-hashes with Argon2id and immediately revokes all active sessions for this user.</p><form method=\"post\" action=\"/admin/users/${uid}/password\" class=\"form-grid\"><input type=\"hidden\" name=\"csrf_token\" value=\"${html.escape_attr(csrf_token)}\"><div class=\"field\"><label for=\"ue-pw\">New password (8+ chars)</label><input id=\"ue-pw\" type=\"password\" name=\"password\" minlength=\"8\" required autocomplete=\"new-password\"></div><div><button type=\"submit\" class=\"ghost\">Update password</button></div></form></div>")
+    page_layout_with_registry(reg, "Edit ${target_username}", "/admin/users", actor_username, "admin", csrf_token, flash_msg, out.to_str() ?? "")
+}
+
+pub fn render_groups_page(
+    mut db: bsqlite.Database,
+    reg: AppRegistry,
+    user_name: str,
+    csrf_token: str,
+    flash_msg: str,
+    err_msg: str,
+) -> str needs { std.sys.Fs } {
+    let groups = list_groups(mut db)
+    let out = std.bytes.Bytes.new()
+    push_breadcrumbs(mut out, [("/admin", "Home"), ("", "Auth & Permissions"), ("", "Groups")])
+    out.push_str("<div class=\"page-head\"><div><h1>Groups</h1><p class=\"sub\">Bundle model permissions and assign them to users.</p></div></div>")
+    push_err_banner(mut out, err_msg)
+    out.push_str("<div class=\"card panel\"><h2 id=\"grp-form-h\">Create group</h2><form aria-labelledby=\"grp-form-h\" method=\"post\" action=\"/admin/groups\" class=\"form-grid\"><input type=\"hidden\" name=\"csrf_token\" value=\"${html.escape_attr(csrf_token)}\"><div class=\"field\"><label for=\"grp-name\">Group name</label><input id=\"grp-name\" name=\"name\" required placeholder=\"editors\"></div><div><button type=\"submit\">Create group</button></div></form></div>")
+    push_table_open(mut out, "grp-tbl-cap", "Groups (${groups.len()})")
+    out.push_str("<thead><tr><th>ID</th><th>Name</th><th>Members</th><th>Permissions</th><th>Actions</th></tr></thead><tbody>")
+    if groups.is_empty() {
+        out.push_str("<tr><td colspan=\"5\" class=\"empty\">No groups created yet.</td></tr>")
+    }
+    for i: u64 in 0..groups.len() {
+        let g = groups[i]
+        out.push_str("<tr><td data-label=\"ID\" class=\"mono\">${g.id}</td><td data-label=\"Name\"><a href=\"/admin/groups/${g.id}/change\"><strong>${html.escape_text(g.name)}</strong></a></td><td data-label=\"Members\" class=\"mono\">${g.member_count}</td><td data-label=\"Permissions\" class=\"mono\">${g.perm_count}</td><td data-label=\"Actions\"><div class=\"actions\"><a class=\"btn ghost small\" href=\"/admin/groups/${g.id}/change\">Edit</a><form method=\"post\" action=\"/admin/groups/${g.id}/delete\" class=\"inline\"><input type=\"hidden\" name=\"csrf_token\" value=\"${html.escape_attr(csrf_token)}\"><button type=\"submit\" class=\"danger small\">Delete</button></form></div></td></tr>")
+    }
+    out.push_str("</tbody></table></div>")
+    page_layout_with_registry(reg, "Groups", "/admin/groups", user_name, "admin", csrf_token, flash_msg, out.to_str() ?? "")
+}
+
+pub fn render_group_change_page(
+    mut db: bsqlite.Database,
+    reg: AppRegistry,
+    group: GroupRecord,
+    user_name: str,
+    csrf_token: str,
+    flash_msg: str,
+    err_msg: str,
+) -> str needs { std.sys.Fs } {
+    let perms = get_group_permissions(mut db, group.id)
+    let out = std.bytes.Bytes.new()
+    push_breadcrumbs(mut out, [("/admin", "Home"), ("/admin/groups", "Groups"), ("", group.name.clone())])
+    out.push_str("<div class=\"page-head\"><div><h1>Edit group: ${html.escape_text(group.name)}</h1><p class=\"sub\">${group.member_count} member(s)</p></div></div>")
+    push_err_banner(mut out, err_msg)
+    out.push_str("<div class=\"card panel\"><form method=\"post\" action=\"/admin/groups/${group.id}/change\" class=\"model-form\">")
+    out.push_str("<input type=\"hidden\" name=\"csrf_token\" value=\"${html.escape_attr(csrf_token)}\">")
+    out.push_str("<div class=\"form-row\"><label for=\"ge-name\">Name</label><input id=\"ge-name\" name=\"name\" value=\"${html.escape_attr(group.name)}\" required></div>")
+    out.push_str("<div class=\"form-row\"><label>Permissions</label>")
+    push_perm_checkboxes(mut out, reg, perms.view_of())
+    out.push_str("</div><div class=\"form-actions\"><button type=\"submit\">Save group</button><a class=\"btn ghost\" href=\"/admin/groups\">Cancel</a></div></form></div>")
+    page_layout_with_registry(reg, "Edit group ${group.name}", "/admin/groups", user_name, "admin", csrf_token, flash_msg, out.to_str() ?? "")
 }

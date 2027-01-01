@@ -590,6 +590,105 @@ fn push_webhook_row(mut out: std.bytes.Bytes, row: view bsqlite.OutRow) {
     out.push_str("}")
 }
 
+pub fn get_webhook_by_id(mut db: bsqlite.Database, id: i64) -> Option<(i64, str, str, bool, i64)> needs { std.sys.Fs } {
+    if id <= 0i64 { return .None }
+    let rs = db.query_params(
+        "SELECT id, url, events, active, created_at FROM transfusion_webhooks WHERE id = ? LIMIT 1",
+        [.Int(id)],
+    ) catch { _ => return .None }
+    let .Some(row) = rs.get(0u64) else { return .None }
+    .Some((cell_i64(row, 0u64), cell_str(row, 1u64), cell_str(row, 2u64), cell_i64(row, 3u64) != 0i64, cell_i64(row, 4u64)))
+}
+
+/// Updates webhook URL/events/active and optional secret; re-seals secret_enc under new AAD when URL changes.
+pub fn update_webhook(
+    mut db: bsqlite.Database,
+    cfg: TransfusionConfig,
+    id: i64,
+    raw_url: str,
+    raw_events: str,
+    active: bool,
+    new_secret: str,
+) -> Result<(), str> needs { std.sys.Fs, std.sys.Random } {
+    if id <= 0i64 { return .Err("invalid webhook id") }
+    let url = raw_url.trim()
+    if !is_safe_webhook_url(url) {
+        return .Err("webhook url must be a public https:// endpoint on port 443")
+    }
+    let events = validate_webhook_events(raw_events)?
+    let rs = db.query_params(
+        "SELECT url, secret_hash, secret_enc FROM transfusion_webhooks WHERE id = ? LIMIT 1",
+        [.Int(id)],
+    ) catch { _ => return .Err("database error loading webhook") }
+    let .Some(row) = rs.get(0u64) else { return .Err("webhook not found") }
+    let old_url = cell_str(row, 0u64)
+    let old_hash = cell_str(row, 1u64)
+    let old_enc = cell_str(row, 2u64)
+
+    let next_hash = old_hash
+    let next_enc = old_enc.clone()
+    if !new_secret.is_empty() {
+        if new_secret.len() < 16u64 || new_secret.len() > 256u64 || has_ctl_chars(new_secret) {
+            return .Err("signing secret must be 16..256 printable bytes")
+        }
+        let .Some(kr) = derive_webhook_keyring(cfg) else {
+            return .Err("TRANSFUSION_ENCRYPTION_KEY (64 hex chars) is required to update webhook secret")
+        }
+        let enc_res = try transfusion_crypto.seal_field(kr, "webhook:${url}", new_secret)
+        kr.wipe()
+        next_enc = match enc_res {
+            .Ok(s) => s,
+            .Err(_) => return .Err("failed to encrypt webhook secret"),
+        }
+        next_hash = body_sha256_hex(new_secret)
+    } else if url != old_url {
+        let .Some(kr) = derive_webhook_keyring(cfg) else {
+            return .Err("TRANSFUSION_ENCRYPTION_KEY (64 hex chars) is required to re-encrypt webhook secret on URL change")
+        }
+        let open_res = try transfusion_crypto.open_field(kr, "webhook:${old_url}", old_enc)
+        let plain = match open_res {
+            .Ok(p) => p,
+            .Err(_) => {
+                kr.wipe()
+                return .Err("failed to decrypt existing webhook secret for re-sealing (provide a new signing secret)")
+            },
+        }
+        let reseal_res = try transfusion_crypto.seal_field(kr, "webhook:${url}", plain)
+        kr.wipe()
+        next_enc = match reseal_res {
+            .Ok(s) => s,
+            .Err(_) => return .Err("failed to re-encrypt webhook secret under new URL"),
+        }
+    }
+    let ch = db.exec_params(
+        "UPDATE transfusion_webhooks SET url = ?, secret_hash = ?, secret_enc = ?, events = ?, active = ? WHERE id = ?",
+        [
+            .Text(std.bytes.of_str(url)),
+            .Text(std.bytes.of_str(next_hash)),
+            .Text(std.bytes.of_str(next_enc)),
+            .Text(std.bytes.of_str(events)),
+            .Int(if active { 1i64 } else { 0i64 }),
+            .Int(id),
+        ],
+    ) catch { _ => return .Err("database error updating webhook") }
+    if ch > 0i64 { .Ok(()) } else { .Err("webhook not found") }
+}
+
+pub fn toggle_webhook(mut db: bsqlite.Database, id: i64, active: bool) -> bool needs { std.sys.Fs } {
+    if id <= 0i64 { return false }
+    let ch = db.exec_params(
+        "UPDATE transfusion_webhooks SET active = ? WHERE id = ?",
+        [.Int(if active { 1i64 } else { 0i64 }), .Int(id)],
+    ) catch { _ => return false }
+    ch > 0i64
+}
+
+pub fn delete_webhook(mut db: bsqlite.Database, id: i64) -> bool needs { std.sys.Fs } {
+    if id <= 0i64 { return false }
+    let ch = db.exec_params("DELETE FROM transfusion_webhooks WHERE id = ?", [.Int(id)]) catch { _ => return false }
+    ch > 0i64
+}
+
 pub fn list_webhooks_json(mut db: bsqlite.Database, limit: u64) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
     let capped: i64 = if limit == 0u64 { 50i64 } else if limit > 200u64 { 200i64 } else { limit.to_i64() }
     let rs = db.query_params(

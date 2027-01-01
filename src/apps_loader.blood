@@ -1,0 +1,359 @@
+/// Declarative `apps/*/app.toml` loader, model registration, and per-app SQL migration runner.
+namespace transfusion
+
+const MAX_APP_MIGRATION_BYTES: u64 = 131072u64
+
+fn parse_csv_idents(raw: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let t = raw.trim()
+    if t.is_empty() { return move out }
+    let parts = t.split(",")
+    for i: u64 in 0..parts.len() {
+        let item = parts[i].trim()
+        if transfusion_orm.is_safe_ident(item) {
+            out.push(move item)
+        }
+    }
+    move out
+}
+
+fn title_label(snake: str) -> str {
+    let b: [u8] = snake
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let cap_next = true
+    for i: u64 in 0..b.len() {
+        let c = b[i]
+        if c == '_' || c == '-' {
+            out.push_byte(' ')
+            cap_next = true
+        } else if cap_next && c >= 'a' && c <= 'z' {
+            out.push_byte(c - 32u8)
+            cap_next = false
+        } else {
+            out.push_byte(c)
+            cap_next = false
+        }
+    }
+    out.to_str() ?? snake.clone()
+}
+
+pub fn build_orm_model_from_fields(table: str, fields: [ScaffoldField], tenant_scoped: bool) -> Result<transfusion_orm.Model, str> {
+    if !transfusion_orm.is_safe_ident(table) {
+        return .Err("invalid table name '${table}'")
+    }
+    if table.starts_with("transfusion_") || table.starts_with("sqlite_") {
+        return .Err("reserved table prefix in '${table}'")
+    }
+    let cols = Vec.new<transfusion_orm.Field>()
+    cols.push(transfusion_orm.Field { name: "id", kind: .Integer, primary_key: true, autoincrement: true })
+    for i: u64 in 0..fields.len() {
+        let sf = fields[i]
+        let fkind: transfusion_orm.FieldKind = match sf.kind {
+            "int" => .Integer,
+            "bool" => .Bool,
+            "float" => .Real,
+            _ => .Text,
+        }
+        let def_sql = match sf.kind {
+            "bool" => "0",
+            "int" => "0",
+            "float" => "0.0",
+            _ => "''",
+        }
+        cols.push(transfusion_orm.Field {
+            name: sf.name.clone(),
+            kind: fkind,
+            default_sql: def_sql,
+            unique: sf.kind == "slug",
+        })
+    }
+    if tenant_scoped {
+        cols.push(transfusion_orm.Field { name: "tenant_id", kind: .Text, default_sql: "'default'" })
+    }
+    cols.push(transfusion_orm.Field { name: "created_at", kind: .Integer })
+    cols.push(transfusion_orm.Field { name: "updated_at", kind: .Integer })
+    let m = transfusion_orm.Model { table: table.clone(), fields: move cols }
+    if m.validate() is .Err(e) {
+        return .Err(transfusion_orm.format_error(e))
+    }
+    .Ok(move m)
+}
+
+fn build_model_spec_from_manifest(app_dir_name: str, manifest: str) -> Result<ModelAdminSpec, str> {
+    let app_name = extract_toml_str_val(manifest, "name")
+    let app_label = if app_name.is_empty() { app_dir_name.clone() } else { app_name }
+    if !transfusion_orm.is_safe_ident(app_label) {
+        return .Err("invalid app name '${app_label}'")
+    }
+    let fields_raw = extract_toml_str_val(manifest, "fields")
+    if fields_raw.is_empty() {
+        return .Err("app '${app_label}' has no declarative 'fields' entry in app.toml")
+    }
+    let fields = parse_scaffold_fields(fields_raw)?
+    let model_name_raw = extract_toml_str_val(manifest, "model")
+    let model_name = if model_name_raw.is_empty() { app_label.clone() } else { model_name_raw }
+    let table_raw = extract_toml_str_val(manifest, "table")
+    let table_name = if table_raw.is_empty() { "${model_name}s" } else { table_raw }
+    let orm_model = build_orm_model_from_fields(table_name, fields.view_of(), true)?
+
+    let verbose_raw = extract_toml_str_val(manifest, "verbose_model")
+    let verbose = if verbose_raw.is_empty() { title_label(model_name) } else { verbose_raw.clone() }
+    let plural_raw = extract_toml_str_val(manifest, "verbose_plural")
+    let plural = if plural_raw.is_empty() { "${verbose}s" } else { plural_raw }
+
+    let rules = Vec.new<transfusion_schema.FieldRule>()
+    let fspecs = Vec.new<AdminFieldSpec>()
+    fspecs.push(AdminFieldSpec { name: "id", label: "ID", widget: .ReadOnly, editable: false, show_in_list: true })
+    let primary_col = fields[0].name.clone()
+    let auto_search = Vec.new<str>()
+    let auto_filters = Vec.new<str>()
+    let auto_sorts = Vec.new<str>()
+    auto_sorts.push("id")
+
+    for i: u64 in 0..fields.len() {
+        let sf = fields[i]
+        let lbl = title_label(sf.name)
+        let rule = match sf.kind {
+            "int" => transfusion_schema.FieldRule.int_field(sf.name, false, -9223372036854775807i64, 9223372036854775807i64),
+            "float" => transfusion_schema.FieldRule.float_field(sf.name, false, -1.0e308, 1.0e308),
+            "bool" => transfusion_schema.FieldRule.bool_field(sf.name, false, false),
+            "slug" => transfusion_schema.FieldRule.slug_field(sf.name, true, 64u64),
+            "email" => transfusion_schema.FieldRule.email_field(sf.name, true),
+            "url" => transfusion_schema.FieldRule.url_field(sf.name, false),
+            "uuid" => transfusion_schema.FieldRule.uuid_field(sf.name, false),
+            "text" => transfusion_schema.FieldRule.str_field(sf.name, false, 0u64, 32768u64),
+            _ => transfusion_schema.FieldRule.str_field(sf.name, true, 1u64, 240u64),
+        }
+        rules.push(move rule)
+        let widget: WidgetKind = match sf.kind {
+            "int" => .Number,
+            "float" => .Float,
+            "bool" => .Checkbox,
+            "slug" => .Slug,
+            "email" => .Email,
+            "url" => .Url,
+            "uuid" => .Uuid,
+            "text" => .Textarea,
+            _ => .Text,
+        }
+        let show_list = sf.kind != "text"
+        fspecs.push(AdminFieldSpec {
+            name: sf.name.clone(),
+            label: lbl,
+            widget: widget,
+            show_in_list: show_list,
+            unique: sf.kind == "slug",
+        })
+        if sf.kind == "str" || sf.kind == "text" || sf.kind == "slug" || sf.kind == "email" {
+            auto_search.push(sf.name.clone())
+        }
+        if sf.kind == "bool" {
+            auto_filters.push(sf.name.clone())
+        }
+        if sf.kind != "text" {
+            auto_sorts.push(sf.name.clone())
+        }
+    }
+    auto_sorts.push("created_at")
+    auto_sorts.push("updated_at")
+
+    let custom_search = parse_csv_idents(extract_toml_str_val(manifest, "search_fields"))
+    let custom_filters = parse_csv_idents(extract_toml_str_val(manifest, "list_filter"))
+    let search_final = if custom_search.is_empty() { move auto_search } else { move custom_search }
+    let filter_final = if custom_filters.is_empty() { move auto_filters } else { move custom_filters }
+
+    .Ok(ModelAdminSpec {
+        app_label: move app_label,
+        model_name: move model_name,
+        verbose_name: move verbose,
+        verbose_plural: move plural,
+        primary_display_col: move primary_col,
+        model: move orm_model,
+        schema: transfusion_schema.Schema { title: verbose_raw, fields: move rules },
+        field_specs: move fspecs,
+        search_fields: move search_final,
+        list_filter: move filter_final,
+        sortable_fields: move auto_sorts,
+        inlines: [],
+        tenant_scoped: true,
+        builtin: false,
+        has_timestamps: true,
+    })
+}
+
+fn sort_strings_asc(mut items: Vec<str>) {
+    let n = items.len()
+    if n < 2u64 { return }
+    for i: u64 in 0..n {
+        for j: u64 in (i + 1u64)..n {
+            if items[j] < items[i] {
+                let tmp = items[i].clone()
+                items[i] = items[j].clone()
+                items[j] = move tmp
+            }
+        }
+    }
+}
+
+/// Discovers declarative `<apps_dir>/<app>/app.toml` models and registers them in `reg`.
+/// Returns non-fatal warnings for skipped manifests; silently does nothing when `apps_dir` does not exist.
+pub fn load_apps_into_registry(raw_apps_dir: str, mut reg: AppRegistry) -> Vec<str> needs { std.sys.Fs } {
+    let warnings = Vec.new<str>()
+    let t = raw_apps_dir.trim()
+    if t.is_empty() { return move warnings }
+    let apps_dir = match validate_safe_dir_path(t) {
+        .Ok(d) => move d,
+        .Err(e) => {
+            warnings.push("apps_dir skipped: ${e}")
+            return move warnings
+        },
+    }
+    if reject_if_symlink(apps_dir) is .Err(e) {
+        warnings.push(e)
+        return move warnings
+    }
+    match (try std.sys.Fs.lstat(apps_dir)) {
+        .Ok(st) => if !(st.kind is .Dir) {
+            warnings.push("apps_dir '${apps_dir}' is not a directory")
+            return move warnings
+        },
+        .Err(_) => return move warnings,
+    }
+    let entries = std.sys.Fs.list(apps_dir) catch {
+        _ => {
+            warnings.push("cannot list apps_dir '${apps_dir}'")
+            return move warnings
+        },
+    }
+    let app_names = Vec.new<str>()
+    for i: u64 in 0..entries.len() {
+        if i >= MAX_APPS_SCAN { break }
+        let ent = entries[i].clone()
+        if !(ent.kind is .Dir) { continue }
+        if transfusion_orm.is_safe_ident(ent.name) {
+            app_names.push(ent.name)
+        }
+    }
+    sort_strings_asc(mut app_names)
+    for i: u64 in 0..app_names.len() {
+        let aname = app_names[i]
+        let mpath = join_path(join_path(apps_dir, aname), "app.toml")
+        let .Ok(manifest) = read_bounded_file(mpath, MAX_APP_TOML_BYTES) else { continue }
+        let fields_raw = extract_toml_str_val(manifest, "fields")
+        if fields_raw.is_empty() { continue }
+        match build_model_spec_from_manifest(aname, manifest) {
+            .Ok(spec) => {
+                if reg.register_model(move spec) is .Err(e) {
+                    warnings.push("app '${aname}': ${e}")
+                }
+            },
+            .Err(e) => warnings.push("app '${aname}': ${e}"),
+        }
+    }
+    move warnings
+}
+
+fn app_migration_applied(mut db: bsqlite.Database, app_label: str, mig_name: str) -> bool needs { std.sys.Fs } {
+    let rs = db.query_params(
+        "SELECT 1 FROM transfusion_app_migrations WHERE app_label = ? AND name = ? LIMIT 1",
+        [.Text(std.bytes.of_str(app_label)), .Text(std.bytes.of_str(mig_name))],
+    ) catch { _ => return false }
+    !rs.is_empty()
+}
+
+fn discover_app_migration_files(apps_dir: str) -> Vec<(str, str, str)> needs { std.sys.Fs } {
+    let out = Vec.new<(str, str, str)>()
+    if reject_if_symlink(apps_dir) is .Err(_) { return move out }
+    match (try std.sys.Fs.lstat(apps_dir)) {
+        .Ok(st) => if !(st.kind is .Dir) { return move out },
+        .Err(_) => return move out,
+    }
+    let entries = std.sys.Fs.list(apps_dir) catch { _ => return move out }
+    let apps = Vec.new<str>()
+    for i: u64 in 0..entries.len() {
+        if i >= MAX_APPS_SCAN { break }
+        if entries[i].kind is .Dir && transfusion_orm.is_safe_ident(entries[i].name) {
+            apps.push(entries[i].name.clone())
+        }
+    }
+    sort_strings_asc(mut apps)
+    for i: u64 in 0..apps.len() {
+        let aname = apps[i]
+        let mig_dir = join_path(join_path(apps_dir, aname), "migrations")
+        if reject_if_symlink(mig_dir) is .Err(_) { continue }
+        let mlist = std.sys.Fs.list(mig_dir) catch { _ => continue }
+        let sqls = Vec.new<str>()
+        for j: u64 in 0..mlist.len() {
+            let fnm = mlist[j].name
+            if fnm.ends_with(".sql") && !fnm.starts_with(".") {
+                sqls.push(fnm.clone())
+            }
+        }
+        sort_strings_asc(mut sqls)
+        for j: u64 in 0..sqls.len() {
+            let fname = sqls[j]
+            let fpath = join_path(mig_dir, fname)
+            out.push((aname.clone(), fname.clone(), move fpath))
+        }
+    }
+    move out
+}
+
+pub fn apply_app_migrations(mut db: bsqlite.Database, raw_apps_dir: str) -> Result<u64, str> needs { std.sys.Fs, std.sys.Clock } {
+    let t = raw_apps_dir.trim()
+    if t.is_empty() { return .Ok(0u64) }
+    let apps_dir = validate_safe_dir_path(t)?
+    let migs = discover_app_migration_files(apps_dir)
+    let applied: u64 = 0u64
+    let now = unix_now_s()
+    for i: u64 in 0..migs.len() {
+        let app_label = migs[i].0
+        let fname = migs[i].1
+        let fpath = migs[i].2
+        if app_migration_applied(mut db, app_label, fname) { continue }
+        let sql_text = read_bounded_file(fpath, MAX_APP_MIGRATION_BYTES)?
+        let checksum = body_sha256_hex(sql_text)
+        let ok = try {
+            db.transaction_immediate() { tx =>
+                let _ = tx.exec(sql_text)?
+                let _ = tx.exec_params(
+                    "INSERT INTO transfusion_app_migrations (app_label, name, checksum, applied_at) VALUES (?, ?, ?, ?)",
+                    [.Text(std.bytes.of_str(app_label)), .Text(std.bytes.of_str(fname)), .Text(std.bytes.of_str(checksum)), .Int(now)],
+                )?
+                true
+            }?
+        } catch { _ => false }
+        if !ok {
+            return .Err("failed applying migration ${app_label}/${fname}")
+        }
+        applied += 1u64
+    }
+    .Ok(applied)
+}
+
+pub fn migrate_all(mut db: bsqlite.Database, apps_dir: str) -> Result<(i64, u64), str> needs { std.sys.Fs, std.sys.Clock } {
+    let core_n = migrate(mut db) catch { _ => return .Err("core migration failed") }
+    let app_n = apply_app_migrations(mut db, apps_dir)?
+    .Ok((core_n, app_n))
+}
+
+pub fn list_app_migration_status(mut db: bsqlite.Database, raw_apps_dir: str) -> str needs { std.sys.Fs } {
+    let t = raw_apps_dir.trim()
+    if t.is_empty() { return "" }
+    let .Ok(apps_dir) = validate_safe_dir_path(t) else { return "" }
+    let migs = discover_app_migration_files(apps_dir)
+    if migs.is_empty() { return "" }
+    let out = std.bytes.Bytes.new()
+    let prev_app = ""
+    for i: u64 in 0..migs.len() {
+        let app_label = migs[i].0
+        let fname = migs[i].1
+        if app_label != prev_app {
+            out.push_str("\n${app_label}\n")
+            prev_app = app_label.clone()
+        }
+        let mark = if app_migration_applied(mut db, app_label, fname) { "[X]" } else { "[ ]" }
+        out.push_str(" ${mark} ${fname}\n")
+    }
+    out.to_str() ?? ""
+}

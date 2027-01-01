@@ -13,9 +13,18 @@ pub linear struct TransfusionApp {
     pub query_cache: cache.Cache<str, str>
     pub metrics: transfusion_obs.Metrics
     pub last_tick_ns: u64
+    pub registry: AppRegistry
+    pub router: UrlRouter
+    pub middleware: MiddlewareStack
 }
 
-pub fn TransfusionApp.new(move db: bsqlite.Database, move cfg: TransfusionConfig) -> TransfusionApp needs { std.sys.Fs } fails { ratelimit.Error, cache.Error } {
+pub fn TransfusionApp.new_with(
+    move db: bsqlite.Database,
+    move cfg: TransfusionConfig,
+    move registry: AppRegistry,
+    move router: UrlRouter,
+    move middleware: MiddlewareStack,
+) -> TransfusionApp needs { std.sys.Fs } fails { ratelimit.Error, cache.Error } {
     let lim_cfg = ratelimit.KeyedConfig {
         rate: ratelimit.Rate.per_minute(cfg.rate_limit_rpm),
         burst: cfg.rate_limit_burst,
@@ -45,11 +54,20 @@ pub fn TransfusionApp.new(move db: bsqlite.Database, move cfg: TransfusionConfig
         query_cache: move qcache,
         metrics: transfusion_obs.Metrics.new(),
         last_tick_ns: 0u64,
+        registry: move registry,
+        router: move router,
+        middleware: move middleware,
     }
 }
 
+pub fn TransfusionApp.new(move db: bsqlite.Database, move cfg: TransfusionConfig) -> TransfusionApp needs { std.sys.Fs } fails { ratelimit.Error, cache.Error } {
+    let reg = default_app_registry()
+    let _ = load_apps_into_registry(cfg.apps_dir, mut reg)
+    TransfusionApp.new_with(move db, move cfg, move reg, UrlRouter.new(), MiddlewareStack.new())?
+}
+
 pub fn TransfusionApp.close(move app: TransfusionApp) needs { std.sys.Fs } {
-    let TransfusionApp { db, cfg: _, seq: _, limiter: _, query_cache: _, metrics: _, last_tick_ns: _ } = app
+    let TransfusionApp { db, cfg: _, seq: _, limiter: _, query_cache: _, metrics: _, last_tick_ns: _, registry: _, router: _, middleware: _ } = app
     bsqlite.Database.close(move db)
 }
 
@@ -317,8 +335,12 @@ pub fn check_request_head(mut h: TransfusionApp, head: http.RequestHead, rx: [u8
     if head.method is .Get && path == "/health" { return true }
     if !check_rate_limit(mut h, peer_key, "req_rl", date, true, mut tx) { return false }
     if head.method is .Options { return true }
+    if (head.method is .Get || head.method is .Head) && path.starts_with("/static/") { return true }
     if head.method is .Get && path == "/metrics" && h.cfg.public_metrics { return true }
     if is_public_path(path) || is_admin_path(path) { return true }
+    if h.router.match_route(method_name(head.method), path) is .Some((mpat, _)) {
+        if mpat.auth_policy == "public" { return true }
+    }
     if !h.cfg.require_auth { return true }
     if header_opt(rx, head, "Authorization") is .Some(ah) {
         if check_bearer(h.cfg, .Some(ah.clone())).ok { return true }
@@ -334,404 +356,6 @@ pub fn check_request_head(mut h: TransfusionApp, head: http.RequestHead, rx: [u8
     h.metrics.observe_request(401u16, 0u64)
     write_json_response(mut tx, 401u16, error_envelope("unauthorized", "missing Bearer token or session cookie", "Send Authorization header or POST /api/v1/auth/login.", false, "req_auth"), "req_auth", false, date, true)
     false
-}
-
-fn handle_admin_route(
-    mut h: TransfusionApp,
-    m: http.Method,
-    path: str,
-    query: str,
-    body_str: str,
-    rx: [u8],
-    head: http.RequestHead,
-    auth: AuthResult,
-    request_id: str,
-    date: [u8],
-    close: bool,
-    mut tx: std.bytes.Bytes,
-) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
-    if m is .Post && !media_type_is(rx, head, "application/x-www-form-urlencoded") {
-        write_html_response(mut tx, 415u16, "<h1>415 Unsupported Media Type</h1><p>Use application/x-www-form-urlencoded.</p>", request_id, [], date, close)
-        return
-    }
-    let form = if m is .Post { parse_form_urlencoded(body_str) } else { Map.new<str, str>() }
-    let form_csrf = form.lookup("csrf_token")
-    let hdr_csrf = header_opt(rx, head, "X-CSRF-Token")
-    let host_h = header_opt(rx, head, "Host")
-    let orig_h = header_opt(rx, head, "Origin")
-    let ref_h = header_opt(rx, head, "Referer")
-    let cname = csrf_cookie_name(h.cfg.cookie_secure)
-
-    if path == "/admin/login" {
-        if m is .Get {
-            let tok = random_token_hex(24u64) catch {
-                _ => {
-                    write_html_response(mut tx, 500u16, "<h1>500 Internal Server Error</h1><p>CSPRNG failure.</p>", request_id, [], date, close)
-                    return
-                },
-            }
-            let cookie = make_csrf_cookie(tok, 3600i64, h.cfg.cookie_secure)
-            write_html_response(mut tx, 200u16, render_login_page(tok, ""), request_id, [("Set-Cookie", cookie)], date, close)
-            return
-        }
-        if m is .Post {
-            let expected = cookie_value(header_opt(rx, head, "Cookie"), cname) ?? ""
-            if !verify_csrf(expected, hdr_csrf, form_csrf, host_h, orig_h, ref_h) {
-                let tok = random_token_hex(24u64) catch {
-                    _ => {
-                        write_html_response(mut tx, 500u16, "<h1>500 Internal Server Error</h1><p>CSPRNG failure.</p>", request_id, [], date, close)
-                        return
-                    },
-                }
-                write_html_response(mut tx, 403u16, render_login_page(tok, "CSRF verification failed."), request_id, [("Set-Cookie", make_csrf_cookie(tok, 3600i64, h.cfg.cookie_secure))], date, close)
-                return
-            }
-            let uname = form.lookup("username") ?? ""
-            let pw = form.lookup("password") ?? ""
-            let .Some(u) = authenticate_user(mut h.db, uname, pw) else {
-                let _ = try record_audit(mut h.db, request_id, uname, "admin.login_failed", "transfusion_sessions", "", false, 401u16)
-                let tok = random_token_hex(24u64) catch {
-                    _ => {
-                        write_html_response(mut tx, 500u16, "<h1>500 Internal Server Error</h1><p>CSPRNG failure.</p>", request_id, [], date, close)
-                        return
-                    },
-                }
-                write_html_response(mut tx, 401u16, render_login_page(tok, "Invalid username or password."), request_id, [("Set-Cookie", make_csrf_cookie(tok, 3600i64, h.cfg.cookie_secure))], date, close)
-                return
-            }
-            let .Some((raw_s, csrf_s)) = create_session(mut h.db, u.0, u.1, u.2, h.cfg.session_ttl_s) else {
-                write_html_response(mut tx, 500u16, render_login_page(expected, "Session creation failed."), request_id, [], date, close)
-                return
-            }
-            let _ = try record_audit(mut h.db, request_id, u.1, "admin.login", "transfusion_sessions", "${u.0}", false, 200u16)
-            write_redirect(mut tx, "/admin", request_id, [("Set-Cookie", make_session_cookie(raw_s, h.cfg.session_ttl_s, h.cfg.cookie_secure)), ("Set-Cookie", make_csrf_cookie(csrf_s, h.cfg.session_ttl_s, h.cfg.cookie_secure))], date, close)
-            return
-        }
-    }
-
-    if !auth.ok || !auth.is_session {
-        write_redirect(mut tx, "/admin/login", request_id, [], date, close)
-        return
-    }
-    if is_unsafe_method(m) && !verify_csrf(auth.csrf_token, hdr_csrf, form_csrf, host_h, orig_h, ref_h) {
-        write_html_response(mut tx, 403u16, "<h1>403 Forbidden</h1><p>CSRF token mismatch.</p>", request_id, [], date, close)
-        return
-    }
-
-    if m is .Post && path == "/admin/logout" {
-        delete_session(mut h.db, auth.session_hash)
-        let _ = try record_audit(mut h.db, request_id, auth.actor, "admin.logout", "transfusion_sessions", "", false, 303u16)
-        write_redirect(mut tx, "/admin/login", request_id, [("Set-Cookie", clear_session_cookie(h.cfg.cookie_secure)), ("Set-Cookie", clear_csrf_cookie(h.cfg.cookie_secure))], date, close)
-        return
-    }
-    if m is .Get && (path == "/admin" || path == "/admin/") {
-        write_html_response(mut tx, 200u16, render_dashboard(mut h.db, auth.actor, auth.csrf_token, h.query_cache.len()), request_id, [], date, close)
-        return
-    }
-    if path == "/admin/projects" {
-        if m is .Get {
-            write_html_response(mut tx, 200u16, render_projects_page(mut h.db, auth.actor, auth.csrf_token, ""), request_id, [], date, close)
-            return
-        }
-        if m is .Post {
-            let name = form.lookup("name") ?? ""
-            let slug = form.lookup("slug") ?? ""
-            let desc = form.lookup("description") ?? ""
-            let body = "{\"name\":${json_quote(name)},\"slug\":${json_quote(slug)},\"description\":${json_quote(desc)}}"
-            let r = run_resource_tx(mut h.db, "projects", "create", 0i64, body, false, auth.actor, "admin.create_project", "POST", path, "", "", request_id)
-            if r.status < 300u16 {
-                h.query_cache.clear()
-                write_redirect(mut tx, "/admin/projects", request_id, [], date, close)
-            } else {
-                write_html_response(mut tx, r.status, render_projects_page(mut h.db, auth.actor, auth.csrf_token, "Could not create project (check unique slug)."), request_id, [], date, close)
-            }
-            return
-        }
-    }
-    if m is .Post {
-        if parse_admin_action_id(path, "/admin/projects/", "/delete") is .Some(pid) {
-            if auth.role != "admin" {
-                write_html_response(mut tx, 403u16, "<h1>403 Forbidden</h1><p>Admin role required.</p>", request_id, [], date, close)
-                return
-            }
-            let r = run_resource_tx(mut h.db, "projects", "delete", pid, "{}", false, auth.actor, "admin.delete_project", "POST", path, "", "", request_id)
-            if r.status < 300u16 {
-                h.query_cache.clear()
-                write_redirect(mut tx, "/admin/projects", request_id, [], date, close)
-            } else {
-                write_html_response(mut tx, r.status, render_projects_page(mut h.db, auth.actor, auth.csrf_token, "Could not delete project."), request_id, [], date, close)
-            }
-            return
-        }
-    }
-    if path == "/admin/items" {
-        if m is .Get {
-            let q = query_param_raw(query, "q")
-            write_html_response(mut tx, 200u16, render_items_page(mut h.db, auth.actor, auth.csrf_token, q, ""), request_id, [], date, close)
-            return
-        }
-        if m is .Post {
-            let title = form.lookup("title") ?? ""
-            let status = form.lookup("status") ?? "open"
-            let prio_s = (form.lookup("priority") ?? "3").trim()
-            let prio = std.num.parse_i64(prio_s) catch {
-                _ => {
-                    write_html_response(mut tx, 400u16, render_items_page(mut h.db, auth.actor, auth.csrf_token, "", "Priority must be an integer 1..5."), request_id, [], date, close)
-                    return
-                },
-            }
-            let proj_s = (form.lookup("project_id") ?? "").trim()
-            let notes = form.lookup("notes") ?? ""
-            let proj_field = if proj_s.is_empty() { "" } else {
-                let pnum = std.num.parse_i64(proj_s) catch {
-                    _ => {
-                        write_html_response(mut tx, 400u16, render_items_page(mut h.db, auth.actor, auth.csrf_token, "", "Project ID must be a positive integer."), request_id, [], date, close)
-                        return
-                    },
-                }
-                ",\"project_id\":${pnum}"
-            }
-            let body = "{\"title\":${json_quote(title)},\"status\":${json_quote(status)},\"priority\":${prio},\"notes\":${json_quote(notes)}${proj_field}}"
-            let r = run_resource_tx(mut h.db, "items", "create", 0i64, body, false, auth.actor, "admin.create_item", "POST", path, "", "", request_id)
-            if r.status < 300u16 {
-                h.query_cache.clear()
-                write_redirect(mut tx, "/admin/items", request_id, [], date, close)
-            } else {
-                write_html_response(mut tx, r.status, render_items_page(mut h.db, auth.actor, auth.csrf_token, "", "Validation or FK error creating item."), request_id, [], date, close)
-            }
-            return
-        }
-    }
-    if m is .Post {
-        if parse_admin_action_id(path, "/admin/items/", "/status") is .Some(iid) {
-            let st = form.lookup("status") ?? "done"
-            let r = run_resource_tx(mut h.db, "items", "patch", iid, "{\"status\":${json_quote(st)}}", false, auth.actor, "admin.update_item", "POST", path, "", "", request_id)
-            if r.status < 300u16 {
-                h.query_cache.clear()
-                write_redirect(mut tx, "/admin/items", request_id, [], date, close)
-            } else {
-                write_html_response(mut tx, r.status, render_items_page(mut h.db, auth.actor, auth.csrf_token, "", "Could not update item status."), request_id, [], date, close)
-            }
-            return
-        }
-        if parse_admin_action_id(path, "/admin/items/", "/delete") is .Some(iid) {
-            if auth.role != "admin" {
-                write_html_response(mut tx, 403u16, "<h1>403 Forbidden</h1><p>Admin role required.</p>", request_id, [], date, close)
-                return
-            }
-            let r = run_resource_tx(mut h.db, "items", "delete", iid, "{}", false, auth.actor, "admin.delete_item", "POST", path, "", "", request_id)
-            if r.status < 300u16 {
-                h.query_cache.clear()
-                write_redirect(mut tx, "/admin/items", request_id, [], date, close)
-            } else {
-                write_html_response(mut tx, r.status, render_items_page(mut h.db, auth.actor, auth.csrf_token, "", "Could not delete item."), request_id, [], date, close)
-            }
-            return
-        }
-    }
-    if m is .Get && path == "/admin/jobs" {
-        if auth.role != "admin" || auth.tenant_id != "default" {
-            write_html_response(mut tx, 403u16, "<h1>403 Forbidden</h1><p>Default-tenant admin role required.</p>", request_id, [], date, close)
-            return
-        }
-        write_html_response(mut tx, 200u16, render_jobs_page(mut h.db, auth.actor, auth.csrf_token), request_id, [], date, close)
-        return
-    }
-    if m is .Post && path == "/admin/jobs/run" {
-        if auth.role != "admin" || auth.tenant_id != "default" {
-            write_html_response(mut tx, 403u16, "<h1>403 Forbidden</h1><p>Default-tenant admin role required.</p>", request_id, [], date, close)
-            return
-        }
-        let _ = run_due_jobs(mut h.db, h.cfg.idempotency_ttl_s, true)
-        let _ = try record_audit(mut h.db, request_id, auth.actor, "admin.run_jobs", "transfusion_jobs", "", false, 303u16)
-        write_redirect(mut tx, "/admin/jobs", request_id, [], date, close)
-        return
-    }
-    if m is .Post {
-        if parse_admin_action_id(path, "/admin/jobs/", "/replay") is .Some(jid) {
-            if auth.role != "admin" || auth.tenant_id != "default" {
-                write_html_response(mut tx, 403u16, "<h1>403 Forbidden</h1><p>Default-tenant admin role required.</p>", request_id, [], date, close)
-                return
-            }
-            let ok = replay_dead_letter_job(mut h.db, jid)
-            let _ = try record_audit(mut h.db, request_id, auth.actor, "admin.replay_job", "transfusion_jobs", "${jid}", false, if ok { 303u16 } else { 404u16 })
-            write_redirect(mut tx, "/admin/jobs", request_id, [], date, close)
-            return
-        }
-    }
-    if m is .Get && path == "/admin/outbox" {
-        if auth.role != "admin" || auth.tenant_id != "default" {
-            write_html_response(mut tx, 403u16, "<h1>403 Forbidden</h1><p>Default-tenant admin role required.</p>", request_id, [], date, close)
-            return
-        }
-        write_html_response(mut tx, 200u16, render_outbox_page(mut h.db, auth.actor, auth.csrf_token, ""), request_id, [], date, close)
-        return
-    }
-    if m is .Post {
-        if parse_admin_action_id(path, "/admin/outbox/", "/replay") is .Some(oid) {
-            if auth.role != "admin" || auth.tenant_id != "default" {
-                write_html_response(mut tx, 403u16, "<h1>403 Forbidden</h1><p>Default-tenant admin role required.</p>", request_id, [], date, close)
-                return
-            }
-            let ok = replay_outbox_event(mut h.db, oid)
-            let _ = try record_audit(mut h.db, request_id, auth.actor, "admin.replay_outbox", "transfusion_outbox", "${oid}", false, if ok { 303u16 } else { 404u16 })
-            if ok {
-                write_redirect(mut tx, "/admin/outbox", request_id, [], date, close)
-            } else {
-                write_html_response(mut tx, 404u16, render_outbox_page(mut h.db, auth.actor, auth.csrf_token, "Dead-letter outbox event not found."), request_id, [], date, close)
-            }
-            return
-        }
-    }
-    if path == "/admin/webhooks" {
-        if auth.role != "admin" || auth.tenant_id != "default" {
-            write_html_response(mut tx, 403u16, "<h1>403 Forbidden</h1><p>Default-tenant admin role required.</p>", request_id, [], date, close)
-            return
-        }
-        let enc_ok = h.cfg.encryption_key.len() == 64u64
-        if m is .Get {
-            write_html_response(mut tx, 200u16, render_webhooks_page(mut h.db, auth.actor, auth.csrf_token, "", enc_ok), request_id, [], date, close)
-            return
-        }
-        if m is .Post {
-            let url = form.lookup("url") ?? ""
-            let secret = form.lookup("secret") ?? ""
-            let events = (form.lookup("events") ?? "*").trim()
-            let ev_val = if events.is_empty() { "*" } else { events }
-            let body = "{\"url\":${json_quote(url)},\"secret\":${json_quote(secret)},\"events\":${json_quote(ev_val)}}"
-            let r = create_webhook(mut h.db, h.cfg, body, request_id)
-            let _ = try record_audit(mut h.db, request_id, auth.actor, "admin.create_webhook", "transfusion_webhooks", r.target_id, false, r.status)
-            if r.status < 300u16 {
-                write_redirect(mut tx, "/admin/webhooks", request_id, [], date, close)
-            } else {
-                write_html_response(mut tx, r.status, render_webhooks_page(mut h.db, auth.actor, auth.csrf_token, "Could not create webhook (check HTTPS :443 URL, 16+ char secret, and TRANSFUSION_ENCRYPTION_KEY).", enc_ok), request_id, [], date, close)
-            }
-            return
-        }
-    }
-    if m is .Get && path == "/admin/approvals" {
-        if auth.role != "admin" || auth.tenant_id != "default" {
-            write_html_response(mut tx, 403u16, "<h1>403 Forbidden</h1><p>Default-tenant admin role required.</p>", request_id, [], date, close)
-            return
-        }
-        write_html_response(mut tx, 200u16, render_approvals_page(mut h.db, auth.actor, auth.csrf_token, ""), request_id, [], date, close)
-        return
-    }
-    if m is .Post {
-        if parse_admin_action_id(path, "/admin/approvals/", "/approve") is .Some(aid) {
-            if auth.role != "admin" || auth.tenant_id != "default" {
-                write_html_response(mut tx, 403u16, "<h1>403 Forbidden</h1><p>Default-tenant admin role required.</p>", request_id, [], date, close)
-                return
-            }
-            let ok = approve_action(mut h.db, aid)
-            let _ = try record_audit(mut h.db, request_id, auth.actor, "admin.approve_action", "transfusion_approvals", "${aid}", false, if ok { 303u16 } else { 404u16 })
-            if ok {
-                write_redirect(mut tx, "/admin/approvals", request_id, [], date, close)
-            } else {
-                write_html_response(mut tx, 404u16, render_approvals_page(mut h.db, auth.actor, auth.csrf_token, "Pending approval not found or expired."), request_id, [], date, close)
-            }
-            return
-        }
-    }
-    if path == "/admin/api-keys" {
-        if auth.role != "admin" || auth.tenant_id != "default" {
-            write_html_response(mut tx, 403u16, "<h1>403 Forbidden</h1><p>Default-tenant admin role required.</p>", request_id, [], date, close)
-            return
-        }
-        if m is .Get {
-            write_html_response(mut tx, 200u16, render_api_keys_page(mut h.db, auth.actor, auth.csrf_token, "", ""), request_id, [], date, close)
-            return
-        }
-        if m is .Post {
-            let name = form.lookup("name") ?? ""
-            let role = form.lookup("role") ?? "agent"
-            let scopes = form.lookup("scopes") ?? "read,write"
-            let tenant = form.lookup("tenant_id") ?? "default"
-            let ttl_s = (form.lookup("ttl_s") ?? "86400").trim()
-            let ttl = if ttl_s.is_empty() { 0i64 } else {
-                std.num.parse_i64(ttl_s) catch {
-                    _ => {
-                        write_html_response(mut tx, 400u16, render_api_keys_page(mut h.db, auth.actor, auth.csrf_token, "TTL must be a non-negative integer.", ""), request_id, [], date, close)
-                        return
-                    },
-                }
-            }
-            match create_api_key(mut h.db, name, role, scopes, tenant, ttl) {
-                .Ok((kid, raw_key)) => {
-                    let _ = try record_audit(mut h.db, request_id, auth.actor, "admin.create_api_key", "transfusion_api_keys", "${kid}", false, 201u16)
-                    write_html_response(mut tx, 201u16, render_api_keys_page(mut h.db, auth.actor, auth.csrf_token, "", raw_key), request_id, [], date, close)
-                },
-                .Err(msg) => write_html_response(mut tx, 400u16, render_api_keys_page(mut h.db, auth.actor, auth.csrf_token, msg, ""), request_id, [], date, close),
-            }
-            return
-        }
-    }
-    if m is .Post {
-        if parse_admin_action_id(path, "/admin/api-keys/", "/revoke") is .Some(kid) {
-            if auth.role != "admin" || auth.tenant_id != "default" {
-                write_html_response(mut tx, 403u16, "<h1>403 Forbidden</h1><p>Default-tenant admin role required.</p>", request_id, [], date, close)
-                return
-            }
-            let ok = revoke_api_key(mut h.db, kid)
-            let _ = try record_audit(mut h.db, request_id, auth.actor, "admin.revoke_api_key", "transfusion_api_keys", "${kid}", false, if ok { 303u16 } else { 404u16 })
-            write_redirect(mut tx, "/admin/api-keys", request_id, [], date, close)
-            return
-        }
-    }
-    if m is .Get && path == "/admin/audit" {
-        if auth.role != "admin" || auth.tenant_id != "default" {
-            write_html_response(mut tx, 403u16, "<h1>403 Forbidden</h1><p>Default-tenant admin role required.</p>", request_id, [], date, close)
-            return
-        }
-        write_html_response(mut tx, 200u16, render_audit_page(mut h.db, auth.actor, auth.csrf_token), request_id, [], date, close)
-        return
-    }
-    if path == "/admin/users" {
-        if auth.role != "admin" || auth.tenant_id != "default" {
-            write_html_response(mut tx, 403u16, "<h1>403 Forbidden</h1><p>Default-tenant admin role required.</p>", request_id, [], date, close)
-            return
-        }
-        if m is .Get {
-            write_html_response(mut tx, 200u16, render_users_page(mut h.db, auth.actor, auth.csrf_token, ""), request_id, [], date, close)
-            return
-        }
-        if m is .Post {
-            let uname = form.lookup("username") ?? ""
-            let pw = form.lookup("password") ?? ""
-            let role = form.lookup("role") ?? "user"
-            match create_user(mut h.db, uname, pw, role) {
-                .Ok(uid) => {
-                    let _ = try record_audit(mut h.db, request_id, auth.actor, "admin.create_user", "transfusion_users", "${uid}", false, 303u16)
-                    write_redirect(mut tx, "/admin/users", request_id, [], date, close)
-                },
-                .Err(msg) => write_html_response(mut tx, 400u16, render_users_page(mut h.db, auth.actor, auth.csrf_token, msg), request_id, [], date, close),
-            }
-            return
-        }
-    }
-    if m is .Post {
-        if parse_admin_action_id(path, "/admin/users/", "/toggle") is .Some(uid) {
-            if auth.role != "admin" || auth.tenant_id != "default" {
-                write_html_response(mut tx, 403u16, "<h1>403 Forbidden</h1><p>Default-tenant admin role required.</p>", request_id, [], date, close)
-                return
-            }
-            let act_s = (form.lookup("active") ?? "0").trim()
-            let want_active = act_s == "1"
-            if !want_active {
-                if lookup_username_by_id(mut h.db, uid) is .Some(uname) {
-                    if uname == auth.actor {
-                        write_html_response(mut tx, 400u16, render_users_page(mut h.db, auth.actor, auth.csrf_token, "Cannot deactivate your own active account."), request_id, [], date, close)
-                        return
-                    }
-                }
-            }
-            let ok = set_user_active(mut h.db, uid, want_active)
-            let _ = try record_audit(mut h.db, request_id, auth.actor, "admin.toggle_user", "transfusion_users", "${uid}", false, if ok { 303u16 } else { 404u16 })
-            write_redirect(mut tx, "/admin/users", request_id, [], date, close)
-            return
-        }
-    }
-    write_html_response(mut tx, 404u16, "<h1>404 Not Found</h1>", request_id, [], date, close)
 }
 
 fn parse_response_status(tx: [u8]) -> u16 {
@@ -916,6 +540,18 @@ fn dispatch_request(
         return
     }
 
+    if (m is .Get || m is .Head) && path.starts_with("/static/") {
+        match resolve_static_file(h.cfg.static_dir, path) {
+            .Ok((ct, data)) => {
+                let empty_b = Vec.new<u8>()
+                let out_slice = if m is .Head { empty_b.view_of() } else { data.view_of() }
+                write_bytes_response(mut tx, 200u16, ct, out_slice, request_id, [("Cache-Control", "public, max-age=300")], date, close)
+            },
+            .Err(st) => write_full_response(mut tx, st, "text/plain; charset=utf-8", if st == 400u16 { "bad static path" } else if st == 413u16 { "static file too large" } else { "not found" }, request_id, [], date, close),
+        }
+        return
+    }
+
     let auth = resolve_auth(mut h, rx, head)
 
     if m is .Get && path == "/metrics" {
@@ -929,7 +565,7 @@ fn dispatch_request(
     }
 
     if is_admin_path(path) {
-        handle_admin_route(mut h, m, path, query, body_str, rx, head, auth, request_id, date, close, mut tx)
+        handle_admin_route(mut h, m, path, query, body_span, rx, head, auth, request_id, date, close, mut tx)
         return
     }
 
@@ -991,6 +627,13 @@ fn dispatch_request(
             close,
         )
         return
+    }
+
+    if h.router.match_route(m_str, path) is .Some((pub_pat, pub_params)) {
+        if pub_pat.auth_policy == "public" {
+            dispatch_custom_router_route(mut h, pub_pat, pub_params, m_str, path, query, body_str, rx, head, auth, request_id, date, close, mut tx)
+            return
+        }
     }
 
     if !auth.ok {
@@ -1478,8 +1121,8 @@ fn dispatch_request(
             return
         }
         if m is .Delete {
-            if !privileged || !has_scope(auth, "delete") {
-                write_json_response(mut tx, 403u16, error_envelope("forbidden", "admin or agent role with delete scope required to delete projects", "Sign in as an admin or agent account.", false, request_id), request_id, false, date, close)
+            if !user_has_model_perm(mut h.db, auth, "workspace", "projects", "delete") {
+                write_json_response(mut tx, 403u16, error_envelope("forbidden", "delete permission required for workspace.projects", "Sign in as an admin/agent account or grant workspace.delete_projects.", false, request_id), request_id, false, date, close)
                 return
             }
             handle_api_mutation(mut h, "projects", "delete", pid, m_str, path, query, body_str, rx, head, auth.actor, auth.tenant_id, "delete_project", request_id, date, close, mut tx)
@@ -1541,8 +1184,8 @@ fn dispatch_request(
             return
         }
         if m is .Delete {
-            if !privileged || !has_scope(auth, "delete") {
-                write_json_response(mut tx, 403u16, error_envelope("forbidden", "admin or agent role with delete scope required to delete items", "Sign in as an admin or agent account.", false, request_id), request_id, false, date, close)
+            if !user_has_model_perm(mut h.db, auth, "workspace", "items", "delete") {
+                write_json_response(mut tx, 403u16, error_envelope("forbidden", "delete permission required for workspace.items", "Sign in as an admin/agent account or grant workspace.delete_items.", false, request_id), request_id, false, date, close)
                 return
             }
             handle_api_mutation(mut h, "items", "delete", item_id, m_str, path, query, body_str, rx, head, auth.actor, auth.tenant_id, "delete_item", request_id, date, close, mut tx)
@@ -1550,6 +1193,11 @@ fn dispatch_request(
         }
         write_json_response(mut tx, 405u16, error_envelope("method_not_allowed", "method ${m_str} not allowed on ${path}", "Use GET, PATCH, or DELETE.", false, request_id), request_id, false, date, close)
         return
+    }
+    if path.starts_with("/api/v1/apps/") {
+        if handle_generic_app_api(mut h, m, m_str, path, query, body_str, rx, head, auth, request_id, date, close, mut tx) {
+            return
+        }
     }
     if m is .Post && path == "/mcp" {
         if !(has_scope(auth, "mcp") || has_scope(auth, "read") || has_scope(auth, "write") || has_scope(auth, "delete") || has_scope(auth, "admin")) {
@@ -1568,5 +1216,334 @@ fn dispatch_request(
         }
         return
     }
+    if h.router.match_route(m_str, path) is .Some((matched_pat, path_params)) {
+        if matched_pat.auth_policy == "admin" && auth.role != "admin" {
+            write_json_response(mut tx, 403u16, error_envelope("forbidden", "admin role required", "Sign in as an admin account.", false, request_id), request_id, false, date, close)
+            return
+        }
+        dispatch_custom_router_route(mut h, matched_pat, path_params, m_str, path, query, body_str, rx, head, auth, request_id, date, close, mut tx)
+        return
+    }
     write_json_response(mut tx, 404u16, error_envelope("not_found", "no route for ${m_str} ${path}", "Inspect GET /.well-known/agent.json or GET /openapi.json.", false, request_id), request_id, false, date, close)
+}
+
+fn dispatch_custom_router_route(
+    mut h: TransfusionApp,
+    matched_pat: UrlPattern,
+    move path_params: Map<str, str>,
+    m_str: str,
+    path: str,
+    query: str,
+    body_str: str,
+    rx: [u8],
+    head: http.RequestHead,
+    auth: AuthResult,
+    request_id: str,
+    date: [u8],
+    close: bool,
+    mut tx: std.bytes.Bytes,
+) needs { std.sys.Fs } {
+    let form_map = if media_type_is(rx, head, "application/x-www-form-urlencoded") {
+        parse_form_urlencoded(body_str)
+    } else {
+        Map.new<str, str>()
+    }
+    let req_headers = Map.new<str, str>()
+    if header_opt(rx, head, "Host") is .Some(hv) { req_headers.insert("host", hv) }
+    if header_opt(rx, head, "Content-Type") is .Some(cv) { req_headers.insert("content-type", cv) }
+    let rreq = RouteRequest {
+        method: m_str.clone(),
+        path: path.clone(),
+        query: query.clone(),
+        params: move path_params,
+        headers: move req_headers,
+        form: move form_map,
+        body: body_str.clone(),
+        actor: auth.actor.clone(),
+        role: auth.role.clone(),
+        tenant_id: auth.tenant_id.clone(),
+    }
+    let mw_ctx = MiddlewareCtx { req: rreq, extra_headers: [] }
+    let early: Option<RouteResponse> = .None
+    for bi: u64 in 0..h.middleware.before.len() {
+        let hook = h.middleware.before[bi]
+        if hook(mut mw_ctx) is .Some(resp) {
+            early = .Some(RouteResponse {
+                status: resp.status,
+                content_type: resp.content_type.clone(),
+                body: resp.body.clone(),
+                headers: resp.headers.clone(),
+            })
+            break
+        }
+    }
+    let final_resp = match early {
+        .Some(er) => move er,
+        .None => eval_route_handler(matched_pat.handler, mw_ctx.req, h.cfg.templates_dir),
+    }
+    for ai: u64 in 0..h.middleware.after.len() {
+        let ahook = h.middleware.after[ai]
+        ahook(mw_ctx.req, mut final_resp)
+    }
+    let out_hdrs = Vec.new<(str, str)>()
+    for hi: u64 in 0..mw_ctx.extra_headers.len() {
+        out_hdrs.push(mw_ctx.extra_headers[hi].clone())
+    }
+    for hi: u64 in 0..final_resp.headers.len() {
+        out_hdrs.push(final_resp.headers[hi].clone())
+    }
+    write_full_response(mut tx, final_resp.status, final_resp.content_type, final_resp.body, request_id, out_hdrs.view_of(), date, close)
+}
+
+fn eval_route_handler(handler: RouteHandlerKind, req: RouteRequest, templates_dir: str) -> RouteResponse needs { std.sys.Fs } {
+    if handler is .PureView { func } {
+        let out = func(req)
+        return RouteResponse {
+            status: out.status,
+            content_type: out.content_type.clone(),
+            body: out.body.clone(),
+            headers: out.headers.clone(),
+        }
+    }
+    if handler is .TemplateView { template_name, context } {
+        let tctx = TemplateContext.new()
+        for ci: u64 in 0..context.len() {
+            tctx.set(context[ci].0, context[ci].1)
+        }
+        tctx.set("actor", req.actor)
+        tctx.set("role", req.role)
+        match render_template_file(templates_dir, template_name, tctx) {
+            .Ok(rendered) => { return RouteResponse.html(rendered) },
+            .Err(em) => { return RouteResponse.text(500u16, "Template error: ${em}") },
+        }
+    }
+    if handler is .RedirectView { target, permanent } {
+        let st = if permanent { 301u16 } else { 303u16 }
+        let hdrs = Vec.new<(str, str)>()
+        hdrs.push(("Location", target.clone()))
+        return RouteResponse {
+            status: st,
+            content_type: "text/plain; charset=utf-8",
+            body: "",
+            headers: move hdrs,
+        }
+    }
+    if handler is .JsonView { status, body } {
+        return RouteResponse.json(status, body)
+    }
+    RouteResponse.text(404u16, "not found")
+}
+
+fn decode_json_object_to_form(body_json: str, spec: ModelAdminSpec, base: Option<Map<str, str>>) -> Result<Map<str, str>, str> {
+    let out = match base {
+        .Some(m) => m.clone(),
+        .None => Map.new<str, str>(),
+    }
+    let b: [u8] = body_json
+    let cur = std.json.Cursor.new(b)
+    let rk = cur.kind() catch { _ => return .Err("invalid JSON payload") }
+    if !(rk is .Object) {
+        return .Err("expected JSON object")
+    }
+    for i: u64 in 0..spec.field_specs.len() {
+        let fs = spec.field_specs[i]
+        if !fs.editable { continue }
+        let .Some(orm_f) = spec.model.find_field(fs.name) else { continue }
+        match orm_f.kind {
+            .Integer => {
+                if (try cur.opt_i64(fs.name)) is .Ok(.Some(n)) {
+                    out.insert(fs.name.clone(), "${n}")
+                }
+            },
+            .Bool => {
+                if (try cur.opt_bool(fs.name)) is .Ok(.Some(bv)) {
+                    out.insert(fs.name.clone(), if bv { "true" } else { "false" })
+                }
+            },
+            .Real => {
+                if (try cur.opt_f64(fs.name)) is .Ok(.Some(xv)) {
+                    out.insert(fs.name.clone(), "${xv}")
+                }
+            },
+            _ => {
+                if (try cur.opt_str(fs.name)) is .Ok(.Some(sv)) {
+                    out.insert(fs.name.clone(), move sv)
+                }
+            },
+        }
+    }
+    .Ok(move out)
+}
+
+fn handle_generic_app_api(
+    mut h: TransfusionApp,
+    m: http.Method,
+    m_str: str,
+    path: str,
+    query: str,
+    body_str: str,
+    rx: [u8],
+    head: http.RequestHead,
+    auth: AuthResult,
+    request_id: str,
+    date: [u8],
+    close: bool,
+    mut tx: std.bytes.Bytes,
+) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let rest = path[13u64..path.len()].clone()
+    let segs = rest.split("/")
+    if segs.len() != 2u64 && segs.len() != 3u64 { return false }
+    let app_lbl = segs[0].clone()
+    let model_nm = segs[1].clone()
+    let .Some(spec) = h.registry.find_model(app_lbl, model_nm) else { return false }
+    let tenant = auth.tenant_id.clone()
+
+    if segs.len() == 2u64 {
+        if m is .Get {
+            if !user_has_model_perm(mut h.db, auth, app_lbl, model_nm, "view") {
+                write_json_response(mut tx, 403u16, error_envelope("forbidden", "view permission required for ${app_lbl}.${model_nm}", "Request read scope and model permission.", false, request_id), request_id, false, date, close)
+                return true
+            }
+            let search = query_param_raw(query, "search")
+            let sort = query_param_raw(query, "sort")
+            let page = parse_page_param(query)
+            let filters = extract_filter_params(query)
+            let q_leg = query_param_raw(query, "q")
+            match registry_list_rows(mut h.db, spec, tenant, search, filters, sort, page, ADMIN_PAGE_SIZE, q_leg) {
+                .Ok(res) => write_json_response(mut tx, 200u16, registry_list_json(spec, res), request_id, false, date, close),
+                .Err(em) => write_json_response(mut tx, 400u16, error_envelope("invalid_query", em, "Check search/filter/sort parameters.", false, request_id), request_id, false, date, close),
+            }
+            return true
+        }
+        if m is .Post {
+            if !user_has_model_perm(mut h.db, auth, app_lbl, model_nm, "add") {
+                write_json_response(mut tx, 403u16, error_envelope("forbidden", "add permission required for ${app_lbl}.${model_nm}", "Request write scope and model permission.", false, request_id), request_id, false, date, close)
+                return true
+            }
+            if !media_type_is(rx, head, "application/json") {
+                write_json_response(mut tx, 415u16, error_envelope("unsupported_media_type", "Content-Type must be application/json", "Send 'Content-Type: application/json'.", false, request_id), request_id, false, date, close)
+                return true
+            }
+            let form_map = match decode_json_object_to_form(body_str, spec, .None) {
+                .Ok(fm) => move fm,
+                .Err(em) => {
+                    write_json_response(mut tx, 400u16, error_envelope("invalid_json", em, "Send a JSON object matching model fields.", false, request_id), request_id, false, date, close)
+                    return true
+                },
+            }
+            match validate_model_form(mut h.db, spec, form_map, tenant, .None) {
+                .Ok(assigns) => match registry_create_row(mut h.db, spec, move assigns, auth.actor, tenant) {
+                    .Ok(new_id) => {
+                        h.query_cache.clear()
+                        let _ = try record_audit(mut h.db, request_id, auth.actor, "apps.create_${model_nm}", spec.model.table, "${new_id}", false, 201u16)
+                        let created = registry_get_row(mut h.db, spec, new_id, tenant)
+                        let body = match created {
+                            .Ok(.Some(row)) => registry_row_json(spec, row),
+                            _ => "{\"id\":${new_id}}",
+                        }
+                        write_json_response(mut tx, 201u16, body, request_id, false, date, close)
+                    },
+                    .Err(em) => write_json_response(mut tx, 409u16, error_envelope("conflict", em, "Check unique or FK constraints.", false, request_id), request_id, false, date, close),
+                },
+                .Err(fs) => {
+                    let msg = "validation failed"
+                    let fkeys = fs.field_errors.keys()
+                    if fkeys.len() > 0u64 {
+                        msg = fs.field_errors.lookup(fkeys[0]) ?? "validation failed"
+                    }
+                    write_json_response(mut tx, 400u16, error_envelope("validation_error", msg, "Inspect field constraints.", false, request_id), request_id, false, date, close)
+                },
+            }
+            return true
+        }
+        write_json_response(mut tx, 405u16, error_envelope("method_not_allowed", "method ${m_str} not allowed on ${path}", "Use GET or POST.", false, request_id), request_id, false, date, close)
+        return true
+    }
+
+    // segs.len() == 3 => /:id
+    if !is_ascii_digits(segs[2]) { return false }
+    let oid = std.num.parse_i64(segs[2]) catch { _ => return false }
+    if oid <= 0i64 { return false }
+    if m is .Get {
+        if !user_has_model_perm(mut h.db, auth, app_lbl, model_nm, "view") {
+            write_json_response(mut tx, 403u16, error_envelope("forbidden", "view permission required", "Request read scope and model permission.", false, request_id), request_id, false, date, close)
+            return true
+        }
+        match registry_get_row(mut h.db, spec, oid, tenant) {
+            .Ok(.Some(row)) => write_json_response(mut tx, 200u16, registry_row_json(spec, row), request_id, false, date, close),
+            .Ok(.None) => write_json_response(mut tx, 404u16, error_envelope("not_found", "${app_lbl}.${model_nm} #${oid} not found", "Check id.", false, request_id), request_id, false, date, close),
+            .Err(em) => write_json_response(mut tx, 500u16, error_envelope("db_error", em, "Retry.", true, request_id), request_id, false, date, close),
+        }
+        return true
+    }
+    if m is .Patch {
+        if !user_has_model_perm(mut h.db, auth, app_lbl, model_nm, "change") {
+            write_json_response(mut tx, 403u16, error_envelope("forbidden", "change permission required", "Request write scope and model permission.", false, request_id), request_id, false, date, close)
+            return true
+        }
+        if !media_type_is(rx, head, "application/json") {
+            write_json_response(mut tx, 415u16, error_envelope("unsupported_media_type", "Content-Type must be application/json", "Send 'Content-Type: application/json'.", false, request_id), request_id, false, date, close)
+            return true
+        }
+        let existing = match registry_get_row(mut h.db, spec, oid, tenant) {
+            .Ok(.Some(row)) => move row,
+            .Ok(.None) => {
+                write_json_response(mut tx, 404u16, error_envelope("not_found", "${app_lbl}.${model_nm} #${oid} not found", "Check id.", false, request_id), request_id, false, date, close)
+                return true
+            },
+            .Err(em) => {
+                write_json_response(mut tx, 500u16, error_envelope("db_error", em, "Retry.", true, request_id), request_id, false, date, close)
+                return true
+            },
+        }
+        let merged = match decode_json_object_to_form(body_str, spec, .Some(existing)) {
+            .Ok(fm) => move fm,
+            .Err(em) => {
+                write_json_response(mut tx, 400u16, error_envelope("invalid_json", em, "Send a JSON object.", false, request_id), request_id, false, date, close)
+                return true
+            },
+        }
+        match validate_model_form(mut h.db, spec, merged, tenant, .Some(oid)) {
+            .Ok(assigns) => match registry_update_row(mut h.db, spec, oid, move assigns, auth.actor, tenant) {
+                .Ok(_) => {
+                    h.query_cache.clear()
+                    let _ = try record_audit(mut h.db, request_id, auth.actor, "apps.update_${model_nm}", spec.model.table, "${oid}", false, 200u16)
+                    let updated = registry_get_row(mut h.db, spec, oid, tenant)
+                    let body = match updated {
+                        .Ok(.Some(row)) => registry_row_json(spec, row),
+                        _ => "{\"id\":${oid}}",
+                    }
+                    write_json_response(mut tx, 200u16, body, request_id, false, date, close)
+                },
+                .Err(em) => write_json_response(mut tx, 409u16, error_envelope("conflict", em, "Check constraints.", false, request_id), request_id, false, date, close),
+            },
+            .Err(fs) => {
+                let msg = "validation failed"
+                let fkeys = fs.field_errors.keys()
+                if fkeys.len() > 0u64 {
+                    msg = fs.field_errors.lookup(fkeys[0]) ?? "validation failed"
+                }
+                write_json_response(mut tx, 400u16, error_envelope("validation_error", msg, "Inspect field constraints.", false, request_id), request_id, false, date, close)
+            },
+        }
+        return true
+    }
+    if m is .Delete {
+        if !user_has_model_perm(mut h.db, auth, app_lbl, model_nm, "delete") {
+            write_json_response(mut tx, 403u16, error_envelope("forbidden", "delete permission required", "Request delete scope and model permission.", false, request_id), request_id, false, date, close)
+            return true
+        }
+        match registry_delete_row(mut h.db, spec, oid, auth.actor, tenant) {
+            .Ok(true) => {
+                h.query_cache.clear()
+                let _ = try record_audit(mut h.db, request_id, auth.actor, "apps.delete_${model_nm}", spec.model.table, "${oid}", false, 200u16)
+                write_json_response(mut tx, 200u16, "{\"deleted\":true,\"id\":${oid}}", request_id, false, date, close)
+            },
+            .Ok(false) => write_json_response(mut tx, 404u16, error_envelope("not_found", "${app_lbl}.${model_nm} #${oid} not found", "Check id.", false, request_id), request_id, false, date, close),
+            .Err(em) => write_json_response(mut tx, 409u16, error_envelope("conflict", em, "Cannot delete due to constraint.", false, request_id), request_id, false, date, close),
+        }
+        return true
+    }
+    write_json_response(mut tx, 405u16, error_envelope("method_not_allowed", "method ${m_str} not allowed on ${path}", "Use GET, PATCH, or DELETE.", false, request_id), request_id, false, date, close)
+    true
 }

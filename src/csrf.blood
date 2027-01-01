@@ -161,3 +161,75 @@ pub fn clear_csrf_cookie(secure: bool) -> str {
     let sec = if secure { "; Secure" } else { "" }
     "${csrf_cookie_name(secure)}=; Path=/; SameSite=Lax; Max-Age=0${sec}"
 }
+
+pub const FLASH_COOKIE: str = "transfusion_flash"
+
+pub fn percent_encode_component(raw: str) -> str {
+    let hex = "0123456789ABCDEF"
+    let hb: [u8] = hex
+    let b: [u8] = raw
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    for i: u64 in 0..b.len() {
+        let c = b[i]
+        let unreserved = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~'
+        if unreserved {
+            out.push_byte(c)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hb[(c >> 4u8).to_u64()])
+            out.push_byte(hb[(c & 0x0fu8).to_u64()])
+        }
+    }
+    out.to_str() ?? ""
+}
+
+pub fn parse_form_multimap(body: str) -> Map<str, Vec<str>> {
+    let m = Map.new<str, Vec<str>>()
+    if body.is_empty() { return move m }
+    let parts = body.split("&")
+    for i: u64 in 0..parts.len() {
+        let p = parts[i].clone()
+        if p.is_empty() { continue }
+        if (try p.find("=")) is .Ok(eq) {
+            let k = percent_decode_form(p[0..eq].clone())
+            let v = percent_decode_form(p[eq + 1u64..p.len()].clone())
+            let cur = m.lookup(k) ?? Vec.new<str>()
+            cur.push(move v)
+            m.insert(move k, move cur)
+        }
+    }
+    move m
+}
+
+pub fn flash_cookie_name(secure: bool) -> str {
+    if secure { "__Host-${FLASH_COOKIE}" } else { FLASH_COOKIE }
+}
+
+pub fn make_flash_cookie(msg: str, secure: bool) -> str {
+    let b: [u8] = msg
+    let lim = if b.len() > 256u64 { 256u64 } else { b.len() }
+    let clean = std.bytes.Bytes.with_capacity(lim)
+    for i: u64 in 0..lim {
+        let c = b[i]
+        if c >= 0x20u8 && c != 0x7fu8 {
+            clean.push_byte(c)
+        } else {
+            clean.push_byte(' ')
+        }
+    }
+    let encoded = percent_encode_component(clean.to_str() ?? "")
+    let sec = if secure { "; Secure" } else { "" }
+    "${flash_cookie_name(secure)}=${encoded}; Path=/; HttpOnly; SameSite=Lax; Max-Age=60${sec}"
+}
+
+pub fn clear_flash_cookie(secure: bool) -> str {
+    let sec = if secure { "; Secure" } else { "" }
+    "${flash_cookie_name(secure)}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${sec}"
+}
+
+pub fn read_flash_cookie(cookie_header: Option<str>, secure: bool) -> Option<str> {
+    let .Some(raw) = cookie_value(cookie_header, flash_cookie_name(secure)) else { return .None }
+    if raw.is_empty() { return .None }
+    let decoded = percent_decode_form(raw)
+    if decoded.is_empty() { .None } else { .Some(move decoded) }
+}

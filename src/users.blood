@@ -252,6 +252,65 @@ pub fn change_user_password(
     }
 }
 
+pub fn get_user_by_id(mut db: bsqlite.Database, user_id: i64) -> Option<(i64, str, str, bool, i64)> needs { std.sys.Fs } {
+    if user_id <= 0i64 { return .None }
+    let rs = db.query_params(
+        "SELECT id, username, role, is_active, created_at FROM transfusion_users WHERE id = ? LIMIT 1",
+        [.Int(user_id)],
+    ) catch { _ => return .None }
+    let .Some(row) = rs.get(0u64) else { return .None }
+    .Some((cell_i64(row, 0u64), cell_str(row, 1u64), cell_str(row, 2u64), cell_i64(row, 3u64) != 0i64, cell_i64(row, 4u64)))
+}
+
+pub fn update_user_role_and_active(
+    mut db: bsqlite.Database,
+    user_id: i64,
+    role: str,
+    active: bool,
+    actor_username: str,
+) -> Result<(), str> needs { std.sys.Fs } {
+    if user_id <= 0i64 { return .Err("invalid user id") }
+    if !is_valid_role(role) { return .Err("role must be admin, user, or agent") }
+    let err_msg = ""
+    let ok = true
+    let _ = db.transaction_immediate() { tx =>
+        let rs = tx.query_params("SELECT username FROM transfusion_users WHERE id = ? LIMIT 1", [.Int(user_id)])?
+        let .Some(row) = rs.get(0u64) else {
+            err_msg = "user not found"
+            fail bsqlite.Error.Constraint
+        }
+        let target_name = cell_str(row, 0u64)
+        if target_name == actor_username {
+            if !active {
+                err_msg = "cannot deactivate your own active account"
+                fail bsqlite.Error.Constraint
+            }
+            if role != "admin" {
+                err_msg = "cannot remove admin role from your own account"
+                fail bsqlite.Error.Constraint
+            }
+        }
+        let _ = tx.exec_params(
+            "UPDATE transfusion_users SET role = ?, is_active = ? WHERE id = ?",
+            [.Text(std.bytes.of_str(role)), .Int(if active { 1i64 } else { 0i64 }), .Int(user_id)],
+        )?
+        if !active {
+            let _ = tx.exec_params("DELETE FROM transfusion_sessions WHERE user_id = ?", [.Int(user_id)])?
+        }
+        true
+    } catch {
+        _ => {
+            ok = false
+            false
+        },
+    }
+    if ok {
+        .Ok(())
+    } else {
+        .Err(if err_msg.is_empty() { "database error updating user" } else { move err_msg })
+    }
+}
+
 /// Lists user metadata without password hashes.
 pub fn list_users_json(mut db: bsqlite.Database, limit: u64) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
     let capped: i64 = if limit == 0u64 { 50i64 } else if limit > 200u64 { 200i64 } else { limit.to_i64() }

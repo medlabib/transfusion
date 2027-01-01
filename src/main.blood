@@ -166,6 +166,34 @@ fn apply_cli_overrides(mut cfg: TransfusionConfig, args: [str]) -> Result<CliFla
             if i + 1u64 >= args.len() { return .Err("--redis-url requires a value") }
             flags.redis_url = args[i + 1u64].clone()
             i += 2u64
+        } else if a == "--apps-dir" {
+            if i + 1u64 >= args.len() { return .Err("--apps-dir requires a value") }
+            if (try reject_ctl_cfg(args[i + 1u64], "apps_dir")) is .Err(err) {
+                return .Err(format_config_error(err))
+            }
+            cfg.apps_dir = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--static-dir" {
+            if i + 1u64 >= args.len() { return .Err("--static-dir requires a value") }
+            if (try reject_ctl_cfg(args[i + 1u64], "static_dir")) is .Err(err) {
+                return .Err(format_config_error(err))
+            }
+            cfg.static_dir = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--templates-dir" {
+            if i + 1u64 >= args.len() { return .Err("--templates-dir requires a value") }
+            if (try reject_ctl_cfg(args[i + 1u64], "templates_dir")) is .Err(err) {
+                return .Err(format_config_error(err))
+            }
+            cfg.templates_dir = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--media-dir" {
+            if i + 1u64 >= args.len() { return .Err("--media-dir requires a value") }
+            if (try reject_ctl_cfg(args[i + 1u64], "media_dir")) is .Err(err) {
+                return .Err(format_config_error(err))
+            }
+            cfg.media_dir = args[i + 1u64].clone()
+            i += 2u64
         } else if !a.starts_with("-") && flags.subcmd.is_empty() {
             flags.subcmd = a.clone()
             i += 1u64
@@ -244,7 +272,7 @@ fn run_mcp_stdio(mut db: bsqlite.Database, cfg: TransfusionConfig) needs { std.s
 }
 
 fn usage() -> str {
-    "transfusion ${VERSION} - agent-first batteries-included backend in Blood\n\nCommands:\n  serve [--host H] [--port P] [--db PATH] [--dev] [--tls-cert CERT --tls-key KEY]\n  dev [--host H] [--port P] [--db PATH] [--watch PATH] [--check-once]\n  redis-serve [--host H] [--port P] [--aof PATH]\n  probe [--db-url URL] [--redis-url URL]\n  startproject <dir>\n  startapp <name> [--out DIR]\n  apps list [--dir DIR]\n  makemigrations <app> [--fields f1:type,f2:type] [--name LABEL] [--out DIR]\n  showmigrations [--db PATH]\n  new <dir>\n  scaffold model <name> [--fields f1:type,f2:type] [--out DIR] [--stdout]\n  config check\n  migrate [--db PATH]\n  check [--deploy] [--db PATH]\n  dumpdata [--db PATH]\n  loaddata [--db PATH] [--file PATH]\n  fixtures load [--db PATH] [--file PATH]\n  createsuperuser --username U [--password P] [--role admin|user|agent] [--db PATH]\n  changepassword --username U [--password P] [--db PATH]\n  jobs list|run [--db PATH]\n  webhooks dispatch [--db PATH]\n  routes | showurls\n  schema graphql|openapi|json|agent|asyncapi|proto\n  sdk ts\n  mcp --stdio [--db PATH]\n  manage <command> [args...]\n  doctor\n"
+    "transfusion ${VERSION} - agent-first batteries-included backend in Blood\n\nCommands:\n  serve [--host H] [--port P] [--db PATH] [--apps-dir D] [--static-dir D] [--templates-dir D] [--media-dir D] [--dev] [--tls-cert CERT --tls-key KEY]\n  dev [--host H] [--port P] [--db PATH] [--watch PATH] [--check-once]\n  redis-serve [--host H] [--port P] [--aof PATH]\n  probe [--db-url URL] [--redis-url URL]\n  startproject <dir>\n  startapp <name> [--fields f1:type,f2:type] [--out DIR]\n  apps list [--dir DIR]\n  makemigrations <app> [--fields f1:type,f2:type] [--name LABEL] [--out DIR]\n  showmigrations [--db PATH] [--apps-dir D]\n  new <dir>\n  scaffold model <name> [--fields f1:type,f2:type] [--out DIR] [--stdout]\n  config check\n  migrate [--db PATH] [--apps-dir D]\n  check [--deploy] [--db PATH]\n  dumpdata [--db PATH]\n  loaddata [--db PATH] [--file PATH]\n  fixtures load [--db PATH] [--file PATH]\n  createsuperuser --username U [--password P] [--role admin|user|agent] [--db PATH]\n  changepassword --username U [--password P] [--db PATH]\n  jobs list|run [--db PATH]\n  webhooks dispatch [--db PATH]\n  routes | showurls\n  schema graphql|openapi|json|agent|asyncapi|proto\n  sdk ts\n  mcp --stdio [--db PATH]\n  manage <command> [args...]\n  doctor\n"
 }
 
 fn fail_exit(msg: str) needs { std.sys.Stdio, std.sys.Process } {
@@ -252,7 +280,12 @@ fn fail_exit(msg: str) needs { std.sys.Stdio, std.sys.Process } {
     std.sys.Process.exit(1u8)
 }
 
-fn run_serve(move cfg: TransfusionConfig) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process, std.sys.Env, std.os.Libc } {
+fn run_serve_with(
+    move cfg: TransfusionConfig,
+    move reg: AppRegistry,
+    move router: UrlRouter,
+    move mw: MiddlewareStack,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process, std.sys.Env, std.os.Libc } {
     if cfg.require_auth && cfg.api_key.is_empty() {
         fail_exit("TRANSFUSION_API_KEY is required when require_auth=true (pass --dev for local unauthenticated mode)")
     }
@@ -280,13 +313,17 @@ fn run_serve(move cfg: TransfusionConfig) needs { std.sys.Net, std.sys.Poll, std
     }
     match (try open_db(cfg.db_path)) {
         .Ok(db) => {
-            if (try migrate(mut db)) is .Err(_) {
+            if migrate_all(mut db, cfg.apps_dir) is .Err(em) {
                 bsqlite.Database.close(move db)
-                fail_exit("migration failed")
+                fail_exit(em)
                 return
             }
             ensure_default_jobs(mut db)
             bootstrap_admin_from_env(mut db)
+            let warnings = load_apps_into_registry(cfg.apps_dir, mut reg)
+            for wi: u64 in 0..warnings.len() {
+                std.sys.Stdio.eprintln("warning: ${warnings[wi]}")
+            }
             let listener = match (try http.listen_on(addr, cfg.port)) {
                 .Ok(fd) => fd,
                 .Err(_) => {
@@ -297,7 +334,7 @@ fn run_serve(move cfg: TransfusionConfig) needs { std.sys.Net, std.sys.Poll, std
             }
             defer std.sys.Net.close_quiet(move listener)
             let actual_port = std.sys.Net.local_port(listener) catch { _ => cfg.port }
-            let app = TransfusionApp.new(move db, move cfg) catch {
+            let app = TransfusionApp.new_with(move db, move cfg, move reg, move router, move mw) catch {
                 _ => {
                     fail_exit("failed to initialize rate limiter or cache")
                     return
@@ -331,8 +368,11 @@ fn run_serve(move cfg: TransfusionConfig) needs { std.sys.Net, std.sys.Poll, std
     }
 }
 
-pub fn main() {
-    provide { std.sys.Host, std.os.Libc } {
+pub fn run_cli_with_registry(
+    move reg: AppRegistry,
+    move router: UrlRouter,
+    move mw: MiddlewareStack,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Dns, std.sys.TlsRoots, std.os.Libc } {
         let args = collect_args()
         if args.len() > 0u64 && args[0] == "manage" {
             let shifted = Vec.new<str>()
@@ -404,12 +444,17 @@ pub fn main() {
         if cmd == "startapp" {
             let a_name = ""
             let a_out = "."
+            let a_fields = ""
             let i: u64 = 1u64
             while i < args.len() {
                 let a = args[i]
                 if a == "--out" || a == "--dir" {
                     if i + 1u64 >= args.len() { fail_exit("${a} requires a value"); return }
                     a_out = args[i + 1u64].clone()
+                    i += 2u64
+                } else if a == "--fields" {
+                    if i + 1u64 >= args.len() { fail_exit("--fields requires a value"); return }
+                    a_fields = args[i + 1u64].clone()
                     i += 2u64
                 } else if !a.starts_with("-") && a_name.is_empty() {
                     a_name = a.clone()
@@ -420,10 +465,10 @@ pub fn main() {
                 }
             }
             if a_name.is_empty() {
-                fail_exit("use: transfusion startapp <name> [--out DIR]")
+                fail_exit("use: transfusion startapp <name> [--fields f1:type,f2:type] [--out DIR]")
                 return
             }
-            match startapp(a_name, a_out) {
+            match startapp_with_fields(a_name, a_out, a_fields) {
                 .Ok(msg) => println_out(msg),
                 .Err(msg) => fail_exit(msg),
             }
@@ -598,6 +643,22 @@ pub fn main() {
                     fail_exit(format_config_error(err))
                     return
                 }
+                if (try reject_ctl_cfg(cfg.apps_dir, "apps_dir")) is .Err(err) {
+                    fail_exit(format_config_error(err))
+                    return
+                }
+                if (try reject_ctl_cfg(cfg.static_dir, "static_dir")) is .Err(err) {
+                    fail_exit(format_config_error(err))
+                    return
+                }
+                if (try reject_ctl_cfg(cfg.templates_dir, "templates_dir")) is .Err(err) {
+                    fail_exit(format_config_error(err))
+                    return
+                }
+                if (try reject_ctl_cfg(cfg.media_dir, "media_dir")) is .Err(err) {
+                    fail_exit(format_config_error(err))
+                    return
+                }
                 let tls_any = !cfg.tls_cert.is_empty() || !cfg.tls_key.is_empty()
                 if tls_any && (cfg.tls_cert.is_empty() || cfg.tls_key.is_empty()) {
                     fail_exit("both --tls-cert and --tls-key are required when TLS is configured")
@@ -611,6 +672,10 @@ pub fn main() {
             },
             "routes" | "showurls" => {
                 let _ = try std.sys.Stdio.write_out(routes_table())
+                let custom_tbl = router.format_routes_table()
+                if !custom_tbl.is_empty() {
+                    let _ = try std.sys.Stdio.write_out(custom_tbl)
+                }
             },
             "redis-serve" => {
                 let addr = parse_ipv4(cfg.host) catch {
@@ -685,7 +750,7 @@ pub fn main() {
                 println_out("encryption:  ${if cfg.encryption_key.len() == 64u64 { "enabled (AES-256-GCM)" } else { "disabled" }}")
                 println_out("metrics:     ${if cfg.public_metrics { "public /metrics" } else { "auth-gated /metrics" }}")
                 println_out("tls:         ${tls_mode}")
-                println_out("libraries:   transfusion_schema, transfusion_crypto, transfusion_security, transfusion_redis, transfusion_obs, transfusion_graphql")
+                println_out("libraries:   transfusion_orm, transfusion_schema, transfusion_crypto, transfusion_security, transfusion_redis, transfusion_obs, transfusion_graphql")
                 println_out("graphql:     queries + mutations (/graphql; schema graphql)")
                 println_out("query_spec:  ports/query_spec (ported via medlabib/bloodanything)")
             },
@@ -699,7 +764,7 @@ pub fn main() {
                     return
                 }
                 let ok = true
-                std.sys.Stdio.eprintln("warning: Blood 0.0.28 pkg/tls and pkg/crypto providers are unaudited")
+                std.sys.Stdio.eprintln("warning: Blood 0.0.30 pkg/tls and pkg/crypto providers are unaudited")
                 provide { crypto.Unaudited, tls.Unaudited } {
                     if has_pg {
                         let res = probe_postgres(pg_url)
@@ -725,12 +790,12 @@ pub fn main() {
                 }
                 match (try open_db(cfg.db_path)) {
                     .Ok(db) => {
-                        if (try migrate(mut db)) is .Err(_) {
+                        if migrate_all(mut db, cfg.apps_dir) is .Err(em) {
                             bsqlite.Database.close(move db)
-                            fail_exit("migration failed")
+                            fail_exit(em)
                             return
                         }
-                        std.sys.Stdio.eprintln("warning: Blood 0.0.28 pkg/tls is unaudited")
+                        std.sys.Stdio.eprintln("warning: Blood 0.0.30 pkg/tls is unaudited")
                         let sum = provide { tls.Unaudited } {
                             dispatch_outbox_webhooks(mut db, cfg, 50u64)
                         }
@@ -743,13 +808,16 @@ pub fn main() {
             "migrate" => {
                 match (try open_db(cfg.db_path)) {
                     .Ok(db) => {
-                        let ok = match (try migrate(mut db)) {
-                            .Ok(n) => {
+                        let ok = match migrate_all(mut db, cfg.apps_dir) {
+                            .Ok((n, app_n)) => {
                                 ensure_default_jobs(mut db)
-                                println_out("migrated: ${n} applied (schema_version=${SCHEMA_VERSION})")
+                                println_out("migrated: ${n} core, ${app_n} app applied (schema_version=${SCHEMA_VERSION})")
                                 true
                             },
-                            .Err(_) => false,
+                            .Err(em) => {
+                                std.sys.Stdio.eprintln("error: ${em}")
+                                false
+                            },
                         }
                         bsqlite.Database.close(move db)
                         if !ok { fail_exit("migration failed") }
@@ -784,7 +852,7 @@ pub fn main() {
             "showmigrations" => {
                 match (try open_db(cfg.db_path)) {
                     .Ok(db) => {
-                        let _ = try std.sys.Stdio.write_out(show_migrations_text(mut db))
+                        let _ = try std.sys.Stdio.write_out(show_migrations_with_apps(mut db, cfg.apps_dir))
                         bsqlite.Database.close(move db)
                     },
                     .Err(_) => fail_exit("could not open database ${cfg.db_path}"),
@@ -806,9 +874,9 @@ pub fn main() {
             "loaddata" => {
                 match (try open_db(cfg.db_path)) {
                     .Ok(db) => {
-                        if (try migrate(mut db)) is .Err(_) {
+                        if migrate_all(mut db, cfg.apps_dir) is .Err(em) {
                             bsqlite.Database.close(move db)
-                            fail_exit("migration failed")
+                            fail_exit(em)
                             return
                         }
                         ensure_default_jobs(mut db)
@@ -834,9 +902,9 @@ pub fn main() {
                 }
                 match (try open_db(cfg.db_path)) {
                     .Ok(db) => {
-                        if (try migrate(mut db)) is .Err(_) {
+                        if migrate_all(mut db, cfg.apps_dir) is .Err(em) {
                             bsqlite.Database.close(move db)
-                            fail_exit("migration failed")
+                            fail_exit(em)
                             return
                         }
                         let res = create_user(mut db, flags.username, pw, flags.role)
@@ -861,9 +929,9 @@ pub fn main() {
                 }
                 match (try open_db(cfg.db_path)) {
                     .Ok(db) => {
-                        if (try migrate(mut db)) is .Err(_) {
+                        if migrate_all(mut db, cfg.apps_dir) is .Err(em) {
                             bsqlite.Database.close(move db)
-                            fail_exit("migration failed")
+                            fail_exit(em)
                             return
                         }
                         let res = change_user_password(mut db, flags.username, pw)
@@ -879,9 +947,9 @@ pub fn main() {
             "jobs" => {
                 match (try open_db(cfg.db_path)) {
                     .Ok(db) => {
-                        if (try migrate(mut db)) is .Err(_) {
+                        if migrate_all(mut db, cfg.apps_dir) is .Err(em) {
                             bsqlite.Database.close(move db)
-                            fail_exit("migration failed")
+                            fail_exit(em)
                             return
                         }
                         ensure_default_jobs(mut db)
@@ -907,9 +975,9 @@ pub fn main() {
                 }
                 match (try open_db(cfg.db_path)) {
                     .Ok(db) => {
-                        if (try migrate(mut db)) is .Err(_) {
+                        if migrate_all(mut db, cfg.apps_dir) is .Err(em) {
                             bsqlite.Database.close(move db)
-                            fail_exit("migration failed")
+                            fail_exit(em)
                             return
                         }
                         ensure_default_jobs(mut db)
@@ -926,9 +994,9 @@ pub fn main() {
                 }
                 match (try open_db(cfg.db_path)) {
                     .Ok(db) => {
-                        if (try migrate(mut db)) is .Err(_) {
+                        if migrate_all(mut db, cfg.apps_dir) is .Err(em) {
                             bsqlite.Database.close(move db)
-                            fail_exit("migration failed")
+                            fail_exit(em)
                             return
                         }
                         ensure_default_jobs(mut db)
@@ -955,16 +1023,21 @@ pub fn main() {
                     return
                 }
                 cfg.require_auth = false
-                std.sys.Stdio.eprintln("dev: watching ${flags.watch_path} (${snap.file_count} files indexed; auto-restart unavailable because Blood 0.0.28 std.sys.Process has no non-blocking child spawn)")
-                run_serve(move cfg)
+                std.sys.Stdio.eprintln("dev: watching ${flags.watch_path} (${snap.file_count} files indexed; auto-restart unavailable because Blood 0.0.30 std.sys.Process has no non-blocking child spawn)")
+                run_serve_with(move cfg, move reg, move router, move mw)
             },
             "serve" => {
-                run_serve(move cfg)
+                run_serve_with(move cfg, move reg, move router, move mw)
             },
             _ => {
                 std.sys.Stdio.eprintln(usage())
                 fail_exit("unknown command: ${cmd}")
             },
         }
+}
+
+pub fn main() {
+    provide { std.sys.Host, std.os.Libc } {
+        run_cli_with_registry(default_app_registry(), UrlRouter.new(), MiddlewareStack.new())
     }
 }

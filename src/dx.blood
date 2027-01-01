@@ -199,7 +199,7 @@ fn is_valid_ident(s: str, min_len: u64, max_len: u64) -> bool {
 
 fn is_allowed_field_type(t: str) -> bool {
     match t {
-        "str" | "int" | "bool" | "float" | "slug" | "email" | "url" | "uuid" => true,
+        "str" | "text" | "int" | "bool" | "float" | "slug" | "email" | "url" | "uuid" => true,
         _ => false,
     }
 }
@@ -239,7 +239,7 @@ fn parse_scaffold_fields(raw: str) -> Result<Vec<ScaffoldField>, str> {
             return .Err("field '${fname}' is reserved")
         }
         if !is_allowed_field_type(ftype) {
-            return .Err("unsupported field type '${ftype}' (use str, int, bool, float, slug, email, url, uuid)")
+            return .Err("unsupported field type '${ftype}' (use str, text, int, bool, float, slug, email, url, uuid)")
         }
         for j: u64 in 0..out.len() {
             if out[j].name == fname {

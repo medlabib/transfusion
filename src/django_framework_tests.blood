@@ -1,0 +1,281 @@
+/// Unit and integration tests for Django-philosophy features: v7 migrations, groups/permissions,
+/// ModelRegistry/ModelForm, declarative apps_loader + diff_models, UrlRouter/MiddlewareStack,
+/// auto-escaping TemplateEngine, safe static serving, multipart uploads, and webhook AAD re-sealing.
+namespace transfusion
+
+fn dj_cfg(enc_key: str) -> TransfusionConfig {
+    let c = wb_cfg("dj-test-key-0123456789abcdef0123456789", enc_key)
+    c.db_path = "/django_test.db"
+    c
+}
+
+fn dj_hello_view(req: RouteRequest) -> RouteResponse {
+    let slug = req.params.lookup("slug") ?? "none"
+    RouteResponse.html("hello:${slug}")
+}
+
+fn dj_short_circuit_mw(mut ctx: MiddlewareCtx) -> Option<RouteResponse> {
+    if ctx.req.path == "/blocked" {
+        return .Some(RouteResponse.text(418u16, "stopped"))
+    }
+    ctx.extra_headers.push(("X-MW-Before", "ok"))
+    .None
+}
+
+fn dj_after_mw(_req: RouteRequest, mut resp: RouteResponse) {
+    resp.headers.push(("X-MW-After", "yes"))
+}
+
+test "django v7 migration rollback and new auth/admin tables" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let db = bsqlite.Database.open_writer("/django_v7.db", "")?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("PRAGMA foreign_keys=ON;")?
+        assert migrate(mut db)? == 7i64
+        assert current_schema_version(mut db)? == 7i64
+        assert count_table(mut db, "transfusion_groups") == 0i64
+        assert count_table(mut db, "transfusion_admin_log") == 0i64
+        assert count_table(mut db, "transfusion_app_migrations") == 0i64
+
+        assert rollback_migration(mut db, 6i64)? == 1i64
+        assert current_schema_version(mut db)? == 6i64
+        assert migrate(mut db)? == 1i64
+        assert current_schema_version(mut db)? == 7i64
+    }
+}
+
+test "django groups, model permissions, and self-demotion guard" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let db = bsqlite.Database.open_writer("/django_perms.db", "")?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("PRAGMA foreign_keys=ON;")?
+        let _ = migrate(mut db)?
+
+        let .Ok(admin_id) = create_user(mut db, "boss", "boss-pass-99", "admin") else { assert false; return }
+        let .Ok(alice_id) = create_user(mut db, "alice", "alice-pass-99", "user") else { assert false; return }
+
+        // Self-protection blocks admin self-deactivation and self-demotion.
+        assert update_user_role_and_active(mut db, admin_id, "admin", false, "boss") is .Err
+        assert update_user_role_and_active(mut db, admin_id, "user", true, "boss") is .Err
+
+        let alice_auth = AuthResult {
+            ok: true,
+            actor: "alice",
+            role: "user",
+            is_session: true,
+            csrf_token: "c",
+            session_hash: "h",
+            scopes: "*",
+            tenant_id: "default",
+        }
+        assert user_has_model_perm(mut db, alice_auth, "workspace", "items", "view")
+        assert user_has_model_perm(mut db, alice_auth, "workspace", "items", "add")
+        assert !user_has_model_perm(mut db, alice_auth, "workspace", "items", "delete")
+
+        let .Ok(gid) = create_group(mut db, "deleters") else { assert false; return }
+        assert set_group_permissions(mut db, gid, ["workspace.delete_items"]) is .Ok
+        assert set_user_groups(mut db, alice_id, [gid]) is .Ok
+        assert user_has_model_perm(mut db, alice_auth, "workspace", "items", "delete")
+        assert !user_has_model_perm(mut db, alice_auth, "workspace", "projects", "delete")
+        assert set_group_permissions(mut db, gid, ["BAD..PERM"]) is .Err
+        assert delete_group(mut db, gid)
+        assert !user_has_model_perm(mut db, alice_auth, "workspace", "items", "delete")
+    }
+}
+
+test "django registry, ModelForm validation, FK labels, delete impact, and history" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let db = bsqlite.Database.open_writer("/django_reg.db", "")?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("PRAGMA foreign_keys=ON;")?
+        let _ = migrate(mut db)?
+
+        let reg = default_app_registry()
+        let pspec = workspace_projects_admin()
+        let ispec = workspace_items_admin()
+
+        let pform = Map.new<str, str>()
+        pform.insert("name", "Crimson")
+        pform.insert("slug", "crimson")
+        pform.insert("description", "Main")
+        let .Ok(passigns) = validate_model_form(mut db, pspec, pform, "default", .None) else { assert false; return }
+        let .Ok(pid) = registry_create_row(mut db, pspec, move passigns, "boss", "default") else { assert false; return }
+        assert pid == 1i64
+
+        // Duplicate slug preserves submitted input and reports per-field error.
+        let bad_p = Map.new<str, str>()
+        bad_p.insert("name", "Dup Project")
+        bad_p.insert("slug", "crimson")
+        match validate_model_form(mut db, pspec, bad_p, "default", .None) {
+            .Ok(_) => assert false,
+            .Err(fs) => {
+                assert fs.values.lookup("name") == .Some("Dup Project")
+                assert fs.field_errors.lookup("slug") is .Some(_)
+            },
+        }
+
+        // Valid item with FK + invalid FK rejected.
+        let iform = Map.new<str, str>()
+        iform.insert("title", "Wire ModelAdmin")
+        iform.insert("status", "in_progress")
+        iform.insert("priority", "2")
+        iform.insert("project_id", "${pid}")
+        let .Ok(iassigns) = validate_model_form(mut db, ispec, iform, "default", .None) else { assert false; return }
+        let .Ok(iid) = registry_create_row(mut db, ispec, move iassigns, "boss", "default") else { assert false; return }
+
+        let bad_fk = Map.new<str, str>()
+        bad_fk.insert("title", "Orphan")
+        bad_fk.insert("status", "open")
+        bad_fk.insert("priority", "3")
+        bad_fk.insert("project_id", "999")
+        match validate_model_form(mut db, ispec, bad_fk, "default", .None) {
+            .Ok(_) => assert false,
+            .Err(fs) => assert fs.field_errors.lookup("project_id") is .Some(_),
+        }
+
+        let listed = registry_list_rows(mut db, ispec, "default", "ModelAdmin", Map.new<str, str>(), "-priority", 1u64, 25u64, "")
+        assert listed is .Ok(res) && res.total == 1i64 && res.rows[0].fk_labels.lookup("project_id") == .Some("Crimson")
+
+        let impacts = registry_delete_impact(mut db, reg, pspec, pid, "default")
+        assert impacts.len() == 1u64 && impacts[0].count == 1i64
+
+        let hist = registry_object_history(mut db, "workspace", "projects", "${pid}", 10u64)
+        assert hist.len() == 1u64 && hist[0].action_flag == "add"
+
+        // Render form HTML with preserved error value.
+        let err_state = FormState.empty()
+        err_state.values.insert("title", "<bad>")
+        err_state.field_errors.insert("title", "Bad title")
+        let fhtml = render_model_form_html(mut db, ispec, "f1", "/admin/items/add", "csrf1", err_state, "default", "Save", "/admin/items")
+        assert fhtml.contains("aria-invalid=\"true\"") && fhtml.contains("&lt;bad&gt;") && fhtml.contains("<fieldset")
+        assert iid == 1i64
+    }
+}
+
+test "django apps_loader, diff_models migrations, and reserved table rejection" {
+    provide { std.sys.Host } {
+        let base = "target/tmp_django_apps"
+        let _ = try std.sys.Fs.remove_tree(base)
+        defer { let _ = try std.sys.Fs.remove_tree(base) }
+
+        assert startapp_with_fields("blog", base, "title:str,slug:slug,published:bool") is .Ok
+        assert make_migration_file("blog", "title:str,slug:slug,published:bool,views:int", "", base) is .Ok
+        let apps_dir = "${base}/apps"
+        let sql2 = read_bounded_file("${apps_dir}/blog/migrations/0002_auto.sql", 8192u64)
+        assert sql2 is .Ok(s) && s.contains("ALTER TABLE blogs ADD COLUMN views")
+        let toml = read_bounded_file("${apps_dir}/blog/app.toml", 8192u64)
+        assert toml is .Ok(t) && t.contains("views:int")
+
+        let db = bsqlite.Database.open_writer("${base}/apps.db", "")?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("PRAGMA foreign_keys=ON;")?
+        match migrate_all(mut db, apps_dir) {
+            .Ok((core_n, app_n)) => assert core_n == 7i64 && app_n == 2u64,
+            .Err(_) => assert false,
+        }
+        assert list_app_migration_status(mut db, apps_dir).contains("[X] 0002_auto.sql")
+
+        let reg = default_app_registry()
+        let warns = load_apps_into_registry(apps_dir, mut reg)
+        assert warns.is_empty()
+        assert reg.find_model("blog", "blog") is .Some(_)
+
+        // Reserved table prefix must be rejected by register_model.
+        let evil_model = transfusion_orm.Model {
+            table: "transfusion_users",
+            fields: [transfusion_orm.Field { name: "id", kind: .Integer, primary_key: true }],
+        }
+        let evil_spec = ModelAdminSpec {
+            app_label: "evil",
+            model_name: "hack",
+            verbose_name: "Hack",
+            verbose_plural: "Hacks",
+            primary_display_col: "id",
+            model: move evil_model,
+            schema: transfusion_schema.Schema { title: "Hack", fields: [] },
+            field_specs: [],
+            search_fields: [],
+            list_filter: [],
+            sortable_fields: [],
+            inlines: [],
+            builtin: false,
+        }
+        assert reg.register_model(move evil_spec) is .Err
+    }
+}
+
+test "django UrlRouter, MiddlewareStack, TemplateEngine, static, and multipart" {
+    provide { std.sys.Host } {
+        let base = "target/tmp_django_web"
+        let _ = try std.sys.Fs.remove_tree(base)
+        defer { let _ = try std.sys.Fs.remove_tree(base) }
+        std.sys.Fs.make_dir_all("${base}/templates")?
+        std.sys.Fs.make_dir_all("${base}/static")?
+
+        let sub = UrlRouter.new()
+        sub.add("post_detail", "GET", "/<slug:slug>", .PureView { func: dj_hello_view }, "Post", "public")
+        sub.add("post_id", "GET", "/id/<int:id>", .JsonView { status: 200u16, body: "{}" }, "By ID", "auth")
+        let router = UrlRouter.new()
+        router.include("/posts", sub)
+        assert router.match_route("GET", "/posts/hello-world") is .Some((pt, ps)) && pt.name == "post_detail" && ps.lookup("slug") == .Some("hello-world")
+        assert router.match_route("GET", "/posts/BAD_SLUG") is .None
+        assert router.match_route("GET", "/posts/id/42") is .Some(_)
+        assert router.reverse("post_detail", [("slug", "hi-there")]) == .Some("/posts/hi-there")
+
+        let mw = MiddlewareStack.new()
+        mw.use_before(dj_short_circuit_mw)
+        mw.use_after(dj_after_mw)
+        assert mw.before.len() == 1u64 && mw.after.len() == 1u64
+
+        let ctx = TemplateContext.new()
+        ctx.set("evil", "<script>alert(1)</script>")
+        ctx.set("name", "crimson")
+        ctx.set("empty", "")
+        ctx.set_bool("flag", true)
+        ctx.set_list("items", ["a", "b"])
+        let rendered = render_template_str("{{ evil }}|{{ evil|safe }}|{{ name|upper }}|{{ empty|default:\"fallback\" }}|{{ name|length }}|{% if flag %}Y{% else %}N{% endif %}|{% for x in items %}[{{ x }}]{% empty %}none{% endfor %}{# ignored #}", ctx)
+        assert rendered is .Ok(out) && out.contains("&lt;script&gt;") && out.contains("CRIMSON") && out.contains("fallback") && out.contains("|7|Y|[a][b]") && !out.contains("ignored")
+
+        let _ = write_text_file("${base}/templates/base.html", "<h1>{% block t %}Default{% endblock %}</h1>{% include \"part.html\" %}")
+        let _ = write_text_file("${base}/templates/part.html", "<p>{{ name }}</p>")
+        let _ = write_text_file("${base}/templates/page.html", "{% extends \"base.html\" %}{% block t %}{{ name }}{% endblock %}")
+        assert render_template_file("${base}/templates", "page.html", ctx) is .Ok(pg) && pg == "<h1>crimson</h1><p>crimson</p>"
+        assert render_template_file("${base}/templates", "../secret.txt", ctx) is .Err
+
+        let _ = write_text_file("${base}/static/app.css", "body{color:#fff}")
+        let _ = write_text_file("${base}/static/.env", "SECRET=1")
+        assert resolve_static_file("${base}/static", "/static/app.css") is .Ok((ct, bs)) && ct.starts_with("text/css") && bs.len() > 0u64
+        assert resolve_static_file("${base}/static", "/static/../app.css") is .Err(400u16)
+        assert resolve_static_file("${base}/static", "/static/.env") is .Err(400u16)
+
+        let mp_body = "--BND\r\nContent-Disposition: form-data; name=\"csrf_token\"\r\n\r\ntok123\r\n--BND\r\nContent-Disposition: form-data; name=\"file\"; filename=\"../../bad name.bin\"\r\nContent-Type: application/octet-stream\r\n\r\nhello-bin\r\n--BND--\r\n"
+        let mp_bytes: [u8] = mp_body
+        match parse_multipart_form("multipart/form-data; boundary=BND", mp_bytes, 10u64, 1024u64) {
+            .Ok(mf) => {
+                assert mf.fields.lookup("csrf_token") == .Some("tok123")
+                assert mf.files.len() == 1u64 && mf.files[0].filename == "bad_name.bin" && mf.files[0].data.len() == 9u64
+            },
+            .Err(_) => assert false,
+        }
+        assert parse_multipart_form("multipart/form-data; boundary=BND", mp_bytes, 10u64, 3u64) is .Err
+    }
+}
+
+test "django webhook URL change re-seals secret under new AAD" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let db = bsqlite.Database.open_writer("/django_wh.db", "")?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("PRAGMA foreign_keys=ON;")?
+        let _ = migrate(mut db)?
+
+        let cfg = dj_cfg("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+        let cr = create_webhook(mut db, cfg, "{\"url\":\"https://hooks.example.com/old\",\"secret\":\"super-secret-signing-key-1\",\"events\":\"*\"}", "rw1")
+        assert cr.status == 201u16
+        assert update_webhook(mut db, cfg, 1i64, "https://hooks.example.com/new", "items.create", true, "") is .Ok
+        let sig_res = webhook_delivery_request_sig(mut db, cfg, 1i64, 1700000000i64, "{}")
+        assert sig_res is .Ok(sig) && sig.starts_with("t=1700000000,v1=")
+        assert !toggle_webhook(mut db, 99i64, false)
+        assert toggle_webhook(mut db, 1i64, false)
+        assert delete_webhook(mut db, 1i64)
+    }
+}

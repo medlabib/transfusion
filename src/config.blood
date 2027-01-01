@@ -25,6 +25,10 @@ pub struct TransfusionConfig {
     pub cors_origins: str
     pub public_metrics: bool
     pub json_logs: bool
+    pub apps_dir: str = "apps"
+    pub static_dir: str = "static"
+    pub templates_dir: str = "templates"
+    pub media_dir: str = ""
 }
 
 fn push_invalid(mut err: config.Error, key: str, expected: str, raw: str, secret: bool) {
@@ -110,7 +114,8 @@ pub fn is_known_config_key(key: str) -> bool {
         | "redis_password" | "redis_aof_path" | "require_auth" | "api_key"
         | "session_ttl_s" | "idempotency_ttl_s" | "rate_limit_rpm" | "rate_limit_burst"
         | "cookie_secure" | "tls_cert" | "tls_key" | "encryption_key" | "jwt_secret"
-        | "cors_origins" | "public_metrics" | "json_logs" => true,
+        | "cors_origins" | "public_metrics" | "json_logs"
+        | "apps_dir" | "static_dir" | "templates_dir" | "media_dir" => true,
         _ => false,
     }
 }
@@ -335,6 +340,10 @@ pub fn default_config() -> TransfusionConfig {
         cors_origins: "",
         public_metrics: false,
         json_logs: false,
+        apps_dir: "apps",
+        static_dir: "static",
+        templates_dir: "templates",
+        media_dir: "",
     }
 }
 
@@ -364,6 +373,10 @@ pub fn load_config() -> TransfusionConfig needs { std.sys.Env, std.sys.Fs } fail
             ("cors_origins", ""),
             ("public_metrics", "false"),
             ("json_logs", "false"),
+            ("apps_dir", "apps"),
+            ("static_dir", "static"),
+            ("templates_dir", "templates"),
+            ("media_dir", ""),
         ])
     if toml_opt is .Some(toml_text) {
         let clean_toml = strip_utf8_bom_and_normalize_eol(toml_text)
@@ -381,6 +394,7 @@ pub fn load_config() -> TransfusionConfig needs { std.sys.Env, std.sys.Fs } fail
                 "RATE_LIMIT_RPM", "RATE_LIMIT_BURST", "COOKIE_SECURE",
                 "TLS_CERT", "TLS_KEY", "ENCRYPTION_KEY", "JWT_SECRET",
                 "CORS_ORIGINS", "PUBLIC_METRICS", "JSON_LOGS",
+                "APPS_DIR", "STATIC_DIR", "TEMPLATES_DIR", "MEDIA_DIR",
             ],
         )
     let snap = ldr.finish()?
@@ -434,6 +448,10 @@ pub fn load_config() -> TransfusionConfig needs { std.sys.Env, std.sys.Fs } fail
     let cors_origins = trim_clean_cfg(snap_env_or_key(snap, "CORS_ORIGINS", "cors_origins", ""), "cors_origins")?
     let public_metrics = parse_bool_cfg(snap_env_or_key(snap, "PUBLIC_METRICS", "public_metrics", "false"), "public_metrics")?
     let json_logs = parse_bool_cfg(snap_env_or_key(snap, "JSON_LOGS", "json_logs", "false"), "json_logs")?
+    let apps_dir = trim_clean_cfg(snap_env_or_key(snap, "APPS_DIR", "apps_dir", "apps"), "apps_dir")?
+    let static_dir = trim_clean_cfg(snap_env_or_key(snap, "STATIC_DIR", "static_dir", "static"), "static_dir")?
+    let templates_dir = trim_clean_cfg(snap_env_or_key(snap, "TEMPLATES_DIR", "templates_dir", "templates"), "templates_dir")?
+    let media_dir = trim_clean_cfg(snap_env_or_key(snap, "MEDIA_DIR", "media_dir", ""), "media_dir")?
     TransfusionConfig {
         host: move host,
         port: port_u64.to_u16(),
@@ -457,5 +475,9 @@ pub fn load_config() -> TransfusionConfig needs { std.sys.Env, std.sys.Fs } fail
         cors_origins: move cors_origins,
         public_metrics: public_metrics,
         json_logs: json_logs,
+        apps_dir: move apps_dir,
+        static_dir: move static_dir,
+        templates_dir: move templates_dir,
+        media_dir: move media_dir,
     }
 }

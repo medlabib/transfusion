@@ -1,0 +1,903 @@
+/// Django-style Admin HTTP route handler: auth/CSRF/flash cookies, generic ModelAdmin CRUD,
+/// bulk actions, delete impact confirmation, inline child creation, users/groups/webhooks edit, and uploads.
+namespace transfusion
+
+fn extract_filter_params(query: str) -> Map<str, str> {
+    let filters = Map.new<str, str>()
+    if query.is_empty() { return move filters }
+    let parts = query.split("&")
+    for i: u64 in 0..parts.len() {
+        let p = parts[i].clone()
+        if p.starts_with("filter_") {
+            if (try p.find("=")) is .Ok(eq) {
+                let col = percent_decode_form(p[7u64..eq].clone())
+                let val = percent_decode_form(p[eq + 1u64..p.len()].clone())
+                if !col.is_empty() && !val.is_empty() {
+                    filters.insert(move col, move val)
+                }
+            }
+        }
+    }
+    move filters
+}
+
+fn parse_page_param(query: str) -> u64 {
+    let raw = query_param_raw(query, "page")
+    if raw.is_empty() || !is_ascii_digits(raw) { return 1u64 }
+    let v = std.num.parse_u64(raw) catch { _ => 1u64 }
+    if v == 0u64 { 1u64 } else { v }
+}
+
+fn redirect_with_flash(
+    mut tx: std.bytes.Bytes,
+    location: str,
+    flash_msg: str,
+    secure: bool,
+    request_id: str,
+    date: [u8],
+    close: bool,
+) {
+    write_redirect(mut tx, location, request_id, [("Set-Cookie", make_flash_cookie(flash_msg, secure))], date, close)
+}
+
+fn write_admin_html(
+    mut tx: std.bytes.Bytes,
+    status: u16,
+    html_body: str,
+    had_flash: bool,
+    secure: bool,
+    request_id: str,
+    date: [u8],
+    close: bool,
+) {
+    if had_flash {
+        write_html_response(mut tx, status, html_body, request_id, [("Set-Cookie", clear_flash_cookie(secure))], date, close)
+    } else {
+        write_html_response(mut tx, status, html_body, request_id, [], date, close)
+    }
+}
+
+fn parse_selected_ids(multi: Map<str, Vec<str>>) -> Vec<i64> {
+    let out = Vec.new<i64>()
+    let .Some(raws) = multi.lookup("selected_ids") else { return move out }
+    for i: u64 in 0..raws.len() {
+        let s = raws[i].trim()
+        if !is_ascii_digits(s) { continue }
+        let n_opt: Option<i64> = try std.num.parse_i64(s)
+        if n_opt is .Some(n) {
+            if n > 0i64 { out.push(n) }
+        }
+    }
+    move out
+}
+
+fn parse_app_model_tail(path: str) -> Option<(str, str, str)> {
+    // Expects "/admin/<app>/<model>" or "/admin/<app>/<model>/<tail>"
+    if !path.starts_with("/admin/") { return .None }
+    let rest = path[7u64..path.len()].clone()
+    let segs = rest.split("/")
+    if segs.len() < 2u64 { return .None }
+    let app = segs[0].clone()
+    let model = segs[1].clone()
+    if app.is_empty() || model.is_empty() { return .None }
+    if !transfusion_orm.is_safe_ident(app) || !transfusion_orm.is_safe_ident(model) { return .None }
+    let tail = std.bytes.Bytes.new()
+    for i: u64 in 2..segs.len() {
+        tail.push_byte('/')
+        tail.push_str(segs[i])
+    }
+    .Some((move app, move model, tail.to_str() ?? ""))
+}
+
+fn parse_inline_child_from_tail(tail: str) -> Option<(i64, str)> {
+    // Expects "/<id>/inlines/<child>/add"
+    if !tail.starts_with("/") || !tail.ends_with("/add") { return .None }
+    let inner = tail[1u64..tail.len()].clone()
+    let segs = inner.split("/")
+    if segs.len() != 4u64 || segs[1] != "inlines" || segs[3] != "add" { return .None }
+    if !is_ascii_digits(segs[0]) { return .None }
+    let pid = std.num.parse_i64(segs[0]) catch { _ => return .None }
+    if pid <= 0i64 { return .None }
+    .Some((pid, segs[2].clone()))
+}
+
+fn handle_model_admin_route(
+    mut h: TransfusionApp,
+    spec: ModelAdminSpec,
+    tail: str,
+    m: http.Method,
+    query: str,
+    form: Map<str, str>,
+    multi: Map<str, Vec<str>>,
+    auth: AuthResult,
+    flash_msg: str,
+    had_flash: bool,
+    request_id: str,
+    date: [u8],
+    close: bool,
+    mut tx: std.bytes.Bytes,
+) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let base = spec.admin_base_url()
+    let tenant = auth.tenant_id.clone()
+    let can_view = user_has_model_perm(mut h.db, auth, spec.app_label, spec.model_name, "view")
+    let can_add = user_has_model_perm(mut h.db, auth, spec.app_label, spec.model_name, "add")
+    let can_change = user_has_model_perm(mut h.db, auth, spec.app_label, spec.model_name, "change")
+    let can_delete = user_has_model_perm(mut h.db, auth, spec.app_label, spec.model_name, "delete")
+
+    // Changelist GET
+    if m is .Get && (tail.is_empty() || tail == "/") {
+        if !can_view {
+            write_html_response(mut tx, 403u16, "<h1>403 Forbidden</h1><p>Missing view permission for ${html.escape_text(spec.app_label)}.${html.escape_text(spec.model_name)}.</p>", request_id, [], date, close)
+            return true
+        }
+        let search = query_param_raw(query, "search")
+        let legacy_q = if spec.app_label == "workspace" && spec.model_name == "items" { query_param_raw(query, "q") } else { "" }
+        let filters = extract_filter_params(query)
+        let sort = query_param_raw(query, "sort")
+        let page = parse_page_param(query)
+        let quick_html = if spec.app_label == "workspace" && spec.model_name == "projects" && can_add {
+            "<div class=\"card panel\"><h2 id=\"proj-form-h\">Quick create project</h2><form aria-labelledby=\"proj-form-h\" method=\"post\" action=\"/admin/projects\" class=\"form-grid\"><input type=\"hidden\" name=\"csrf_token\" value=\"${html.escape_attr(auth.csrf_token)}\"><div class=\"field\"><label for=\"proj-name\">Name</label><input id=\"proj-name\" name=\"name\" required></div><div class=\"field\"><label for=\"proj-slug\">Slug</label><input id=\"proj-slug\" name=\"slug\" required autocorrect=\"off\" autocapitalize=\"none\" spellcheck=\"false\"></div><div class=\"field\"><label for=\"proj-desc\">Description</label><input id=\"proj-desc\" name=\"description\"></div><div><button type=\"submit\">Create project</button></div></form></div>"
+        } else if spec.app_label == "workspace" && spec.model_name == "items" && can_add {
+            "<div class=\"card panel\"><h2 id=\"item-form-h\">Quick add item</h2><form aria-labelledby=\"item-form-h\" method=\"post\" action=\"/admin/items\" class=\"form-grid\"><input type=\"hidden\" name=\"csrf_token\" value=\"${html.escape_attr(auth.csrf_token)}\"><div class=\"field\"><label for=\"item-title\">Title</label><input id=\"item-title\" name=\"title\" required></div><div class=\"field\"><label for=\"item-status\">Status</label><select id=\"item-status\" name=\"status\"><option value=\"open\">open</option><option value=\"in_progress\">in_progress</option><option value=\"done\">done</option></select></div><div class=\"field\"><label for=\"item-prio\">Priority (1..5)</label><input id=\"item-prio\" name=\"priority\" type=\"number\" min=\"1\" max=\"5\" value=\"3\"></div><div class=\"field\"><label for=\"item-proj\">Project ID</label><input id=\"item-proj\" name=\"project_id\" type=\"number\" min=\"1\"></div><div class=\"field\"><label for=\"item-notes\">Notes</label><input id=\"item-notes\" name=\"notes\"></div><div><button type=\"submit\">Add item</button></div></form></div>"
+        } else {
+            ""
+        }
+        let html_out = render_model_changelist(
+            mut h.db,
+            h.registry,
+            spec,
+            auth.actor,
+            auth.role,
+            tenant,
+            auth.csrf_token,
+            flash_msg,
+            "",
+            search,
+            filters,
+            sort,
+            page,
+            legacy_q,
+            can_add,
+            can_delete,
+            quick_html,
+        )
+        write_admin_html(mut tx, 200u16, html_out, had_flash, h.cfg.cookie_secure, request_id, date, close)
+        return true
+    }
+
+    // Add page GET / POST
+    if tail == "/add" || (m is .Post && (tail.is_empty() || tail == "/")) {
+        if !can_add {
+            write_html_response(mut tx, 403u16, "<h1>403 Forbidden</h1><p>Missing add permission.</p>", request_id, [], date, close)
+            return true
+        }
+        if m is .Get {
+            let defaults = FormState.empty()
+            if spec.app_label == "workspace" && spec.model_name == "items" {
+                defaults.values.insert("status", "open")
+                defaults.values.insert("priority", "3")
+            }
+            let html_out = render_model_add_page(mut h.db, h.registry, spec, auth.actor, auth.role, tenant, auth.csrf_token, flash_msg, defaults)
+            write_admin_html(mut tx, 200u16, html_out, had_flash, h.cfg.cookie_secure, request_id, date, close)
+            return true
+        }
+        if m is .Post {
+            match validate_model_form(mut h.db, spec, form, tenant, .None) {
+                .Ok(assigns) => {
+                    match registry_create_row(mut h.db, spec, move assigns, auth.actor, tenant) {
+                        .Ok(new_id) => {
+                            h.query_cache.clear()
+                            let _ = try record_audit(mut h.db, request_id, auth.actor, "admin.create_${spec.model_name}", spec.model.table, "${new_id}", false, 303u16)
+                            redirect_with_flash(mut tx, base, "${spec.verbose_name} #${new_id} created.", h.cfg.cookie_secure, request_id, date, close)
+                        },
+                        .Err(em) => {
+                            let fs = FormState.from_values(form.clone())
+                            fs.non_field_errors.push(em)
+                            let html_out = render_model_add_page(mut h.db, h.registry, spec, auth.actor, auth.role, tenant, auth.csrf_token, "", fs)
+                            write_admin_html(mut tx, 400u16, html_out, had_flash, h.cfg.cookie_secure, request_id, date, close)
+                        },
+                    }
+                },
+                .Err(fs) => {
+                    let html_out = render_model_add_page(mut h.db, h.registry, spec, auth.actor, auth.role, tenant, auth.csrf_token, "", fs)
+                    write_admin_html(mut tx, 400u16, html_out, had_flash, h.cfg.cookie_secure, request_id, date, close)
+                },
+            }
+            return true
+        }
+    }
+
+    // Bulk action POST /action
+    if m is .Post && tail == "/action" {
+        let act = form.lookup("action") ?? ""
+        if act != "delete_selected" {
+            redirect_with_flash(mut tx, base, "Select an action first.", h.cfg.cookie_secure, request_id, date, close)
+            return true
+        }
+        if !can_delete {
+            write_html_response(mut tx, 403u16, "<h1>403 Forbidden</h1><p>Missing delete permission.</p>", request_id, [], date, close)
+            return true
+        }
+        let ids = parse_selected_ids(multi)
+        if ids.is_empty() {
+            redirect_with_flash(mut tx, base, "No rows selected.", h.cfg.cookie_secure, request_id, date, close)
+            return true
+        }
+        match registry_bulk_delete(mut h.db, spec, ids.view_of(), auth.actor, tenant) {
+            .Ok(cnt) => {
+                h.query_cache.clear()
+                let _ = try record_audit(mut h.db, request_id, auth.actor, "admin.bulk_delete_${spec.model_name}", spec.model.table, "${cnt}", false, 303u16)
+                redirect_with_flash(mut tx, base, "Deleted ${cnt} ${spec.verbose_plural}.", h.cfg.cookie_secure, request_id, date, close)
+            },
+            .Err(em) => redirect_with_flash(mut tx, base, "Bulk delete failed: ${em}", h.cfg.cookie_secure, request_id, date, close),
+        }
+        return true
+    }
+
+    // Inline child creation POST /:id/inlines/:child/add
+    if m is .Post {
+        if parse_inline_child_from_tail(tail) is .Some((pid, child_name)) {
+            if child_name == "items" && spec.app_label == "workspace" && spec.model_name == "projects" {
+                if !user_has_model_perm(mut h.db, auth, "workspace", "items", "add") {
+                    write_html_response(mut tx, 403u16, "<h1>403 Forbidden</h1><p>Missing add permission for items.</p>", request_id, [], date, close)
+                    return true
+                }
+                let child_spec = workspace_items_admin()
+                let child_form = Map.new<str, str>()
+                child_form.insert("title", form.lookup("title") ?? "")
+                child_form.insert("status", form.lookup("status") ?? "open")
+                child_form.insert("priority", form.lookup("priority") ?? "3")
+                child_form.insert("project_id", "${pid}")
+                child_form.insert("notes", form.lookup("notes") ?? "")
+                match validate_model_form(mut h.db, child_spec, child_form, tenant, .None) {
+                    .Ok(assigns) => match registry_create_row(mut h.db, child_spec, move assigns, auth.actor, tenant) {
+                        .Ok(cid) => {
+                            h.query_cache.clear()
+                            redirect_with_flash(mut tx, "${base}/${pid}/change", "Related Item #${cid} added.", h.cfg.cookie_secure, request_id, date, close)
+                        },
+                        .Err(em) => redirect_with_flash(mut tx, "${base}/${pid}/change", "Could not add item: ${em}", h.cfg.cookie_secure, request_id, date, close),
+                    },
+                    .Err(_) => redirect_with_flash(mut tx, "${base}/${pid}/change", "Invalid inline item fields.", h.cfg.cookie_secure, request_id, date, close),
+                }
+                return true
+            }
+        }
+    }
+
+    // Legacy quick status toggle on items
+    if m is .Post && spec.app_label == "workspace" && spec.model_name == "items" {
+        if parse_admin_action_id(tail, "/", "/status") is .Some(iid) {
+            if !can_change {
+                write_html_response(mut tx, 403u16, "<h1>403 Forbidden</h1><p>Missing change permission.</p>", request_id, [], date, close)
+                return true
+            }
+            let st = form.lookup("status") ?? "done"
+            let r = run_resource_tx_for_tenant(mut h.db, "items", "patch", iid, "{\"status\":${json_quote(st)}}", false, auth.actor, "admin.update_item", "POST", "${base}/${iid}/status", "", "", request_id, tenant)
+            if r.status < 300u16 {
+                h.query_cache.clear()
+                record_admin_log(mut h.db, auth.actor, "workspace", "items", "${iid}", "Item #${iid}", "change", "Status set to ${st}.")
+                redirect_with_flash(mut tx, base, "Item #${iid} marked ${st}.", h.cfg.cookie_secure, request_id, date, close)
+            } else {
+                redirect_with_flash(mut tx, base, "Could not update item status.", h.cfg.cookie_secure, request_id, date, close)
+            }
+            return true
+        }
+    }
+
+    // Change page GET / POST /:id/change
+    if parse_admin_action_id(tail, "/", "/change") is .Some(oid) {
+        if m is .Get {
+            if !can_view && !can_change {
+                write_html_response(mut tx, 403u16, "<h1>403 Forbidden</h1><p>Missing permission.</p>", request_id, [], date, close)
+                return true
+            }
+            let existing = match registry_get_row(mut h.db, spec, oid, tenant) {
+                .Ok(.Some(row)) => move row,
+                _ => {
+                    write_html_response(mut tx, 404u16, "<h1>404 Not Found</h1>", request_id, [], date, close)
+                    return true
+                },
+            }
+            let fs = FormState.from_values(move existing)
+            let html_out = render_model_change_page(mut h.db, h.registry, spec, oid, auth.actor, auth.role, tenant, auth.csrf_token, flash_msg, fs, can_delete)
+            write_admin_html(mut tx, 200u16, html_out, had_flash, h.cfg.cookie_secure, request_id, date, close)
+            return true
+        }
+        if m is .Post {
+            if !can_change {
+                write_html_response(mut tx, 403u16, "<h1>403 Forbidden</h1><p>Missing change permission.</p>", request_id, [], date, close)
+                return true
+            }
+            match registry_get_row(mut h.db, spec, oid, tenant) {
+                .Ok(.Some(_)) => {},
+                _ => {
+                    write_html_response(mut tx, 404u16, "<h1>404 Not Found</h1>", request_id, [], date, close)
+                    return true
+                },
+            }
+            match validate_model_form(mut h.db, spec, form, tenant, .Some(oid)) {
+                .Ok(assigns) => match registry_update_row(mut h.db, spec, oid, move assigns, auth.actor, tenant) {
+                    .Ok(_) => {
+                        h.query_cache.clear()
+                        let _ = try record_audit(mut h.db, request_id, auth.actor, "admin.change_${spec.model_name}", spec.model.table, "${oid}", false, 303u16)
+                        redirect_with_flash(mut tx, "${base}/${oid}/change", "${spec.verbose_name} #${oid} saved.", h.cfg.cookie_secure, request_id, date, close)
+                    },
+                    .Err(em) => {
+                        let fs = FormState.from_values(form.clone())
+                        fs.non_field_errors.push(em)
+                        let html_out = render_model_change_page(mut h.db, h.registry, spec, oid, auth.actor, auth.role, tenant, auth.csrf_token, "", fs, can_delete)
+                        write_admin_html(mut tx, 400u16, html_out, had_flash, h.cfg.cookie_secure, request_id, date, close)
+                    },
+                },
+                .Err(fs) => {
+                    let html_out = render_model_change_page(mut h.db, h.registry, spec, oid, auth.actor, auth.role, tenant, auth.csrf_token, "", fs, can_delete)
+                    write_admin_html(mut tx, 400u16, html_out, had_flash, h.cfg.cookie_secure, request_id, date, close)
+                },
+            }
+            return true
+        }
+    }
+
+    // Delete confirm GET + delete POST /:id/delete
+    if parse_admin_action_id(tail, "/", "/delete") is .Some(oid) {
+        if !can_delete {
+            write_html_response(mut tx, 403u16, "<h1>403 Forbidden</h1><p>Missing delete permission.</p>", request_id, [], date, close)
+            return true
+        }
+        if m is .Get {
+            let existing = match registry_get_row(mut h.db, spec, oid, tenant) {
+                .Ok(.Some(row)) => move row,
+                _ => {
+                    write_html_response(mut tx, 404u16, "<h1>404 Not Found</h1>", request_id, [], date, close)
+                    return true
+                },
+            }
+            let repr = registry_row_repr(spec, existing)
+            let impacts = registry_delete_impact(mut h.db, h.registry, spec, oid, tenant)
+            let html_out = render_model_delete_confirm_page(h.registry, spec, oid, repr, impacts.view_of(), auth.actor, auth.role, auth.csrf_token)
+            write_admin_html(mut tx, 200u16, html_out, had_flash, h.cfg.cookie_secure, request_id, date, close)
+            return true
+        }
+        if m is .Post {
+            match registry_delete_row(mut h.db, spec, oid, auth.actor, tenant) {
+                .Ok(true) => {
+                    h.query_cache.clear()
+                    let _ = try record_audit(mut h.db, request_id, auth.actor, "admin.delete_${spec.model_name}", spec.model.table, "${oid}", false, 303u16)
+                    redirect_with_flash(mut tx, base, "${spec.verbose_name} #${oid} deleted.", h.cfg.cookie_secure, request_id, date, close)
+                },
+                .Ok(false) => write_html_response(mut tx, 404u16, "<h1>404 Not Found</h1>", request_id, [], date, close),
+                .Err(em) => redirect_with_flash(mut tx, "${base}/${oid}/change", "Delete failed: ${em}", h.cfg.cookie_secure, request_id, date, close),
+            }
+            return true
+        }
+    }
+
+    // Object history GET /:id/history
+    if m is .Get {
+        if parse_admin_action_id(tail, "/", "/history") is .Some(oid) {
+            if !can_view {
+                write_html_response(mut tx, 403u16, "<h1>403 Forbidden</h1><p>Missing view permission.</p>", request_id, [], date, close)
+                return true
+            }
+            let existing = match registry_get_row(mut h.db, spec, oid, tenant) {
+                .Ok(.Some(row)) => move row,
+                _ => {
+                    write_html_response(mut tx, 404u16, "<h1>404 Not Found</h1>", request_id, [], date, close)
+                    return true
+                },
+            }
+            let repr = registry_row_repr(spec, existing)
+            let logs = registry_object_history(mut h.db, spec.app_label, spec.model_name, "${oid}", 100u64)
+            let html_out = render_model_history_page(h.registry, spec, oid, repr, logs.view_of(), auth.actor, auth.role, auth.csrf_token)
+            write_admin_html(mut tx, 200u16, html_out, had_flash, h.cfg.cookie_secure, request_id, date, close)
+            return true
+        }
+    }
+    false
+}
+
+fn require_default_admin(auth: AuthResult, request_id: str, date: [u8], close: bool, mut tx: std.bytes.Bytes) -> bool {
+    if auth.role != "admin" || auth.tenant_id != "default" {
+        write_html_response(mut tx, 403u16, "<h1>403 Forbidden</h1><p>Default-tenant admin role required.</p>", request_id, [], date, close)
+        return false
+    }
+    true
+}
+
+fn handle_admin_route(
+    mut h: TransfusionApp,
+    m: http.Method,
+    path: str,
+    query: str,
+    body_span: std.bytes.Span,
+    rx: [u8],
+    head: http.RequestHead,
+    auth: AuthResult,
+    request_id: str,
+    date: [u8],
+    close: bool,
+    mut tx: std.bytes.Bytes,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let body_str = span_str(rx, body_span)
+    let is_multipart = media_type_is(rx, head, "multipart/form-data")
+    let is_urlencoded = media_type_is(rx, head, "application/x-www-form-urlencoded")
+    if m is .Post && !is_urlencoded && !is_multipart {
+        write_html_response(mut tx, 415u16, "<h1>415 Unsupported Media Type</h1><p>Use application/x-www-form-urlencoded or multipart/form-data.</p>", request_id, [], date, close)
+        return
+    }
+    let form = Map.new<str, str>()
+    let multi = Map.new<str, Vec<str>>()
+    let uploaded_files = Vec.new<UploadedFile>()
+    if m is .Post {
+        if is_multipart {
+            let ct = header_opt(rx, head, "Content-Type") ?? ""
+            let off = body_span.off.to_u64()
+            let len = body_span.len.to_u64()
+            let raw_slice = if off + len <= rx.len() { rx[off..off + len] } else { rx[0..0] }
+            match parse_multipart_form(ct, raw_slice, 64u64, 524288u64) {
+                .Ok(mp) => {
+                    form = move mp.fields
+                    uploaded_files = move mp.files
+                },
+                .Err(em) => {
+                    write_html_response(mut tx, 400u16, "<h1>400 Bad Request</h1><p>${html.escape_text(em)}</p>", request_id, [], date, close)
+                    return
+                },
+            }
+        } else {
+            form = parse_form_urlencoded(body_str)
+            multi = parse_form_multimap(body_str)
+        }
+    }
+    let form_csrf = form.lookup("csrf_token")
+    let hdr_csrf = header_opt(rx, head, "X-CSRF-Token")
+    let host_h = header_opt(rx, head, "Host")
+    let orig_h = header_opt(rx, head, "Origin")
+    let ref_h = header_opt(rx, head, "Referer")
+    let cname = csrf_cookie_name(h.cfg.cookie_secure)
+    let flash_opt = read_flash_cookie(header_opt(rx, head, "Cookie"), h.cfg.cookie_secure)
+    let had_flash = flash_opt is .Some(_)
+    let flash_msg = flash_opt ?? ""
+
+    if path == "/admin/login" {
+        if m is .Get {
+            let tok = random_token_hex(24u64) catch {
+                _ => {
+                    write_html_response(mut tx, 500u16, "<h1>500 Internal Server Error</h1><p>CSPRNG failure.</p>", request_id, [], date, close)
+                    return
+                },
+            }
+            let cookie = make_csrf_cookie(tok, 3600i64, h.cfg.cookie_secure)
+            write_html_response(mut tx, 200u16, render_login_page(tok, ""), request_id, [("Set-Cookie", cookie)], date, close)
+            return
+        }
+        if m is .Post {
+            let expected = cookie_value(header_opt(rx, head, "Cookie"), cname) ?? ""
+            if !verify_csrf(expected, hdr_csrf, form_csrf, host_h, orig_h, ref_h) {
+                let tok = random_token_hex(24u64) catch {
+                    _ => {
+                        write_html_response(mut tx, 500u16, "<h1>500 Internal Server Error</h1><p>CSPRNG failure.</p>", request_id, [], date, close)
+                        return
+                    },
+                }
+                write_html_response(mut tx, 403u16, render_login_page(tok, "CSRF verification failed."), request_id, [("Set-Cookie", make_csrf_cookie(tok, 3600i64, h.cfg.cookie_secure))], date, close)
+                return
+            }
+            let uname = form.lookup("username") ?? ""
+            let pw = form.lookup("password") ?? ""
+            let .Some(u) = authenticate_user(mut h.db, uname, pw) else {
+                let _ = try record_audit(mut h.db, request_id, uname, "admin.login_failed", "transfusion_sessions", "", false, 401u16)
+                let tok = random_token_hex(24u64) catch {
+                    _ => {
+                        write_html_response(mut tx, 500u16, "<h1>500 Internal Server Error</h1><p>CSPRNG failure.</p>", request_id, [], date, close)
+                        return
+                    },
+                }
+                write_html_response(mut tx, 401u16, render_login_page(tok, "Invalid username or password."), request_id, [("Set-Cookie", make_csrf_cookie(tok, 3600i64, h.cfg.cookie_secure))], date, close)
+                return
+            }
+            let .Some((raw_s, csrf_s)) = create_session(mut h.db, u.0, u.1, u.2, h.cfg.session_ttl_s) else {
+                write_html_response(mut tx, 500u16, render_login_page(expected, "Session creation failed."), request_id, [], date, close)
+                return
+            }
+            let _ = try record_audit(mut h.db, request_id, u.1, "admin.login", "transfusion_sessions", "${u.0}", false, 200u16)
+            write_redirect(mut tx, "/admin", request_id, [("Set-Cookie", make_session_cookie(raw_s, h.cfg.session_ttl_s, h.cfg.cookie_secure)), ("Set-Cookie", make_csrf_cookie(csrf_s, h.cfg.session_ttl_s, h.cfg.cookie_secure))], date, close)
+            return
+        }
+    }
+
+    if !auth.ok || !auth.is_session {
+        write_redirect(mut tx, "/admin/login", request_id, [], date, close)
+        return
+    }
+    if is_unsafe_method(m) && !verify_csrf(auth.csrf_token, hdr_csrf, form_csrf, host_h, orig_h, ref_h) {
+        write_html_response(mut tx, 403u16, "<h1>403 Forbidden</h1><p>CSRF token mismatch.</p>", request_id, [], date, close)
+        return
+    }
+
+    if m is .Post && path == "/admin/logout" {
+        delete_session(mut h.db, auth.session_hash)
+        let _ = try record_audit(mut h.db, request_id, auth.actor, "admin.logout", "transfusion_sessions", "", false, 303u16)
+        write_redirect(mut tx, "/admin/login", request_id, [("Set-Cookie", clear_session_cookie(h.cfg.cookie_secure)), ("Set-Cookie", clear_csrf_cookie(h.cfg.cookie_secure))], date, close)
+        return
+    }
+    if m is .Get && (path == "/admin" || path == "/admin/") {
+        let html_out = render_dashboard_with_registry(
+            mut h.db,
+            h.registry,
+            auth.actor,
+            auth.role,
+            auth.tenant_id,
+            auth.csrf_token,
+            flash_msg,
+            h.query_cache.len(),
+            !h.cfg.media_dir.trim().is_empty(),
+        )
+        write_admin_html(mut tx, 200u16, html_out, had_flash, h.cfg.cookie_secure, request_id, date, close)
+        return
+    }
+
+    // Multipart upload endpoint
+    if m is .Post && path == "/admin/upload" {
+        if h.cfg.media_dir.trim().is_empty() {
+            redirect_with_flash(mut tx, "/admin", "Uploads disabled (configure media_dir).", h.cfg.cookie_secure, request_id, date, close)
+            return
+        }
+        if uploaded_files.is_empty() {
+            redirect_with_flash(mut tx, "/admin", "No file uploaded.", h.cfg.cookie_secure, request_id, date, close)
+            return
+        }
+        match save_uploaded_file(h.cfg.media_dir, uploaded_files[0]) {
+            .Ok(saved) => {
+                let _ = try record_audit(mut h.db, request_id, auth.actor, "admin.upload", "media", saved, false, 303u16)
+                redirect_with_flash(mut tx, "/admin", "Uploaded ${saved}.", h.cfg.cookie_secure, request_id, date, close)
+            },
+            .Err(em) => redirect_with_flash(mut tx, "/admin", "Upload failed: ${em}", h.cfg.cookie_secure, request_id, date, close),
+        }
+        return
+    }
+
+    // Short aliases: /admin/projects* and /admin/items*
+    if path == "/admin/projects" || path.starts_with("/admin/projects/") {
+        let tail = if path == "/admin/projects" { "" } else { path[15u64..path.len()].clone() }
+        let spec = workspace_projects_admin()
+        if handle_model_admin_route(mut h, spec, tail, m, query, form, multi, auth, flash_msg, had_flash, request_id, date, close, mut tx) {
+            return
+        }
+    }
+    if path == "/admin/items" || path.starts_with("/admin/items/") {
+        let tail = if path == "/admin/items" { "" } else { path[12u64..path.len()].clone() }
+        let spec = workspace_items_admin()
+        if handle_model_admin_route(mut h, spec, tail, m, query, form, multi, auth, flash_msg, had_flash, request_id, date, close, mut tx) {
+            return
+        }
+    }
+
+    // Auth / Operations pages (default-tenant admin only)
+    if m is .Get && path == "/admin/jobs" {
+        if !require_default_admin(auth, request_id, date, close, mut tx) { return }
+        write_admin_html(mut tx, 200u16, render_jobs_page_with_registry(mut h.db, h.registry, auth.actor, auth.csrf_token, flash_msg), had_flash, h.cfg.cookie_secure, request_id, date, close)
+        return
+    }
+    if m is .Post && path == "/admin/jobs/run" {
+        if !require_default_admin(auth, request_id, date, close, mut tx) { return }
+        let _ = run_due_jobs(mut h.db, h.cfg.idempotency_ttl_s, true)
+        let _ = try record_audit(mut h.db, request_id, auth.actor, "admin.run_jobs", "transfusion_jobs", "", false, 303u16)
+        redirect_with_flash(mut tx, "/admin/jobs", "Due jobs executed.", h.cfg.cookie_secure, request_id, date, close)
+        return
+    }
+    if m is .Post {
+        if parse_admin_action_id(path, "/admin/jobs/", "/replay") is .Some(jid) {
+            if !require_default_admin(auth, request_id, date, close, mut tx) { return }
+            let ok = replay_dead_letter_job(mut h.db, jid)
+            let _ = try record_audit(mut h.db, request_id, auth.actor, "admin.replay_job", "transfusion_jobs", "${jid}", false, if ok { 303u16 } else { 404u16 })
+            redirect_with_flash(mut tx, "/admin/jobs", if ok { "Job #${jid} queued for replay." } else { "Job #${jid} not eligible for replay." }, h.cfg.cookie_secure, request_id, date, close)
+            return
+        }
+    }
+    if m is .Get && path == "/admin/outbox" {
+        if !require_default_admin(auth, request_id, date, close, mut tx) { return }
+        write_admin_html(mut tx, 200u16, render_outbox_page_with_registry(mut h.db, h.registry, auth.actor, auth.csrf_token, flash_msg, ""), had_flash, h.cfg.cookie_secure, request_id, date, close)
+        return
+    }
+    if m is .Post {
+        if parse_admin_action_id(path, "/admin/outbox/", "/replay") is .Some(oid) {
+            if !require_default_admin(auth, request_id, date, close, mut tx) { return }
+            let ok = replay_outbox_event(mut h.db, oid)
+            let _ = try record_audit(mut h.db, request_id, auth.actor, "admin.replay_outbox", "transfusion_outbox", "${oid}", false, if ok { 303u16 } else { 404u16 })
+            if ok {
+                redirect_with_flash(mut tx, "/admin/outbox", "Outbox event #${oid} replayed.", h.cfg.cookie_secure, request_id, date, close)
+            } else {
+                write_admin_html(mut tx, 404u16, render_outbox_page_with_registry(mut h.db, h.registry, auth.actor, auth.csrf_token, "", "Dead-letter outbox event not found."), had_flash, h.cfg.cookie_secure, request_id, date, close)
+            }
+            return
+        }
+    }
+    if path == "/admin/webhooks" {
+        if !require_default_admin(auth, request_id, date, close, mut tx) { return }
+        let enc_ok = h.cfg.encryption_key.len() == 64u64
+        if m is .Get {
+            write_admin_html(mut tx, 200u16, render_webhooks_page_with_registry(mut h.db, h.registry, auth.actor, auth.csrf_token, flash_msg, "", enc_ok), had_flash, h.cfg.cookie_secure, request_id, date, close)
+            return
+        }
+        if m is .Post {
+            let url = form.lookup("url") ?? ""
+            let secret = form.lookup("secret") ?? ""
+            let events = (form.lookup("events") ?? "*").trim()
+            let ev_val = if events.is_empty() { "*" } else { events }
+            let body = "{\"url\":${json_quote(url)},\"secret\":${json_quote(secret)},\"events\":${json_quote(ev_val)}}"
+            let r = create_webhook(mut h.db, h.cfg, body, request_id)
+            let _ = try record_audit(mut h.db, request_id, auth.actor, "admin.create_webhook", "transfusion_webhooks", r.target_id, false, r.status)
+            if r.status < 300u16 {
+                redirect_with_flash(mut tx, "/admin/webhooks", "Webhook created.", h.cfg.cookie_secure, request_id, date, close)
+            } else {
+                write_admin_html(mut tx, r.status, render_webhooks_page_with_registry(mut h.db, h.registry, auth.actor, auth.csrf_token, "", "Could not create webhook (check HTTPS :443 URL, 16+ char secret, and TRANSFUSION_ENCRYPTION_KEY).", enc_ok), had_flash, h.cfg.cookie_secure, request_id, date, close)
+            }
+            return
+        }
+    }
+    if parse_admin_action_id(path, "/admin/webhooks/", "/change") is .Some(wid) {
+        if !require_default_admin(auth, request_id, date, close, mut tx) { return }
+        let enc_ok = h.cfg.encryption_key.len() == 64u64
+        if m is .Get {
+            let .Some((_, url, events, active, _)) = get_webhook_by_id(mut h.db, wid) else {
+                write_html_response(mut tx, 404u16, "<h1>404 Not Found</h1>", request_id, [], date, close)
+                return
+            }
+            write_admin_html(mut tx, 200u16, render_webhook_change_page(h.registry, wid, url, events, active, auth.actor, auth.csrf_token, flash_msg, "", enc_ok), had_flash, h.cfg.cookie_secure, request_id, date, close)
+            return
+        }
+        if m is .Post {
+            let url = form.lookup("url") ?? ""
+            let events = form.lookup("events") ?? "*"
+            let active = (form.lookup("active") ?? "") == "1"
+            let new_secret = form.lookup("secret") ?? ""
+            match update_webhook(mut h.db, h.cfg, wid, url, events, active, new_secret) {
+                .Ok(_) => {
+                    let _ = try record_audit(mut h.db, request_id, auth.actor, "admin.update_webhook", "transfusion_webhooks", "${wid}", false, 303u16)
+                    redirect_with_flash(mut tx, "/admin/webhooks/${wid}/change", "Webhook #${wid} saved.", h.cfg.cookie_secure, request_id, date, close)
+                },
+                .Err(em) => write_admin_html(mut tx, 400u16, render_webhook_change_page(h.registry, wid, url, events, active, auth.actor, auth.csrf_token, "", em, enc_ok), had_flash, h.cfg.cookie_secure, request_id, date, close),
+            }
+            return
+        }
+    }
+    if m is .Post {
+        if parse_admin_action_id(path, "/admin/webhooks/", "/toggle") is .Some(wid) {
+            if !require_default_admin(auth, request_id, date, close, mut tx) { return }
+            let want_active = (form.lookup("active") ?? "0").trim() == "1"
+            let ok = toggle_webhook(mut h.db, wid, want_active)
+            let _ = try record_audit(mut h.db, request_id, auth.actor, "admin.toggle_webhook", "transfusion_webhooks", "${wid}", false, if ok { 303u16 } else { 404u16 })
+            redirect_with_flash(mut tx, "/admin/webhooks", if want_active { "Webhook #${wid} enabled." } else { "Webhook #${wid} paused." }, h.cfg.cookie_secure, request_id, date, close)
+            return
+        }
+        if parse_admin_action_id(path, "/admin/webhooks/", "/delete") is .Some(wid) {
+            if !require_default_admin(auth, request_id, date, close, mut tx) { return }
+            let ok = delete_webhook(mut h.db, wid)
+            let _ = try record_audit(mut h.db, request_id, auth.actor, "admin.delete_webhook", "transfusion_webhooks", "${wid}", false, if ok { 303u16 } else { 404u16 })
+            redirect_with_flash(mut tx, "/admin/webhooks", if ok { "Webhook #${wid} deleted." } else { "Webhook #${wid} not found." }, h.cfg.cookie_secure, request_id, date, close)
+            return
+        }
+    }
+    if m is .Get && path == "/admin/approvals" {
+        if !require_default_admin(auth, request_id, date, close, mut tx) { return }
+        write_admin_html(mut tx, 200u16, render_approvals_page_with_registry(mut h.db, h.registry, auth.actor, auth.csrf_token, flash_msg, ""), had_flash, h.cfg.cookie_secure, request_id, date, close)
+        return
+    }
+    if m is .Post {
+        if parse_admin_action_id(path, "/admin/approvals/", "/approve") is .Some(aid) {
+            if !require_default_admin(auth, request_id, date, close, mut tx) { return }
+            let ok = approve_action(mut h.db, aid)
+            let _ = try record_audit(mut h.db, request_id, auth.actor, "admin.approve_action", "transfusion_approvals", "${aid}", false, if ok { 303u16 } else { 404u16 })
+            if ok {
+                redirect_with_flash(mut tx, "/admin/approvals", "Approval #${aid} granted.", h.cfg.cookie_secure, request_id, date, close)
+            } else {
+                write_admin_html(mut tx, 404u16, render_approvals_page_with_registry(mut h.db, h.registry, auth.actor, auth.csrf_token, "", "Pending approval not found or expired."), had_flash, h.cfg.cookie_secure, request_id, date, close)
+            }
+            return
+        }
+    }
+    if path == "/admin/api-keys" {
+        if !require_default_admin(auth, request_id, date, close, mut tx) { return }
+        if m is .Get {
+            write_admin_html(mut tx, 200u16, render_api_keys_page_with_registry(mut h.db, h.registry, auth.actor, auth.csrf_token, flash_msg, "", ""), had_flash, h.cfg.cookie_secure, request_id, date, close)
+            return
+        }
+        if m is .Post {
+            let name = form.lookup("name") ?? ""
+            let role = form.lookup("role") ?? "agent"
+            let scopes = form.lookup("scopes") ?? "read,write"
+            let tenant = form.lookup("tenant_id") ?? "default"
+            let ttl_s = (form.lookup("ttl_s") ?? "86400").trim()
+            let ttl = if ttl_s.is_empty() { 0i64 } else {
+                std.num.parse_i64(ttl_s) catch {
+                    _ => {
+                        write_admin_html(mut tx, 400u16, render_api_keys_page_with_registry(mut h.db, h.registry, auth.actor, auth.csrf_token, "", "TTL must be a non-negative integer.", ""), had_flash, h.cfg.cookie_secure, request_id, date, close)
+                        return
+                    },
+                }
+            }
+            match create_api_key(mut h.db, name, role, scopes, tenant, ttl) {
+                .Ok((kid, raw_key)) => {
+                    let _ = try record_audit(mut h.db, request_id, auth.actor, "admin.create_api_key", "transfusion_api_keys", "${kid}", false, 201u16)
+                    write_admin_html(mut tx, 201u16, render_api_keys_page_with_registry(mut h.db, h.registry, auth.actor, auth.csrf_token, "", "", raw_key), had_flash, h.cfg.cookie_secure, request_id, date, close)
+                },
+                .Err(msg) => write_admin_html(mut tx, 400u16, render_api_keys_page_with_registry(mut h.db, h.registry, auth.actor, auth.csrf_token, "", msg, ""), had_flash, h.cfg.cookie_secure, request_id, date, close),
+            }
+            return
+        }
+    }
+    if m is .Post {
+        if parse_admin_action_id(path, "/admin/api-keys/", "/revoke") is .Some(kid) {
+            if !require_default_admin(auth, request_id, date, close, mut tx) { return }
+            let ok = revoke_api_key(mut h.db, kid)
+            let _ = try record_audit(mut h.db, request_id, auth.actor, "admin.revoke_api_key", "transfusion_api_keys", "${kid}", false, if ok { 303u16 } else { 404u16 })
+            redirect_with_flash(mut tx, "/admin/api-keys", if ok { "API key #${kid} revoked." } else { "API key not found." }, h.cfg.cookie_secure, request_id, date, close)
+            return
+        }
+    }
+    if m is .Get && path == "/admin/audit" {
+        if !require_default_admin(auth, request_id, date, close, mut tx) { return }
+        write_admin_html(mut tx, 200u16, render_audit_page_with_registry(mut h.db, h.registry, auth.actor, auth.csrf_token, flash_msg), had_flash, h.cfg.cookie_secure, request_id, date, close)
+        return
+    }
+    if path == "/admin/users" {
+        if !require_default_admin(auth, request_id, date, close, mut tx) { return }
+        if m is .Get {
+            write_admin_html(mut tx, 200u16, render_users_page_with_registry(mut h.db, h.registry, auth.actor, auth.csrf_token, flash_msg, ""), had_flash, h.cfg.cookie_secure, request_id, date, close)
+            return
+        }
+        if m is .Post {
+            let uname = form.lookup("username") ?? ""
+            let pw = form.lookup("password") ?? ""
+            let role = form.lookup("role") ?? "user"
+            match create_user(mut h.db, uname, pw, role) {
+                .Ok(uid) => {
+                    let _ = try record_audit(mut h.db, request_id, auth.actor, "admin.create_user", "transfusion_users", "${uid}", false, 303u16)
+                    redirect_with_flash(mut tx, "/admin/users", "User '${uname}' created.", h.cfg.cookie_secure, request_id, date, close)
+                },
+                .Err(msg) => write_admin_html(mut tx, 400u16, render_users_page_with_registry(mut h.db, h.registry, auth.actor, auth.csrf_token, "", msg), had_flash, h.cfg.cookie_secure, request_id, date, close),
+            }
+            return
+        }
+    }
+    if parse_admin_action_id(path, "/admin/users/", "/change") is .Some(uid) {
+        if !require_default_admin(auth, request_id, date, close, mut tx) { return }
+        let .Some((_, tuname, trole, tactive, _)) = get_user_by_id(mut h.db, uid) else {
+            write_html_response(mut tx, 404u16, "<h1>404 Not Found</h1>", request_id, [], date, close)
+            return
+        }
+        if m is .Get {
+            write_admin_html(mut tx, 200u16, render_user_change_page(mut h.db, h.registry, uid, tuname, trole, tactive, auth.actor, auth.csrf_token, flash_msg, ""), had_flash, h.cfg.cookie_secure, request_id, date, close)
+            return
+        }
+        if m is .Post {
+            let new_role = form.lookup("role") ?? trole
+            let want_active = (form.lookup("active") ?? "") == "1"
+            if update_user_role_and_active(mut h.db, uid, new_role, want_active, auth.actor) is .Err(em) {
+                write_admin_html(mut tx, 400u16, render_user_change_page(mut h.db, h.registry, uid, tuname, new_role, want_active, auth.actor, auth.csrf_token, "", em), had_flash, h.cfg.cookie_secure, request_id, date, close)
+                return
+            }
+            let gids = Vec.new<i64>()
+            if multi.lookup("groups") is .Some(raw_gids) {
+                for gi: u64 in 0..raw_gids.len() {
+                    let g_opt: Option<i64> = try std.num.parse_i64(raw_gids[gi].trim())
+                    if g_opt is .Some(gn) {
+                        if gn > 0i64 { gids.push(gn) }
+                    }
+                }
+            }
+            let perms = multi.lookup("permissions") ?? Vec.new<str>()
+            if set_user_groups(mut h.db, uid, gids.view_of()) is .Err(em) {
+                write_admin_html(mut tx, 400u16, render_user_change_page(mut h.db, h.registry, uid, tuname, new_role, want_active, auth.actor, auth.csrf_token, "", em), had_flash, h.cfg.cookie_secure, request_id, date, close)
+                return
+            }
+            if set_user_permissions(mut h.db, uid, perms.view_of()) is .Err(em) {
+                write_admin_html(mut tx, 400u16, render_user_change_page(mut h.db, h.registry, uid, tuname, new_role, want_active, auth.actor, auth.csrf_token, "", em), had_flash, h.cfg.cookie_secure, request_id, date, close)
+                return
+            }
+            let _ = try record_audit(mut h.db, request_id, auth.actor, "admin.update_user", "transfusion_users", "${uid}", false, 303u16)
+            record_admin_log(mut h.db, auth.actor, "auth", "users", "${uid}", tuname, "change", "Updated role/groups/permissions.")
+            redirect_with_flash(mut tx, "/admin/users/${uid}/change", "User '${tuname}' saved.", h.cfg.cookie_secure, request_id, date, close)
+            return
+        }
+    }
+    if m is .Post {
+        if parse_admin_action_id(path, "/admin/users/", "/password") is .Some(uid) {
+            if !require_default_admin(auth, request_id, date, close, mut tx) { return }
+            let .Some((_, tuname, trole, tactive, _)) = get_user_by_id(mut h.db, uid) else {
+                write_html_response(mut tx, 404u16, "<h1>404 Not Found</h1>", request_id, [], date, close)
+                return
+            }
+            let new_pw = form.lookup("password") ?? ""
+            match change_user_password(mut h.db, tuname, new_pw) {
+                .Ok(_) => {
+                    let _ = try record_audit(mut h.db, request_id, auth.actor, "admin.reset_password", "transfusion_users", "${uid}", false, 303u16)
+                    redirect_with_flash(mut tx, "/admin/users/${uid}/change", "Password updated and sessions revoked for '${tuname}'.", h.cfg.cookie_secure, request_id, date, close)
+                },
+                .Err(em) => write_admin_html(mut tx, 400u16, render_user_change_page(mut h.db, h.registry, uid, tuname, trole, tactive, auth.actor, auth.csrf_token, "", em), had_flash, h.cfg.cookie_secure, request_id, date, close),
+            }
+            return
+        }
+        if parse_admin_action_id(path, "/admin/users/", "/toggle") is .Some(uid) {
+            if !require_default_admin(auth, request_id, date, close, mut tx) { return }
+            let act_s = (form.lookup("active") ?? "0").trim()
+            let want_active = act_s == "1"
+            if !want_active {
+                if lookup_username_by_id(mut h.db, uid) is .Some(uname) {
+                    if uname == auth.actor {
+                        write_admin_html(mut tx, 400u16, render_users_page_with_registry(mut h.db, h.registry, auth.actor, auth.csrf_token, "", "Cannot deactivate your own active account."), had_flash, h.cfg.cookie_secure, request_id, date, close)
+                        return
+                    }
+                }
+            }
+            let ok = set_user_active(mut h.db, uid, want_active)
+            let _ = try record_audit(mut h.db, request_id, auth.actor, "admin.toggle_user", "transfusion_users", "${uid}", false, if ok { 303u16 } else { 404u16 })
+            redirect_with_flash(mut tx, "/admin/users", if want_active { "User #${uid} activated." } else { "User #${uid} deactivated." }, h.cfg.cookie_secure, request_id, date, close)
+            return
+        }
+    }
+    if path == "/admin/groups" {
+        if !require_default_admin(auth, request_id, date, close, mut tx) { return }
+        if m is .Get {
+            write_admin_html(mut tx, 200u16, render_groups_page(mut h.db, h.registry, auth.actor, auth.csrf_token, flash_msg, ""), had_flash, h.cfg.cookie_secure, request_id, date, close)
+            return
+        }
+        if m is .Post {
+            let gname = form.lookup("name") ?? ""
+            match create_group(mut h.db, gname) {
+                .Ok(gid) => {
+                    let _ = try record_audit(mut h.db, request_id, auth.actor, "admin.create_group", "transfusion_groups", "${gid}", false, 303u16)
+                    redirect_with_flash(mut tx, "/admin/groups/${gid}/change", "Group '${gname}' created.", h.cfg.cookie_secure, request_id, date, close)
+                },
+                .Err(em) => write_admin_html(mut tx, 400u16, render_groups_page(mut h.db, h.registry, auth.actor, auth.csrf_token, "", em), had_flash, h.cfg.cookie_secure, request_id, date, close),
+            }
+            return
+        }
+    }
+    if parse_admin_action_id(path, "/admin/groups/", "/change") is .Some(gid) {
+        if !require_default_admin(auth, request_id, date, close, mut tx) { return }
+        let .Some(grp) = get_group(mut h.db, gid) else {
+            write_html_response(mut tx, 404u16, "<h1>404 Not Found</h1>", request_id, [], date, close)
+            return
+        }
+        if m is .Get {
+            write_admin_html(mut tx, 200u16, render_group_change_page(mut h.db, h.registry, grp, auth.actor, auth.csrf_token, flash_msg, ""), had_flash, h.cfg.cookie_secure, request_id, date, close)
+            return
+        }
+        if m is .Post {
+            let gname = form.lookup("name") ?? grp.name
+            if rename_group(mut h.db, gid, gname) is .Err(em) {
+                write_admin_html(mut tx, 400u16, render_group_change_page(mut h.db, h.registry, grp, auth.actor, auth.csrf_token, "", em), had_flash, h.cfg.cookie_secure, request_id, date, close)
+                return
+            }
+            let perms = multi.lookup("permissions") ?? Vec.new<str>()
+            if set_group_permissions(mut h.db, gid, perms.view_of()) is .Err(em) {
+                write_admin_html(mut tx, 400u16, render_group_change_page(mut h.db, h.registry, grp, auth.actor, auth.csrf_token, "", em), had_flash, h.cfg.cookie_secure, request_id, date, close)
+                return
+            }
+            let _ = try record_audit(mut h.db, request_id, auth.actor, "admin.update_group", "transfusion_groups", "${gid}", false, 303u16)
+            redirect_with_flash(mut tx, "/admin/groups/${gid}/change", "Group '${gname}' saved.", h.cfg.cookie_secure, request_id, date, close)
+            return
+        }
+    }
+    if m is .Post {
+        if parse_admin_action_id(path, "/admin/groups/", "/delete") is .Some(gid) {
+            if !require_default_admin(auth, request_id, date, close, mut tx) { return }
+            let ok = delete_group(mut h.db, gid)
+            let _ = try record_audit(mut h.db, request_id, auth.actor, "admin.delete_group", "transfusion_groups", "${gid}", false, if ok { 303u16 } else { 404u16 })
+            redirect_with_flash(mut tx, "/admin/groups", if ok { "Group #${gid} deleted." } else { "Group not found." }, h.cfg.cookie_secure, request_id, date, close)
+            return
+        }
+    }
+
+    // Generic registered model routes: /admin/:app/:model/*
+    if parse_app_model_tail(path) is .Some((app_lbl, model_nm, tail)) {
+        if h.registry.find_model(app_lbl, model_nm) is .Some(spec) {
+            if handle_model_admin_route(mut h, spec, tail, m, query, form, multi, auth, flash_msg, had_flash, request_id, date, close, mut tx) {
+                return
+            }
+        }
+    }
+    write_html_response(mut tx, 404u16, "<h1>404 Not Found</h1>", request_id, [], date, close)
+}

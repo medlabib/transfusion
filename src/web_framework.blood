@@ -1,0 +1,830 @@
+/// Composable Django-style URL router, pure middleware stack, auto-escaping template engine,
+/// safe static file resolver, and binary-safe multipart/form-data parser.
+namespace transfusion
+
+const MAX_STATIC_BYTES: u64 = 2097152u64
+const MAX_TEMPLATE_BYTES: u64 = 131072u64
+const MAX_TEMPLATE_OUTPUT: u64 = 524288u64
+const MAX_TEMPLATE_DEPTH: u64 = 8u64
+
+pub struct RouteRequest {
+    pub method: str
+    pub path: str
+    pub query: str
+    pub params: Map<str, str>
+    pub headers: Map<str, str>
+    pub form: Map<str, str>
+    pub body: str
+    pub actor: str
+    pub role: str
+    pub tenant_id: str
+}
+
+pub struct RouteResponse {
+    pub status: u16
+    pub content_type: str
+    pub body: str
+    pub headers: Vec<(str, str)>
+}
+
+pub fn RouteResponse.html(body: str) -> RouteResponse {
+    RouteResponse { status: 200u16, content_type: "text/html; charset=utf-8", body: body.clone(), headers: [] }
+}
+
+pub fn RouteResponse.json(status: u16, body: str) -> RouteResponse {
+    RouteResponse { status: status, content_type: "application/json; charset=utf-8", body: body.clone(), headers: [] }
+}
+
+pub fn RouteResponse.text(status: u16, body: str) -> RouteResponse {
+    RouteResponse { status: status, content_type: "text/plain; charset=utf-8", body: body.clone(), headers: [] }
+}
+
+pub fn RouteResponse.redirect(location: str) -> RouteResponse {
+    RouteResponse { status: 303u16, content_type: "text/plain; charset=utf-8", body: "", headers: [("Location", location.clone())] }
+}
+
+pub enum RouteHandlerKind {
+    PureView { func: fn(RouteRequest) -> RouteResponse }
+    TemplateView { template_name: str, context: Vec<(str, str)> }
+    RedirectView { target: str, permanent: bool }
+    JsonView { status: u16, body: str }
+    Builtin { tag: str }
+}
+
+pub struct UrlPattern {
+    pub name: str
+    pub method: str
+    pub pattern: str
+    pub handler: RouteHandlerKind
+    pub summary: str
+    pub auth_policy: str
+}
+
+pub struct UrlRouter {
+    pub patterns: Vec<UrlPattern>
+}
+
+pub struct MiddlewareCtx {
+    pub req: RouteRequest
+    pub extra_headers: Vec<(str, str)>
+}
+
+pub struct MiddlewareStack {
+    pub before: Vec<fn(mut MiddlewareCtx) -> Option<RouteResponse>>
+    pub after: Vec<fn(RouteRequest, mut RouteResponse) -> ()>
+}
+
+pub fn MiddlewareStack.new() -> MiddlewareStack {
+    MiddlewareStack { before: [], after: [] }
+}
+
+pub fn MiddlewareStack.use_before(mut mw: MiddlewareStack, hook: fn(mut MiddlewareCtx) -> Option<RouteResponse>) {
+    mw.before.push(hook)
+}
+
+pub fn MiddlewareStack.use_after(mut mw: MiddlewareStack, hook: fn(RouteRequest, mut RouteResponse) -> ()) {
+    mw.after.push(hook)
+}
+
+pub fn UrlRouter.new() -> UrlRouter {
+    UrlRouter { patterns: Vec.new<UrlPattern>() }
+}
+
+pub fn UrlRouter.add(
+    mut r: UrlRouter,
+    name: str,
+    method: str,
+    pattern: str,
+    move handler: RouteHandlerKind,
+    summary: str,
+    auth_policy: str,
+) {
+    r.patterns.push(UrlPattern {
+        name: name.clone(),
+        method: std.text.ascii_upper_str(method.trim()),
+        pattern: pattern.clone(),
+        handler: move handler,
+        summary: summary.clone(),
+        auth_policy: auth_policy.clone(),
+    })
+}
+
+fn join_url_prefix(prefix: str, pat: str) -> str {
+    let p = prefix.trim()
+    let s = pat.trim()
+    if p.is_empty() || p == "/" { return s.clone() }
+    let p_clean = if p.ends_with("/") { p[0u64..p.len() - 1u64].clone() } else { p.clone() }
+    if s.is_empty() || s == "/" { return p_clean }
+    if s.starts_with("/") { "${p_clean}${s}" } else { "${p_clean}/${s}" }
+}
+
+fn clone_handler(h: RouteHandlerKind) -> RouteHandlerKind {
+    match h {
+        .PureView { func } => .PureView { func: func },
+        .TemplateView { template_name, context } => .TemplateView { template_name: template_name.clone(), context: context.clone() },
+        .RedirectView { target, permanent } => .RedirectView { target: target.clone(), permanent: permanent },
+        .JsonView { status, body } => .JsonView { status: status, body: body.clone() },
+        .Builtin { tag } => .Builtin { tag: tag.clone() },
+    }
+}
+
+fn clone_pattern(pt: UrlPattern) -> UrlPattern {
+    UrlPattern {
+        name: pt.name.clone(),
+        method: pt.method.clone(),
+        pattern: pt.pattern.clone(),
+        handler: clone_handler(pt.handler),
+        summary: pt.summary.clone(),
+        auth_policy: pt.auth_policy.clone(),
+    }
+}
+
+pub fn UrlRouter.include(mut r: UrlRouter, prefix: str, sub: UrlRouter) {
+    for i: u64 in 0..sub.patterns.len() {
+        let pt = sub.patterns[i]
+        r.patterns.push(UrlPattern {
+            name: pt.name.clone(),
+            method: pt.method.clone(),
+            pattern: join_url_prefix(prefix, pt.pattern),
+            handler: clone_handler(pt.handler),
+            summary: pt.summary.clone(),
+            auth_policy: pt.auth_policy.clone(),
+        })
+    }
+}
+
+fn match_segment(pat_seg: str, path_seg: str, mut params: Map<str, str>) -> bool {
+    if pat_seg.starts_with(":") && pat_seg.len() > 1u64 {
+        let key = pat_seg[1u64..pat_seg.len()].clone()
+        params.insert(move key, path_seg.clone())
+        return true
+    }
+    if pat_seg.starts_with("<") && pat_seg.ends_with(">") && pat_seg.len() > 2u64 {
+        let inner = pat_seg[1u64..pat_seg.len() - 1u64].clone()
+        if (try inner.find(":")) is .Ok(colon) {
+            let conv = inner[0u64..colon].clone()
+            let key = inner[colon + 1u64..inner.len()].clone()
+            if conv == "int" {
+                if !is_ascii_digits(path_seg) { return false }
+            } else if conv == "slug" {
+                if !transfusion_schema.is_valid_slug(path_seg) { return false }
+            } else if conv != "str" {
+                return false
+            }
+            params.insert(move key, path_seg.clone())
+            return true
+        }
+        params.insert(move inner, path_seg.clone())
+        return true
+    }
+    pat_seg == path_seg
+}
+
+pub fn UrlRouter.match_route(r: UrlRouter, method: str, path: str) -> Option<(UrlPattern, Map<str, str>)> {
+    let want_m = std.text.ascii_upper_str(method.trim())
+    let p_segs = path.split("/")
+    for i: u64 in 0..r.patterns.len() {
+        let pt = r.patterns[i]
+        if pt.method != "*" && pt.method != want_m { continue }
+        let pat_segs = pt.pattern.split("/")
+        if pat_segs.len() != p_segs.len() { continue }
+        let params = Map.new<str, str>()
+        let matched = true
+        for s: u64 in 0..pat_segs.len() {
+            if !match_segment(pat_segs[s], p_segs[s], mut params) {
+                matched = false
+                break
+            }
+        }
+        if matched {
+            return .Some((clone_pattern(pt), move params))
+        }
+    }
+    .None
+}
+
+fn find_param_pair(params: [(str, str)], key: str) -> Option<str> {
+    for i: u64 in 0..params.len() {
+        if params[i].0 == key { return .Some(params[i].1.clone()) }
+    }
+    .None
+}
+
+pub fn UrlRouter.reverse(r: UrlRouter, name: str, params: [(str, str)]) -> Option<str> {
+    for i: u64 in 0..r.patterns.len() {
+        let pt = r.patterns[i]
+        if pt.name != name { continue }
+        let segs = pt.pattern.split("/")
+        let out = std.bytes.Bytes.new()
+        for s: u64 in 0..segs.len() {
+            if s > 0u64 { out.push_byte('/') }
+            let seg = segs[s]
+            if seg.starts_with(":") && seg.len() > 1u64 {
+                let k = seg[1u64..seg.len()].clone()
+                let .Some(v) = find_param_pair(params, k) else { return .None }
+                out.push_str(v)
+            } else if seg.starts_with("<") && seg.ends_with(">") && seg.len() > 2u64 {
+                let inner = seg[1u64..seg.len() - 1u64].clone()
+                let k = if (try inner.find(":")) is .Ok(c) { inner[c + 1u64..inner.len()].clone() } else { inner }
+                let .Some(v) = find_param_pair(params, k) else { return .None }
+                out.push_str(v)
+            } else {
+                out.push_str(seg)
+            }
+        }
+        return .Some(out.to_str() ?? "")
+    }
+    .None
+}
+
+pub fn UrlRouter.format_routes_table(r: UrlRouter) -> str {
+    let out = std.bytes.Bytes.new()
+    for i: u64 in 0..r.patterns.len() {
+        let pt = r.patterns[i]
+        out.push_str("${pt.method} ${pt.pattern} [${pt.auth_policy}] (${pt.name}) ${pt.summary}\n")
+    }
+    out.to_str() ?? ""
+}
+
+// ============================================================
+// Django-style auto-escaping template engine
+// ============================================================
+
+pub struct TemplateContext {
+    pub vars: Map<str, str>
+    pub lists: Map<str, Vec<str>>
+    pub bools: Map<str, bool>
+}
+
+pub fn TemplateContext.new() -> TemplateContext {
+    TemplateContext {
+        vars: Map.new<str, str>(),
+        lists: Map.new<str, Vec<str>>(),
+        bools: Map.new<str, bool>(),
+    }
+}
+
+pub fn TemplateContext.set(mut ctx: TemplateContext, key: str, val: str) {
+    ctx.vars.insert(key.clone(), val.clone())
+}
+
+pub fn TemplateContext.set_bool(mut ctx: TemplateContext, key: str, val: bool) {
+    ctx.bools.insert(key.clone(), val)
+}
+
+pub fn TemplateContext.set_list(mut ctx: TemplateContext, key: str, move items: Vec<str>) {
+    ctx.lists.insert(key.clone(), move items)
+}
+
+fn find_substr_from(hay: str, needle: str, from: u64) -> Option<u64> {
+    if from >= hay.len() || needle.is_empty() || from + needle.len() > hay.len() { return .None }
+    let sub = hay[from..hay.len()].clone()
+    match (try sub.find(needle)) {
+        .Ok(rel) => .Some(from + rel),
+        .Err(_) => .None,
+    }
+}
+
+fn strip_quotes(raw: str) -> str {
+    let t = raw.trim()
+    if t.len() >= 2u64 {
+        let b: [u8] = t
+        if (b[0] == '"' && b[b.len() - 1u64] == '"') || (b[0] == '\'' && b[b.len() - 1u64] == '\'') {
+            return t[1u64..t.len() - 1u64].clone()
+        }
+    }
+    t
+}
+
+fn eval_template_expr(expr: str, ctx: TemplateContext) -> (str, bool) {
+    let parts = expr.split("|")
+    let key = parts[0].trim()
+    let val = ctx.vars.lookup(key) ?? ""
+    let is_safe = false
+    for i: u64 in 1..parts.len() {
+        let filt = parts[i].trim()
+        if filt == "safe" {
+            is_safe = true
+        } else if filt == "upper" {
+            val = std.text.ascii_upper_str(val)
+        } else if filt == "lower" {
+            val = std.text.ascii_lower_str(val)
+        } else if filt == "length" {
+            val = "${val.len()}"
+        } else if filt.starts_with("default:") {
+            let def_v = strip_quotes(filt[8u64..filt.len()].clone())
+            if val.is_empty() { val = move def_v }
+        }
+    }
+    (move val, is_safe)
+}
+
+fn eval_template_truthy(key: str, ctx: TemplateContext) -> bool {
+    let k = key.trim()
+    if k.starts_with("not ") {
+        return !eval_template_truthy(k[4u64..k.len()].clone(), ctx)
+    }
+    if ctx.bools.lookup(k) is .Some(b) { return b }
+    if ctx.lists.lookup(k) is .Some(vs) { return !vs.is_empty() }
+    let s = ctx.vars.lookup(k) ?? ""
+    !s.is_empty() && s != "0" && s != "false"
+}
+
+fn render_template_inner(src: str, ctx: TemplateContext, depth: u64, mut out: std.bytes.Bytes) -> Result<(), str> {
+    if depth > MAX_TEMPLATE_DEPTH {
+        return .Err("template nesting depth exceeded")
+    }
+    let pos: u64 = 0u64
+    let n = src.len()
+    while pos < n {
+        if out.len() > MAX_TEMPLATE_OUTPUT {
+            return .Err("template output exceeded byte limit")
+        }
+        let next_var = find_substr_from(src, "{{", pos)
+        let next_tag = find_substr_from(src, "{%", pos)
+        let next_cmt = find_substr_from(src, "{#", pos)
+
+        let kind: i32 = 0
+        let at = n
+        if next_var is .Some(vi) && vi < at { at = vi; kind = 1 }
+        if next_tag is .Some(ti) && ti < at { at = ti; kind = 2 }
+        if next_cmt is .Some(ci) && ci < at { at = ci; kind = 3 }
+
+        if at > pos {
+            out.push_str(src[pos..at].clone())
+        }
+        if kind == 0 { break }
+        if kind == 3 {
+            let .Some(end_c) = find_substr_from(src, "#}", at + 2u64) else {
+                return .Err("unterminated template comment")
+            }
+            pos = end_c + 2u64
+            continue
+        }
+        if kind == 1 {
+            let .Some(end_v) = find_substr_from(src, "}}", at + 2u64) else {
+                return .Err("unterminated template variable")
+            }
+            let expr = src[at + 2u64..end_v].trim()
+            let (val, is_safe) = eval_template_expr(expr, ctx)
+            if is_safe {
+                out.push_str(val)
+            } else {
+                out.push_str(html.escape_text(val))
+            }
+            pos = end_v + 2u64
+            continue
+        }
+        let .Some(end_t) = find_substr_from(src, "%}", at + 2u64) else {
+            return .Err("unterminated template tag")
+        }
+        let tag = src[at + 2u64..end_t].trim()
+        pos = end_t + 2u64
+        if tag.starts_with("if ") {
+            let cond_key = tag[3u64..tag.len()].trim()
+            let nest: u64 = 1u64
+            let scan = pos
+            let else_start: Option<u64> = .None
+            let else_end: Option<u64> = .None
+            let end_start: Option<u64> = .None
+            let end_after: u64 = pos
+            while nest > 0u64 {
+                let .Some(ts) = find_substr_from(src, "{%", scan) else {
+                    return .Err("unterminated {% if %}")
+                }
+                let .Some(te) = find_substr_from(src, "%}", ts + 2u64) else {
+                    return .Err("unterminated template tag inside if")
+                }
+                let inner = src[ts + 2u64..te].trim()
+                if inner.starts_with("if ") {
+                    nest += 1u64
+                } else if inner == "endif" {
+                    nest -= 1u64
+                    if nest == 0u64 {
+                        end_start = .Some(ts)
+                        end_after = te + 2u64
+                        break
+                    }
+                } else if inner == "else" && nest == 1u64 && else_start is .None {
+                    else_start = .Some(ts)
+                    else_end = .Some(te + 2u64)
+                }
+                scan = te + 2u64
+            }
+            let .Some(es) = end_start else { return .Err("unterminated {% if %}") }
+            let chosen = if eval_template_truthy(cond_key, ctx) {
+                let lim = else_start ?? es
+                src[pos..lim].clone()
+            } else {
+                match else_end {
+                    .Some(ee) => src[ee..es].clone(),
+                    .None => "",
+                }
+            }
+            render_template_inner(chosen, ctx, depth + 1u64, mut out)?
+            pos = end_after
+        } else if tag.starts_with("for ") {
+            let rest = tag[4u64..tag.len()].trim()
+            let .Ok(in_pos) = (try rest.find(" in ")) else {
+                return .Err("expected 'for <item> in <list>'")
+            }
+            let var_name = rest[0u64..in_pos].trim()
+            let list_key = rest[in_pos + 4u64..rest.len()].trim()
+            let nest: u64 = 1u64
+            let scan = pos
+            let empty_start: Option<u64> = .None
+            let empty_end: Option<u64> = .None
+            let end_start: Option<u64> = .None
+            let end_after: u64 = pos
+            while nest > 0u64 {
+                let .Some(ts) = find_substr_from(src, "{%", scan) else {
+                    return .Err("unterminated {% for %}")
+                }
+                let .Some(te) = find_substr_from(src, "%}", ts + 2u64) else {
+                    return .Err("unterminated template tag inside for")
+                }
+                let inner = src[ts + 2u64..te].trim()
+                if inner.starts_with("for ") {
+                    nest += 1u64
+                } else if inner == "endfor" {
+                    nest -= 1u64
+                    if nest == 0u64 {
+                        end_start = .Some(ts)
+                        end_after = te + 2u64
+                        break
+                    }
+                } else if inner == "empty" && nest == 1u64 && empty_start is .None {
+                    empty_start = .Some(ts)
+                    empty_end = .Some(te + 2u64)
+                }
+                scan = te + 2u64
+            }
+            let .Some(es) = end_start else { return .Err("unterminated {% for %}") }
+            let body_lim = empty_start ?? es
+            let loop_body = src[pos..body_lim].clone()
+            let items = ctx.lists.lookup(list_key) ?? Vec.new<str>()
+            if items.is_empty() {
+                if empty_end is .Some(ee) {
+                    render_template_inner(src[ee..es].clone(), ctx, depth + 1u64, mut out)?
+                }
+            } else {
+                for li: u64 in 0..items.len() {
+                    let sub_ctx = ctx.clone()
+                    sub_ctx.vars.insert(var_name.clone(), items[li].clone())
+                    render_template_inner(loop_body, sub_ctx, depth + 1u64, mut out)?
+                }
+            }
+            pos = end_after
+        }
+    }
+    .Ok(())
+}
+
+pub fn render_template_str(src: str, ctx: TemplateContext) -> Result<str, str> {
+    let out = std.bytes.Bytes.new()
+    render_template_inner(src, ctx, 0u64, mut out)?
+    .Ok(out.to_str() ?? "")
+}
+
+fn validate_safe_rel_path(rel_raw: str) -> Result<str, str> {
+    let rel = rel_raw.trim()
+    if rel.is_empty() || rel.starts_with("/") || rel.contains("\\") || has_ctl_chars(rel) {
+        return .Err("invalid relative path")
+    }
+    let segs = rel.split("/")
+    for i: u64 in 0..segs.len() {
+        let s = segs[i]
+        if s.is_empty() || s == "." || s == ".." || s.starts_with(".") {
+            return .Err("forbidden path segment")
+        }
+    }
+    .Ok(rel.clone())
+}
+
+fn check_no_symlinks_under(base_dir: str, rel: str) -> Result<str, str> needs { std.sys.Fs } {
+    let clean_base = validate_safe_dir_path(base_dir)?
+    reject_if_symlink(clean_base)?
+    let cur = clean_base
+    let segs = rel.split("/")
+    for i: u64 in 0..segs.len() {
+        cur = join_path(cur, segs[i])
+        reject_if_symlink(cur)?
+    }
+    .Ok(move cur)
+}
+
+fn extract_blocks(src: str) -> Map<str, str> {
+    let blocks = Map.new<str, str>()
+    let pos: u64 = 0u64
+    while pos < src.len() {
+        let .Some(ts) = find_substr_from(src, "{%", pos) else { break }
+        let .Some(te) = find_substr_from(src, "%}", ts + 2u64) else { break }
+        let tag = src[ts + 2u64..te].trim()
+        if tag.starts_with("block ") {
+            let bname = tag[6u64..tag.len()].trim()
+            let bstart = te + 2u64
+            let .Some(es) = find_substr_from(src, "{% endblock", bstart) else { break }
+            let .Some(ee) = find_substr_from(src, "%}", es + 2u64) else { break }
+            blocks.insert(move bname, src[bstart..es].clone())
+            pos = ee + 2u64
+        } else {
+            pos = te + 2u64
+        }
+    }
+    move blocks
+}
+
+fn apply_blocks(base_src: str, overrides: Map<str, str>) -> str {
+    let out = std.bytes.Bytes.new()
+    let pos: u64 = 0u64
+    while pos < base_src.len() {
+        let .Some(ts) = find_substr_from(base_src, "{%", pos) else {
+            out.push_str(base_src[pos..base_src.len()].clone())
+            break
+        }
+        let .Some(te) = find_substr_from(base_src, "%}", ts + 2u64) else {
+            out.push_str(base_src[pos..base_src.len()].clone())
+            break
+        }
+        let tag = base_src[ts + 2u64..te].trim()
+        if tag.starts_with("block ") {
+            out.push_str(base_src[pos..ts].clone())
+            let bname = tag[6u64..tag.len()].trim()
+            let bstart = te + 2u64
+            let .Some(es) = find_substr_from(base_src, "{% endblock", bstart) else {
+                out.push_str(base_src[bstart..base_src.len()].clone())
+                break
+            }
+            let .Some(ee) = find_substr_from(base_src, "%}", es + 2u64) else {
+                break
+            }
+            let chosen = overrides.lookup(bname) ?? base_src[bstart..es].clone()
+            out.push_str(chosen)
+            pos = ee + 2u64
+        } else {
+            out.push_str(base_src[pos..te + 2u64].clone())
+            pos = te + 2u64
+        }
+    }
+    out.to_str() ?? ""
+}
+
+fn expand_includes(templates_dir: str, src: str, depth: u64) -> Result<str, str> needs { std.sys.Fs } {
+    if depth > 4u64 { return .Err("template include depth exceeded") }
+    let out = std.bytes.Bytes.new()
+    let pos: u64 = 0u64
+    while pos < src.len() {
+        let .Some(ts) = find_substr_from(src, "{% include ", pos) else {
+            out.push_str(src[pos..src.len()].clone())
+            break
+        }
+        let .Some(te) = find_substr_from(src, "%}", ts + 2u64) else {
+            return .Err("unterminated {% include %}")
+        }
+        out.push_str(src[pos..ts].clone())
+        let inc_rel = strip_quotes(src[ts + 11u64..te].trim())
+        let safe_rel = validate_safe_rel_path(inc_rel)?
+        let full = check_no_symlinks_under(templates_dir, safe_rel)?
+        let inc_src = read_bounded_file(full, MAX_TEMPLATE_BYTES)?
+        let expanded = expand_includes(templates_dir, inc_src, depth + 1u64)?
+        out.push_str(expanded)
+        pos = te + 2u64
+    }
+    .Ok(out.to_str() ?? "")
+}
+
+pub fn render_template_file(templates_dir: str, rel_name: str, ctx: TemplateContext) -> Result<str, str> needs { std.sys.Fs } {
+    let safe_rel = validate_safe_rel_path(rel_name)?
+    let full = check_no_symlinks_under(templates_dir, safe_rel)?
+    let src = read_bounded_file(full, MAX_TEMPLATE_BYTES)?
+    let merged = src.clone()
+    let trimmed = src.trim()
+    if trimmed.starts_with("{% extends ") {
+        let .Some(te) = find_substr_from(trimmed, "%}", 11u64) else {
+            return .Err("unterminated {% extends %}")
+        }
+        let parent_rel = strip_quotes(trimmed[11u64..te].trim())
+        let safe_parent = validate_safe_rel_path(parent_rel)?
+        let parent_full = check_no_symlinks_under(templates_dir, safe_parent)?
+        let parent_src = read_bounded_file(parent_full, MAX_TEMPLATE_BYTES)?
+        let blocks = extract_blocks(trimmed[te + 2u64..trimmed.len()].clone())
+        merged = apply_blocks(parent_src, blocks)
+    }
+    let with_inc = expand_includes(templates_dir, merged, 0u64)?
+    render_template_str(with_inc, ctx)
+}
+
+// ============================================================
+// Safe static file serving
+// ============================================================
+
+pub fn mime_type_for_path(path: str) -> str {
+    let low = std.text.ascii_lower_str(path)
+    if low.ends_with(".css") { "text/css; charset=utf-8" }
+    else if low.ends_with(".js") { "application/javascript; charset=utf-8" }
+    else if low.ends_with(".svg") { "image/svg+xml" }
+    else if low.ends_with(".png") { "image/png" }
+    else if low.ends_with(".jpg") || low.ends_with(".jpeg") { "image/jpeg" }
+    else if low.ends_with(".webp") { "image/webp" }
+    else if low.ends_with(".ico") { "image/x-icon" }
+    else if low.ends_with(".json") { "application/json; charset=utf-8" }
+    else if low.ends_with(".txt") || low.ends_with(".map") { "text/plain; charset=utf-8" }
+    else if low.ends_with(".woff2") { "font/woff2" }
+    else { "application/octet-stream" }
+}
+
+pub fn resolve_static_file(static_dir: str, url_path: str) -> Result<(str, Vec<u8>), u16> needs { std.sys.Fs } {
+    if static_dir.trim().is_empty() || !url_path.starts_with("/static/") {
+        return .Err(404u16)
+    }
+    let rel = url_path[8u64..url_path.len()].clone()
+    let .Ok(safe_rel) = validate_safe_rel_path(rel) else { return .Err(400u16) }
+    let .Ok(full) = check_no_symlinks_under(static_dir, safe_rel) else { return .Err(404u16) }
+    let st = std.sys.Fs.lstat(full) catch { _ => return .Err(404u16) }
+    if !(st.kind is .File) { return .Err(404u16) }
+    if st.len > MAX_STATIC_BYTES { return .Err(413u16) }
+    let bytes = std.sys.Fs.read(full) catch { _ => return .Err(404u16) }
+    .Ok((mime_type_for_path(safe_rel), move bytes))
+}
+
+// ============================================================
+// Binary-safe multipart/form-data parser and upload saver
+// ============================================================
+
+pub struct UploadedFile {
+    pub field_name: str
+    pub filename: str
+    pub content_type: str
+    pub data: Vec<u8>
+}
+
+pub struct MultipartForm {
+    pub fields: Map<str, str>
+    pub files: Vec<UploadedFile>
+}
+
+pub fn extract_multipart_boundary(content_type: str) -> Option<str> {
+    let parts = content_type.split(";")
+    for i: u64 in 0..parts.len() {
+        let p = parts[i].trim()
+        let low = std.text.ascii_lower_str(p)
+        if low.starts_with("boundary=") {
+            let val = strip_quotes(p[9u64..p.len()].trim())
+            if !val.is_empty() && val.len() <= 128u64 && !has_ctl_chars(val) {
+                return .Some(move val)
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+fn find_bytes_from(hay: [u8], needle: [u8], from: u64) -> Option<u64> {
+    if needle.is_empty() || from + needle.len() > hay.len() { return .None }
+    let lim = hay.len() - needle.len()
+    let i = from
+    while i <= lim {
+        let ok = true
+        for j: u64 in 0..needle.len() {
+            if hay[i + j] != needle[j] {
+                ok = false
+                break
+            }
+        }
+        if ok { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+fn sanitize_upload_filename(raw: str) -> str {
+    let b: [u8] = raw
+    let start: u64 = 0u64
+    for i: u64 in 0..b.len() {
+        if b[i] == '/' || b[i] == '\\' { start = i + 1u64 }
+    }
+    let out = std.bytes.Bytes.new()
+    for i: u64 in start..b.len() {
+        let c = b[i]
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-'
+        out.push_byte(if ok { c } else { '_' })
+        if out.len() >= 80u64 { break }
+    }
+    let s = out.to_str() ?? "upload.bin"
+    if s.is_empty() || s.starts_with(".") { "upload_${s}" } else { s }
+}
+
+fn extract_disp_param(disp: str, param: str) -> Option<str> {
+    let key = "${param}="
+    let parts = disp.split(";")
+    for i: u64 in 0..parts.len() {
+        let p = parts[i].trim()
+        let low = std.text.ascii_lower_str(p)
+        if low.starts_with(key) {
+            return .Some(strip_quotes(p[key.len()..p.len()].trim()))
+        }
+    }
+    .None
+}
+
+pub fn parse_multipart_form(
+    content_type: str,
+    raw_body: [u8],
+    max_parts: u64,
+    max_file_bytes: u64,
+) -> Result<MultipartForm, str> {
+    let .Some(boundary) = extract_multipart_boundary(content_type) else {
+        return .Err("missing or invalid multipart boundary")
+    }
+    let delim_s = "--${boundary}"
+    let delim: [u8] = delim_s
+    let crlf2: [u8] = "\r\n\r\n"
+
+    let fields = Map.new<str, str>()
+    let files = Vec.new<UploadedFile>()
+    let part_count: u64 = 0u64
+
+    let .Some(first) = find_bytes_from(raw_body, delim, 0u64) else {
+        return .Err("multipart boundary not found in body")
+    }
+    let pos = first + delim.len()
+
+    while pos + 2u64 <= raw_body.len() {
+        if raw_body[pos] == '-' && raw_body[pos + 1u64] == '-' {
+            break
+        }
+        if raw_body[pos] == '\r' && raw_body[pos + 1u64] == '\n' {
+            pos += 2u64
+        }
+        let .Some(hdr_end) = find_bytes_from(raw_body, crlf2, pos) else {
+            return .Err("malformed multipart headers")
+        }
+        let hdr_str = std.text.from_utf8_slice(raw_body[pos..hdr_end]) catch {
+            _ => return .Err("non-utf8 multipart headers"),
+        }
+        let body_start = hdr_end + 4u64
+        let .Some(next_b) = find_bytes_from(raw_body, delim, body_start) else {
+            return .Err("unterminated multipart body")
+        }
+        let body_end = next_b
+        if body_end >= body_start + 2u64 && raw_body[body_end - 2u64] == '\r' && raw_body[body_end - 1u64] == '\n' {
+            body_end -= 2u64
+        }
+        part_count += 1u64
+        if part_count > max_parts {
+            return .Err("multipart exceeded max_parts (${max_parts})")
+        }
+        let field_name = ""
+        let file_name_opt: Option<str> = .None
+        let part_ct = "application/octet-stream"
+        let hlines = hdr_str.split("\r\n")
+        for li: u64 in 0..hlines.len() {
+            let hl = hlines[li]
+            let low = std.text.ascii_lower_str(hl)
+            if low.starts_with("content-disposition:") {
+                if extract_disp_param(hl, "name") is .Some(nm) { field_name = move nm }
+                file_name_opt = extract_disp_param(hl, "filename")
+            } else if low.starts_with("content-type:") {
+                part_ct = hl[13u64..hl.len()].trim()
+            }
+        }
+        let pdata = raw_body[body_start..body_end]
+        if file_name_opt is .Some(raw_fn) {
+            if !raw_fn.is_empty() {
+                if pdata.len() > max_file_bytes {
+                    return .Err("uploaded file exceeds ${max_file_bytes} bytes")
+                }
+                let copied = Vec.new<u8>()
+                for bi: u64 in 0..pdata.len() {
+                    copied.push(pdata[bi])
+                }
+                files.push(UploadedFile {
+                    field_name: move field_name,
+                    filename: sanitize_upload_filename(raw_fn),
+                    content_type: move part_ct,
+                    data: move copied,
+                })
+            }
+        } else if !field_name.is_empty() {
+            let val_s = std.text.from_utf8_slice(pdata) catch {
+                _ => return .Err("non-utf8 multipart form field"),
+            }
+            fields.insert(move field_name, move val_s)
+        }
+        pos = next_b + delim.len()
+    }
+    .Ok(MultipartForm { fields: move fields, files: move files })
+}
+
+pub fn save_uploaded_file(raw_media_dir: str, file: UploadedFile) -> Result<str, str> needs { std.sys.Fs, std.sys.Random } {
+    let media_dir = validate_safe_dir_path(raw_media_dir)?
+    reject_if_symlink(media_dir)?
+    std.sys.Fs.make_dir_all(media_dir) catch { _ => return .Err("failed to create media directory") }
+    let prefix = random_token_hex(8u64) catch { _ => return .Err("CSPRNG failure") }
+    let safe_name = sanitize_upload_filename(file.filename)
+    let saved_name = "${prefix}_${safe_name}"
+    let dest = join_path(media_dir, saved_name)
+    reject_if_symlink(dest)?
+    std.sys.Fs.write(dest, file.data) catch { _ => return .Err("failed to write uploaded file") }
+    .Ok(move saved_name)
+}

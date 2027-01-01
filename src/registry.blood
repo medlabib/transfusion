@@ -1,0 +1,928 @@
+/// Django-style generic ModelAdmin registry backed by `transfusion_orm` and `transfusion_schema`.
+namespace transfusion
+
+pub const ADMIN_PAGE_SIZE: u64 = 25u64
+pub const MAX_BULK_IDS: u64 = 100u64
+
+@derive(Eq, Show)
+pub enum WidgetKind {
+    Text
+    Textarea
+    Number
+    Float
+    Checkbox
+    Select
+    Email
+    Slug
+    Url
+    Uuid
+    ForeignKey
+    ReadOnly
+}
+
+pub struct AdminFieldSpec {
+    pub name: str
+    pub label: str
+    pub widget: WidgetKind
+    pub help_text: str = ""
+    pub placeholder: str = ""
+    pub choices: Vec<str> = []
+    pub fk_table: str = ""
+    pub fk_display_col: str = ""
+    pub fk_admin_slug: str = ""
+    pub fk_tenant_scoped: bool = true
+    pub editable: bool = true
+    pub show_in_list: bool = true
+    pub nullable: bool = false
+    pub unique: bool = false
+}
+
+pub struct InlineSpec {
+    pub title: str
+    pub child_app: str
+    pub child_model: str
+    pub fk_col: str
+}
+
+pub struct ModelAdminSpec {
+    pub app_label: str
+    pub model_name: str
+    pub verbose_name: str
+    pub verbose_plural: str
+    pub primary_display_col: str
+    pub model: transfusion_orm.Model
+    pub schema: transfusion_schema.Schema
+    pub field_specs: Vec<AdminFieldSpec>
+    pub search_fields: Vec<str>
+    pub list_filter: Vec<str>
+    pub sortable_fields: Vec<str>
+    pub inlines: Vec<InlineSpec>
+    pub tenant_scoped: bool = true
+    pub builtin: bool = false
+    pub has_timestamps: bool = true
+    pub short_admin_base: str = ""
+}
+
+pub struct AppRegistry {
+    pub models: Vec<ModelAdminSpec>
+}
+
+pub struct ModelListRow {
+    pub id: i64
+    pub cells: Map<str, str>
+    pub fk_labels: Map<str, str>
+}
+
+pub struct ModelListResult {
+    pub rows: Vec<ModelListRow>
+    pub total: i64
+    pub page: u64
+    pub page_size: u64
+}
+
+pub struct DeleteImpactRow {
+    pub model_label: str
+    pub fk_col: str
+    pub count: i64
+}
+
+pub struct AdminLogEntry {
+    pub id: i64
+    pub actor: str
+    pub app_label: str
+    pub model_name: str
+    pub object_id: str
+    pub object_repr: str
+    pub action_flag: str
+    pub change_message: str
+    pub created_at: i64
+}
+
+pub fn ModelAdminSpec.admin_base_url(spec: ModelAdminSpec) -> str {
+    if !spec.short_admin_base.is_empty() {
+        spec.short_admin_base.clone()
+    } else {
+        "/admin/${spec.app_label}/${spec.model_name}"
+    }
+}
+
+pub fn ModelAdminSpec.find_field_spec(spec: ModelAdminSpec, name: str) -> Option<AdminFieldSpec> {
+    for i: u64 in 0..spec.field_specs.len() {
+        if spec.field_specs[i].name == name {
+            return .Some(spec.field_specs[i].clone())
+        }
+    }
+    .None
+}
+
+pub fn ModelAdminSpec.is_sortable(spec: ModelAdminSpec, col: str) -> bool {
+    for i: u64 in 0..spec.sortable_fields.len() {
+        if spec.sortable_fields[i] == col { return true }
+    }
+    false
+}
+
+pub fn ModelAdminSpec.is_filterable(spec: ModelAdminSpec, col: str) -> bool {
+    for i: u64 in 0..spec.list_filter.len() {
+        if spec.list_filter[i] == col { return true }
+    }
+    false
+}
+
+pub fn AppRegistry.new() -> AppRegistry {
+    AppRegistry { models: Vec.new<ModelAdminSpec>() }
+}
+
+pub fn workspace_projects_admin() -> ModelAdminSpec {
+    let orm_model = transfusion_orm.Model {
+        table: "projects",
+        fields: [
+            transfusion_orm.Field { name: "id", kind: .Integer, primary_key: true, autoincrement: true },
+            transfusion_orm.Field { name: "name", kind: .Text, max_len: 120u64 },
+            transfusion_orm.Field { name: "slug", kind: .Text, max_len: 64u64 },
+            transfusion_orm.Field { name: "description", kind: .Text, default_sql: "''", max_len: 4096u64 },
+            transfusion_orm.Field { name: "tenant_id", kind: .Text, default_sql: "'default'" },
+            transfusion_orm.Field { name: "created_at", kind: .Integer },
+            transfusion_orm.Field { name: "updated_at", kind: .Integer },
+        ],
+        unique_together: [["tenant_id", "slug"]],
+    }
+    let schema = transfusion_schema.Schema {
+        title: "Project",
+        fields: [
+            transfusion_schema.FieldRule.str_field("name", true, 1u64, 120u64),
+            transfusion_schema.FieldRule.slug_field("slug", true, 64u64),
+            transfusion_schema.FieldRule.str_field("description", false, 0u64, 4096u64),
+        ],
+    }
+    ModelAdminSpec {
+        app_label: "workspace",
+        model_name: "projects",
+        verbose_name: "Project",
+        verbose_plural: "Projects",
+        primary_display_col: "name",
+        model: move orm_model,
+        schema: move schema,
+        field_specs: [
+            AdminFieldSpec { name: "id", label: "ID", widget: .ReadOnly, editable: false, show_in_list: true },
+            AdminFieldSpec { name: "name", label: "Name", widget: .Text, help_text: "Display name (1 to 120 characters).", placeholder: "Castle Alpha" },
+            AdminFieldSpec { name: "slug", label: "Slug", widget: .Slug, help_text: "Lowercase identifier unique within the tenant.", placeholder: "castle-alpha", unique: true },
+            AdminFieldSpec { name: "description", label: "Description", widget: .Textarea, help_text: "Optional summary shown on project views.", nullable: false },
+            AdminFieldSpec { name: "tenant_id", label: "Tenant", widget: .ReadOnly, editable: false, show_in_list: true },
+        ],
+        search_fields: ["name", "slug", "description"],
+        list_filter: ["tenant_id"],
+        sortable_fields: ["id", "name", "slug", "created_at", "updated_at"],
+        inlines: [
+            InlineSpec { title: "Related Items", child_app: "workspace", child_model: "items", fk_col: "project_id" },
+        ],
+        tenant_scoped: true,
+        builtin: true,
+        has_timestamps: true,
+        short_admin_base: "/admin/projects",
+    }
+}
+
+pub fn workspace_items_admin() -> ModelAdminSpec {
+    let orm_model = transfusion_orm.Model {
+        table: "items",
+        fields: [
+            transfusion_orm.Field { name: "id", kind: .Integer, primary_key: true, autoincrement: true },
+            transfusion_orm.Field { name: "title", kind: .Text, max_len: 200u64 },
+            transfusion_orm.Field { name: "status", kind: .Text, default_sql: "'open'" },
+            transfusion_orm.Field { name: "priority", kind: .Integer, default_sql: "3" },
+            transfusion_orm.Field { name: "notes", kind: .Text, default_sql: "''", max_len: 16384u64 },
+            transfusion_orm.Field { name: "project_id", kind: .Integer, nullable: true, fk_table: "projects", fk_col: "id", fk_on_delete: "SET NULL" },
+            transfusion_orm.Field { name: "tenant_id", kind: .Text, default_sql: "'default'" },
+            transfusion_orm.Field { name: "created_at", kind: .Integer },
+            transfusion_orm.Field { name: "updated_at", kind: .Integer },
+        ],
+    }
+    let schema = transfusion_schema.Schema {
+        title: "Item",
+        fields: [
+            transfusion_schema.FieldRule.str_field("title", true, 1u64, 200u64),
+            transfusion_schema.FieldRule.enum_field("status", false, ["open", "in_progress", "done"], "open"),
+            transfusion_schema.FieldRule.int_field("priority", false, 1i64, 5i64),
+            transfusion_schema.FieldRule.str_field("notes", false, 0u64, 16384u64),
+            transfusion_schema.FieldRule.int_field("project_id", false, 1i64, 9223372036854775807i64),
+        ],
+    }
+    ModelAdminSpec {
+        app_label: "workspace",
+        model_name: "items",
+        verbose_name: "Item",
+        verbose_plural: "Items",
+        primary_display_col: "title",
+        model: move orm_model,
+        schema: move schema,
+        field_specs: [
+            AdminFieldSpec { name: "id", label: "ID", widget: .ReadOnly, editable: false, show_in_list: true },
+            AdminFieldSpec { name: "title", label: "Title", widget: .Text, help_text: "Short summary (1 to 200 characters)." },
+            AdminFieldSpec { name: "status", label: "Status", widget: .Select, choices: ["open", "in_progress", "done"], help_text: "Current workflow state." },
+            AdminFieldSpec { name: "priority", label: "Priority", widget: .Number, help_text: "Integer from 1 (highest) to 5 (lowest)." },
+            AdminFieldSpec { name: "project_id", label: "Project", widget: .ForeignKey, fk_table: "projects", fk_display_col: "name", fk_admin_slug: "/admin/projects", fk_tenant_scoped: true, nullable: true, help_text: "Optional parent project." },
+            AdminFieldSpec { name: "notes", label: "Notes", widget: .Textarea, help_text: "Optional details (up to 16 KB).", show_in_list: true },
+        ],
+        search_fields: ["title", "notes"],
+        list_filter: ["status", "priority", "project_id"],
+        sortable_fields: ["id", "title", "status", "priority", "created_at", "updated_at"],
+        inlines: [],
+        tenant_scoped: true,
+        builtin: true,
+        has_timestamps: true,
+        short_admin_base: "/admin/items",
+    }
+}
+
+pub fn default_app_registry() -> AppRegistry {
+    let reg = AppRegistry.new()
+    let _ = reg.register_model(workspace_projects_admin())
+    let _ = reg.register_model(workspace_items_admin())
+    move reg
+}
+
+pub fn AppRegistry.register_model(mut reg: AppRegistry, move spec: ModelAdminSpec) -> Result<(), str> {
+    if !transfusion_orm.is_safe_ident(spec.app_label) {
+        return .Err("invalid app label '${spec.app_label}'")
+    }
+    if !transfusion_orm.is_safe_ident(spec.model_name) {
+        return .Err("invalid model name '${spec.model_name}'")
+    }
+    if spec.model.validate() is .Err(e) {
+        return .Err(transfusion_orm.format_error(e))
+    }
+    if !spec.builtin && (spec.model.table.starts_with("transfusion_") || spec.model.table.starts_with("sqlite_")) {
+        return .Err("reserved table prefix in '${spec.model.table}'")
+    }
+    for i: u64 in 0..reg.models.len() {
+        if reg.models[i].app_label == spec.app_label && reg.models[i].model_name == spec.model_name {
+            return .Err("model '${spec.app_label}.${spec.model_name}' is already registered")
+        }
+    }
+    reg.models.push(move spec)
+    .Ok(())
+}
+
+pub fn AppRegistry.find_model(reg: AppRegistry, app_label: str, model_name: str) -> Option<ModelAdminSpec> {
+    for i: u64 in 0..reg.models.len() {
+        if reg.models[i].app_label == app_label && reg.models[i].model_name == model_name {
+            return .Some(reg.models[i].clone())
+        }
+    }
+    .None
+}
+
+pub fn AppRegistry.app_labels(reg: AppRegistry) -> Vec<str> {
+    let out = Vec.new<str>()
+    for i: u64 in 0..reg.models.len() {
+        let lbl = reg.models[i].app_label
+        if !vec_contains_str(out.view_of(), lbl) {
+            out.push(lbl.clone())
+        }
+    }
+    move out
+}
+
+pub fn AppRegistry.models_for_app(reg: AppRegistry, app_label: str) -> Vec<ModelAdminSpec> {
+    let out = Vec.new<ModelAdminSpec>()
+    for i: u64 in 0..reg.models.len() {
+        if reg.models[i].app_label == app_label {
+            out.push(reg.models[i].clone())
+        }
+    }
+    move out
+}
+
+pub fn AppRegistry.all_registered_permissions(reg: AppRegistry) -> Vec<str> {
+    let out = Vec.new<str>()
+    let actions = ["view", "add", "change", "delete"]
+    for i: u64 in 0..reg.models.len() {
+        let m = reg.models[i]
+        for a: u64 in 0..actions.len() {
+            out.push(perm_codename(m.app_label, m.model_name, actions[a]))
+        }
+    }
+    move out
+}
+
+pub fn registry_count_rows(mut db: bsqlite.Database, spec: ModelAdminSpec, tenant_id: str) -> i64 needs { std.sys.Fs } {
+    if spec.model.validate() is .Err(_) { return 0i64 }
+    let has_tenant = spec.tenant_scoped && spec.model.has_field("tenant_id")
+    if has_tenant {
+        let rs = db.query_params(
+            "SELECT COUNT(*) FROM ${spec.model.table} WHERE tenant_id = ?",
+            [.Text(std.bytes.of_str(tenant_id))],
+        ) catch { _ => return 0i64 }
+        if rs.get(0u64) is .Some(row) { cell_i64(row, 0u64) } else { 0i64 }
+    } else {
+        let rs = db.query("SELECT COUNT(*) FROM ${spec.model.table}") catch { _ => return 0i64 }
+        if rs.get(0u64) is .Some(row) { cell_i64(row, 0u64) } else { 0i64 }
+    }
+}
+
+pub fn registry_fk_options(
+    mut db: bsqlite.Database,
+    fk_table: str,
+    display_col: str,
+    tenant_id: str,
+    has_tenant: bool,
+) -> Vec<(i64, str)> needs { std.sys.Fs } {
+    let out = Vec.new<(i64, str)>()
+    if !transfusion_orm.is_safe_ident(fk_table) || !transfusion_orm.is_safe_ident(display_col) {
+        return move out
+    }
+    let rs = if has_tenant {
+        db.query_params(
+            "SELECT id, ${display_col} FROM ${fk_table} WHERE tenant_id = ? ORDER BY ${display_col} ASC, id ASC LIMIT 200",
+            [.Text(std.bytes.of_str(tenant_id))],
+        ) catch { _ => return move out }
+    } else {
+        db.query(
+            "SELECT id, ${display_col} FROM ${fk_table} ORDER BY ${display_col} ASC, id ASC LIMIT 200",
+        ) catch { _ => return move out }
+    }
+    for i: u64 in 0..rs.len() {
+        let .Some(row) = rs.get(i) else { continue }
+        out.push((cell_i64(row, 0u64), cell_str(row, 1u64)))
+    }
+    move out
+}
+
+fn format_row_cell(row: view bsqlite.OutRow, col: u64) -> str {
+    if col >= row.vals.len() { return "" }
+    match row.vals[col] {
+        .Text(bs) => std.text.from_utf8_slice(bs.view_of()) catch { _ => "" },
+        .Int(n) => "${n}",
+        .Real(x) => "${x}",
+        .Blob(_) => "[blob]",
+        .Null => "",
+    }
+}
+
+fn push_where_sep(mut sql: std.bytes.Bytes, mut has_where: bool) {
+    if has_where {
+        sql.push_str(" AND ")
+    } else {
+        sql.push_str(" WHERE ")
+        has_where = true
+    }
+}
+
+fn bind_filter_val(fdef: transfusion_orm.Field, raw: str) -> Result<bsqlite.OwnedVal, str> {
+    if (fdef.kind is .Integer) || (fdef.kind is .Bool) {
+        if fdef.kind is .Bool {
+            let low = std.text.ascii_lower_str(raw.trim())
+            if low == "true" || low == "1" || low == "on" || low == "yes" { return .Ok(.Int(1i64)) }
+            if low == "false" || low == "0" || low == "off" || low == "no" { return .Ok(.Int(0i64)) }
+        }
+        let n = std.num.parse_i64(raw.trim()) catch { _ => return .Err("filter '${fdef.name}' must be an integer") }
+        .Ok(.Int(n))
+    } else if fdef.kind is .Real {
+        let x = std.num.parse_f64(raw.trim()) catch { _ => return .Err("filter '${fdef.name}' must be a number") }
+        .Ok(.Real(x))
+    } else {
+        .Ok(.Text(std.bytes.of_str(raw)))
+    }
+}
+
+pub fn registry_list_rows(
+    mut db: bsqlite.Database,
+    spec: ModelAdminSpec,
+    tenant_id: str,
+    search: str,
+    filters: Map<str, str>,
+    sort: str,
+    page: u64,
+    page_size: u64,
+    legacy_query_spec: str,
+) -> Result<ModelListResult, str> needs { std.sys.Fs } {
+    if spec.model.validate() is .Err(e) {
+        return .Err(transfusion_orm.format_error(e))
+    }
+    let where_sql = std.bytes.Bytes.new()
+    let params = Vec.new<bsqlite.OwnedVal>()
+    let has_where = false
+
+    if spec.tenant_scoped && spec.model.has_field("tenant_id") {
+        push_where_sep(mut where_sql, mut has_where)
+        where_sql.push_str("tenant_id = ?")
+        params.push(.Text(std.bytes.of_str(tenant_id)))
+    }
+
+    let fkeys = filters.keys()
+    for i: u64 in 0..fkeys.len() {
+        let fk = fkeys[i]
+        let .Some(fv) = filters.lookup(fk) else { continue }
+        if fv.is_empty() { continue }
+        if !spec.is_filterable(fk) { continue }
+        let .Some(fdef) = spec.model.find_field(fk) else { continue }
+        push_where_sep(mut where_sql, mut has_where)
+        if fv == "__null__" {
+            where_sql.push_str("${fk} IS NULL")
+        } else {
+            let bound = bind_filter_val(fdef, fv)?
+            where_sql.push_str("${fk} = ?")
+            params.push(move bound)
+        }
+    }
+
+    let s_trim = search.trim()
+    if !s_trim.is_empty() && !spec.search_fields.is_empty() {
+        let esc = transfusion_orm.escape_like_pattern(s_trim)
+        let pat = "%${esc}%"
+        push_where_sep(mut where_sql, mut has_where)
+        where_sql.push_str("(")
+        let added: u64 = 0u64
+        for i: u64 in 0..spec.search_fields.len() {
+            let sf = spec.search_fields[i]
+            if !spec.model.has_field(sf) { continue }
+            if added > 0u64 { where_sql.push_str(" OR ") }
+            where_sql.push_str("${sf} LIKE ? ESCAPE '\\'")
+            params.push(.Text(std.bytes.of_str(pat)))
+            added += 1u64
+        }
+        if added == 0u64 {
+            where_sql.push_str("1 = 1")
+        }
+        where_sql.push_str(")")
+    }
+
+    let q_trim = legacy_query_spec.trim()
+    let spec_order_sql = ""
+    if !q_trim.is_empty() {
+        let qs = ba.query_spec_py_parse_query_spec.parse_spec(q_trim) catch {
+            _ => return .Err("Invalid filter query expression."),
+        }
+        for i: u64 in 0..qs.filters.len() {
+            let fl = qs.filters[i].clone()
+            let .Some(fdef) = spec.model.find_field(fl.field) else {
+                return .Err("Unknown filter field '${fl.field}'.")
+            }
+            push_where_sep(mut where_sql, mut has_where)
+            if fl.op == "contains" {
+                let esc = transfusion_orm.escape_like_pattern(fl.value)
+                where_sql.push_str("${fl.field} LIKE ? ESCAPE '\\'")
+                params.push(.Text(std.bytes.of_str("%${esc}%")))
+            } else {
+                let sym = match fl.op {
+                    "eq" => "=",
+                    "ne" => "!=",
+                    "gt" => ">",
+                    "gte" => ">=",
+                    "lt" => "<",
+                    "lte" => "<=",
+                    _ => return .Err("Unknown operator '${fl.op}'."),
+                }
+                let bv = bind_filter_val(fdef, fl.value)?
+                where_sql.push_str("${fl.field} ${sym} ?")
+                params.push(move bv)
+            }
+        }
+        if !qs.sorts.is_empty() {
+            let ob = std.bytes.Bytes.new()
+            for i: u64 in 0..qs.sorts.len() {
+                let st = qs.sorts[i].clone()
+                if !spec.model.has_field(st.field) { return .Err("Unknown sort field '${st.field}'.") }
+                if i > 0u64 { ob.push_str(", ") }
+                ob.push_str(st.field)
+                ob.push_str(if st.dir == "desc" { " DESC" } else { " ASC" })
+            }
+            spec_order_sql = ob.to_str() ?? ""
+        }
+    }
+
+    let where_str = where_sql.to_str() ?? ""
+    let count_sql = "SELECT COUNT(*) FROM ${spec.model.table}${where_str}"
+    let crs = db.query_params(count_sql, params.view_of()) catch {
+        _ => return .Err("database error counting rows"),
+    }
+    let total = if crs.get(0u64) is .Some(crow) { cell_i64(crow, 0u64) } else { 0i64 }
+
+    let order_sql = "id DESC"
+    let sort_trim = sort.trim()
+    if !sort_trim.is_empty() {
+        let is_desc = sort_trim.starts_with("-")
+        let scol = if is_desc { sort_trim[1u64..sort_trim.len()].clone() } else { sort_trim.clone() }
+        if spec.is_sortable(scol) && spec.model.has_field(scol) {
+            order_sql = "${scol} ${if is_desc { "DESC" } else { "ASC" }}"
+        }
+    } else if !spec_order_sql.is_empty() {
+        order_sql = move spec_order_sql
+    }
+
+    let eff_ps = if page_size == 0u64 { ADMIN_PAGE_SIZE } else if page_size > 200u64 { 200u64 } else { page_size }
+    let eff_page = if page == 0u64 { 1u64 } else { page }
+    let offset = (eff_page - 1u64) * eff_ps
+
+    let cols = Vec.new<str>()
+    let sel = std.bytes.Bytes.new()
+    for i: u64 in 0..spec.model.fields.len() {
+        let col = spec.model.fields[i].name
+        if i > 0u64 { sel.push_str(", ") }
+        sel.push_str(col)
+        cols.push(col.clone())
+    }
+    let sel_sql = "SELECT ${sel.to_str() ?? "id"} FROM ${spec.model.table}${where_str} ORDER BY ${order_sql} LIMIT ? OFFSET ?"
+    params.push(.Int(eff_ps.to_i64()))
+    params.push(.Int(offset.to_i64()))
+
+    let rs = db.query_params(sel_sql, params.view_of()) catch {
+        _ => return .Err("database error querying rows"),
+    }
+    let rows = Vec.new<ModelListRow>()
+    for i: u64 in 0..rs.len() {
+        let .Some(row) = rs.get(i) else { continue }
+        let cells = Map.new<str, str>()
+        let id: i64 = 0i64
+        for c: u64 in 0..cols.len() {
+            let cname = cols[c]
+            let sval = format_row_cell(row, c)
+            if cname == "id" {
+                id = cell_i64(row, c)
+            }
+            cells.insert(cname.clone(), move sval)
+        }
+        rows.push(ModelListRow { id: id, cells: move cells, fk_labels: Map.new<str, str>() })
+    }
+
+    // Batched IN (...) lookup for foreign-key display labels (avoids N+1 queries).
+    for fi: u64 in 0..spec.field_specs.len() {
+        let fs = spec.field_specs[fi]
+        if !(fs.widget is .ForeignKey) || fs.fk_table.is_empty() || fs.fk_display_col.is_empty() {
+            continue
+        }
+        if !transfusion_orm.is_safe_ident(fs.fk_table) || !transfusion_orm.is_safe_ident(fs.fk_display_col) {
+            continue
+        }
+        let ids = Vec.new<transfusion_orm.Param>()
+        for ri: u64 in 0..rows.len() {
+            if rows[ri].cells.lookup(fs.name) is .Some(raw_id) {
+                if !raw_id.is_empty() {
+                    let pid_opt: Option<i64> = try std.num.parse_i64(raw_id)
+                    if pid_opt is .Some(pid) {
+                        if pid > 0i64 && ids.len() < transfusion_orm.MAX_IN_PARAMS {
+                            ids.push(.Int(pid))
+                        }
+                    }
+                }
+            }
+        }
+        if ids.is_empty() { continue }
+        let target_fields = Vec.new<transfusion_orm.Field>()
+        target_fields.push(transfusion_orm.Field { name: "id", kind: .Integer, primary_key: true })
+        target_fields.push(transfusion_orm.Field { name: fs.fk_display_col.clone(), kind: .Text })
+        if fs.fk_tenant_scoped {
+            target_fields.push(transfusion_orm.Field { name: "tenant_id", kind: .Text })
+        }
+        let target_model = transfusion_orm.Model { table: fs.fk_table.clone(), fields: move target_fields }
+        let .Ok(stmt) = transfusion_orm.build_load_related_in(target_model, "id", move ids, ["id", fs.fk_display_col.clone()], .Sqlite) else { continue }
+        let fk_rs = query_orm_stmt(mut db, stmt) catch { _ => continue }
+        let label_map = Map.new<str, str>()
+        for ki: u64 in 0..fk_rs.len() {
+            let .Some(frow) = fk_rs.get(ki) else { continue }
+            label_map.insert("${cell_i64(frow, 0u64)}", cell_str(frow, 1u64))
+        }
+        for ri: u64 in 0..rows.len() {
+            if rows[ri].cells.lookup(fs.name) is .Some(raw_id) {
+                if label_map.lookup(raw_id) is .Some(lbl) {
+                    rows[ri].fk_labels.insert(fs.name.clone(), move lbl)
+                }
+            }
+        }
+    }
+
+    .Ok(ModelListResult { rows: move rows, total: total, page: eff_page, page_size: eff_ps })
+}
+
+pub fn registry_get_row(
+    mut db: bsqlite.Database,
+    spec: ModelAdminSpec,
+    id: i64,
+    tenant_id: str,
+) -> Result<Option<Map<str, str>>, str> needs { std.sys.Fs } {
+    if id <= 0i64 { return .Ok(.None) }
+    if spec.model.validate() is .Err(e) {
+        return .Err(transfusion_orm.format_error(e))
+    }
+    let cols = Vec.new<str>()
+    let sel = std.bytes.Bytes.new()
+    for i: u64 in 0..spec.model.fields.len() {
+        let c = spec.model.fields[i].name
+        if i > 0u64 { sel.push_str(", ") }
+        sel.push_str(c)
+        cols.push(c.clone())
+    }
+    let rs = if spec.tenant_scoped && spec.model.has_field("tenant_id") {
+        db.query_params(
+            "SELECT ${sel.to_str() ?? "id"} FROM ${spec.model.table} WHERE id = ? AND tenant_id = ? LIMIT 1",
+            [.Int(id), .Text(std.bytes.of_str(tenant_id))],
+        ) catch { _ => return .Err("database error loading record") }
+    } else {
+        db.query_params(
+            "SELECT ${sel.to_str() ?? "id"} FROM ${spec.model.table} WHERE id = ? LIMIT 1",
+            [.Int(id)],
+        ) catch { _ => return .Err("database error loading record") }
+    }
+    let .Some(row) = rs.get(0u64) else { return .Ok(.None) }
+    let out = Map.new<str, str>()
+    for c: u64 in 0..cols.len() {
+        out.insert(cols[c].clone(), format_row_cell(row, c))
+    }
+    .Ok(.Some(move out))
+}
+
+pub fn registry_row_repr(spec: ModelAdminSpec, row: Map<str, str>) -> str {
+    let v = row.lookup(spec.primary_display_col) ?? ""
+    if v.is_empty() { "${spec.verbose_name} #${row.lookup("id") ?? ""}" } else { v }
+}
+
+pub fn registry_create_row(
+    mut db: bsqlite.Database,
+    spec: ModelAdminSpec,
+    move assignments: Vec<transfusion_orm.Assignment>,
+    actor: str,
+    tenant_id: str,
+) -> Result<i64, str> needs { std.sys.Fs, std.sys.Clock } {
+    let now = unix_now_s()
+    if spec.tenant_scoped && spec.model.has_field("tenant_id") {
+        assignments.push(transfusion_orm.Assignment { col: "tenant_id", val: .Text(tenant_id.clone()) })
+    }
+    if spec.has_timestamps {
+        if spec.model.has_field("created_at") {
+            assignments.push(transfusion_orm.Assignment { col: "created_at", val: .Int(now) })
+        }
+        if spec.model.has_field("updated_at") {
+            assignments.push(transfusion_orm.Assignment { col: "updated_at", val: .Int(now) })
+        }
+    }
+    let stmt = match transfusion_orm.build_insert(spec.model.clone(), assignments.view_of(), ["id"], .Sqlite) {
+        .Ok(s) => move s,
+        .Err(e) => return .Err(transfusion_orm.format_error(e)),
+    }
+    let bound = orm_params_to_sqlite(stmt.params.view_of())
+    let rs = db.returning_params(stmt.sql, bound.view_of()) catch {
+        bsqlite.Error.Constraint => return .Err("unique or foreign key constraint failed"),
+        _ => return .Err("database error creating record"),
+    }
+    let .Some(row) = rs.get(0u64) else { return .Err("insert returned no id") }
+    let new_id = cell_i64(row, 0u64)
+    let repr = if spec.primary_display_col.is_empty() {
+        "${spec.verbose_name} #${new_id}"
+    } else {
+        let found = "${spec.verbose_name} #${new_id}"
+        for i: u64 in 0..assignments.len() {
+            if assignments[i].col == spec.primary_display_col {
+                match assignments[i].val.clone() {
+                    .Text(s) => found = s,
+                    .Int(n) => found = "${n}",
+                    _ => {},
+                }
+            }
+        }
+        found
+    }
+    record_admin_log(mut db, actor, spec.app_label, spec.model_name, "${new_id}", repr, "add", "Added ${spec.verbose_name}.")
+    .Ok(new_id)
+}
+
+pub fn registry_update_row(
+    mut db: bsqlite.Database,
+    spec: ModelAdminSpec,
+    id: i64,
+    move assignments: Vec<transfusion_orm.Assignment>,
+    actor: str,
+    tenant_id: str,
+) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock } {
+    if id <= 0i64 { return .Err("invalid record id") }
+    let now = unix_now_s()
+    if spec.has_timestamps && spec.model.has_field("updated_at") {
+        assignments.push(transfusion_orm.Assignment { col: "updated_at", val: .Int(now) })
+    }
+    let q = transfusion_orm.Query.from(spec.model.clone()).where_eq("id", .Int(id))
+    if spec.tenant_scoped && spec.model.has_field("tenant_id") {
+        q = q.for_tenant(tenant_id)
+    }
+    let stmt = match q.to_update_sql(assignments.view_of(), true) {
+        .Ok(s) => move s,
+        .Err(e) => return .Err(transfusion_orm.format_error(e)),
+    }
+    let ch = exec_orm_stmt(mut db, stmt) catch {
+        bsqlite.Error.Constraint => return .Err("unique or foreign key constraint failed"),
+        _ => return .Err("database error updating record"),
+    }
+    if ch == 0i64 {
+        return .Err("${spec.verbose_name} #${id} not found")
+    }
+    let repr = "${spec.verbose_name} #${id}"
+    for i: u64 in 0..assignments.len() {
+        if assignments[i].col == spec.primary_display_col {
+            match assignments[i].val.clone() {
+                .Text(s) => repr = s,
+                .Int(n) => repr = "${n}",
+                _ => {},
+            }
+        }
+    }
+    record_admin_log(mut db, actor, spec.app_label, spec.model_name, "${id}", repr, "change", "Updated ${spec.verbose_name}.")
+    .Ok(())
+}
+
+pub fn registry_delete_row(
+    mut db: bsqlite.Database,
+    spec: ModelAdminSpec,
+    id: i64,
+    actor: str,
+    tenant_id: str,
+) -> Result<bool, str> needs { std.sys.Fs, std.sys.Clock } {
+    if id <= 0i64 { return .Err("invalid record id") }
+    let existing = registry_get_row(mut db, spec, id, tenant_id)?
+    let repr = match existing {
+        .Some(row) => registry_row_repr(spec, row),
+        .None => return .Ok(false),
+    }
+    let q = transfusion_orm.Query.from(spec.model.clone()).where_eq("id", .Int(id))
+    if spec.tenant_scoped && spec.model.has_field("tenant_id") {
+        q = q.for_tenant(tenant_id)
+    }
+    let stmt = match q.to_delete_sql(true) {
+        .Ok(s) => move s,
+        .Err(e) => return .Err(transfusion_orm.format_error(e)),
+    }
+    let ch = exec_orm_stmt(mut db, stmt) catch {
+        bsqlite.Error.Constraint => return .Err("cannot delete record due to foreign key constraint"),
+        _ => return .Err("database error deleting record"),
+    }
+    if ch > 0i64 {
+        record_admin_log(mut db, actor, spec.app_label, spec.model_name, "${id}", repr, "delete", "Deleted ${spec.verbose_name}.")
+        .Ok(true)
+    } else {
+        .Ok(false)
+    }
+}
+
+pub fn registry_bulk_delete(
+    mut db: bsqlite.Database,
+    spec: ModelAdminSpec,
+    ids: [i64],
+    actor: str,
+    tenant_id: str,
+) -> Result<u64, str> needs { std.sys.Fs, std.sys.Clock } {
+    if ids.len() > MAX_BULK_IDS {
+        return .Err("bulk delete capped at ${MAX_BULK_IDS} rows")
+    }
+    let deleted: u64 = 0u64
+    for i: u64 in 0..ids.len() {
+        match registry_delete_row(mut db, spec, ids[i], actor, tenant_id) {
+            .Ok(true) => deleted += 1u64,
+            .Ok(false) => {},
+            .Err(msg) => return .Err(msg.clone()),
+        }
+    }
+    .Ok(deleted)
+}
+
+pub fn registry_delete_impact(
+    mut db: bsqlite.Database,
+    reg: AppRegistry,
+    spec: ModelAdminSpec,
+    id: i64,
+    tenant_id: str,
+) -> Vec<DeleteImpactRow> needs { std.sys.Fs } {
+    let out = Vec.new<DeleteImpactRow>()
+    for i: u64 in 0..reg.models.len() {
+        let other = reg.models[i]
+        for fi: u64 in 0..other.model.fields.len() {
+            let f = other.model.fields[fi]
+            if f.fk_table == spec.model.table {
+                if !transfusion_orm.is_safe_ident(other.model.table) || !transfusion_orm.is_safe_ident(f.name) {
+                    continue
+                }
+                let rs = if other.tenant_scoped && other.model.has_field("tenant_id") {
+                    db.query_params(
+                        "SELECT COUNT(*) FROM ${other.model.table} WHERE ${f.name} = ? AND tenant_id = ?",
+                        [.Int(id), .Text(std.bytes.of_str(tenant_id))],
+                    ) catch { _ => continue }
+                } else {
+                    db.query_params(
+                        "SELECT COUNT(*) FROM ${other.model.table} WHERE ${f.name} = ?",
+                        [.Int(id)],
+                    ) catch { _ => continue }
+                }
+                let cnt = if rs.get(0u64) is .Some(row) { cell_i64(row, 0u64) } else { 0i64 }
+                if cnt > 0i64 {
+                    out.push(DeleteImpactRow {
+                        model_label: "${other.verbose_plural} (${f.fk_on_delete})",
+                        fk_col: f.name.clone(),
+                        count: cnt,
+                    })
+                }
+            }
+        }
+    }
+    move out
+}
+
+pub fn registry_object_history(
+    mut db: bsqlite.Database,
+    app_label: str,
+    model_name: str,
+    object_id: str,
+    limit: u64,
+) -> Vec<AdminLogEntry> needs { std.sys.Fs } {
+    let out = Vec.new<AdminLogEntry>()
+    let lim: i64 = if limit == 0u64 { 50i64 } else if limit > 200u64 { 200i64 } else { limit.to_i64() }
+    let rs = db.query_params(
+        "SELECT id, actor, app_label, model_name, object_id, object_repr, action_flag, change_message, created_at FROM transfusion_admin_log WHERE app_label = ? AND model_name = ? AND object_id = ? ORDER BY id DESC LIMIT ?",
+        [.Text(std.bytes.of_str(app_label)), .Text(std.bytes.of_str(model_name)), .Text(std.bytes.of_str(object_id)), .Int(lim)],
+    ) catch { _ => return move out }
+    for i: u64 in 0..rs.len() {
+        let .Some(row) = rs.get(i) else { continue }
+        out.push(AdminLogEntry {
+            id: cell_i64(row, 0u64),
+            actor: cell_str(row, 1u64),
+            app_label: cell_str(row, 2u64),
+            model_name: cell_str(row, 3u64),
+            object_id: cell_str(row, 4u64),
+            object_repr: cell_str(row, 5u64),
+            action_flag: cell_str(row, 6u64),
+            change_message: cell_str(row, 7u64),
+            created_at: cell_i64(row, 8u64),
+        })
+    }
+    move out
+}
+
+pub fn registry_recent_actions(mut db: bsqlite.Database, limit: u64) -> Vec<AdminLogEntry> needs { std.sys.Fs } {
+    let out = Vec.new<AdminLogEntry>()
+    let lim: i64 = if limit == 0u64 { 12i64 } else if limit > 50u64 { 50i64 } else { limit.to_i64() }
+    let rs = db.query_params(
+        "SELECT id, actor, app_label, model_name, object_id, object_repr, action_flag, change_message, created_at FROM transfusion_admin_log ORDER BY id DESC LIMIT ?",
+        [.Int(lim)],
+    ) catch { _ => return move out }
+    for i: u64 in 0..rs.len() {
+        let .Some(row) = rs.get(i) else { continue }
+        out.push(AdminLogEntry {
+            id: cell_i64(row, 0u64),
+            actor: cell_str(row, 1u64),
+            app_label: cell_str(row, 2u64),
+            model_name: cell_str(row, 3u64),
+            object_id: cell_str(row, 4u64),
+            object_repr: cell_str(row, 5u64),
+            action_flag: cell_str(row, 6u64),
+            change_message: cell_str(row, 7u64),
+            created_at: cell_i64(row, 8u64),
+        })
+    }
+    move out
+}
+
+fn push_map_json(mut out: std.bytes.Bytes, spec: ModelAdminSpec, row: Map<str, str>) {
+    out.push_str("{")
+    let first = true
+    for i: u64 in 0..spec.model.fields.len() {
+        let f = spec.model.fields[i]
+        if f.name == "tenant_id" { continue }
+        if !first { out.push_str(",") }
+        first = false
+        push_json_str(mut out, f.name)
+        out.push_str(":")
+        let raw = row.lookup(f.name) ?? ""
+        if raw.is_empty() && f.nullable {
+            out.push_str("null")
+        } else {
+            match f.kind {
+                .Integer => {
+                    let n_opt: Option<i64> = try std.num.parse_i64(raw)
+                    if n_opt is .Some(n) { out.push_i64(n) } else { out.push_str("null") }
+                },
+                .Bool => {
+                    let low = std.text.ascii_lower_str(raw)
+                    out.push_str(if low == "1" || low == "true" { "true" } else { "false" })
+                },
+                .Real => {
+                    if raw.is_empty() { out.push_str("null") } else { out.push_str(raw) }
+                },
+                _ => push_json_str(mut out, raw),
+            }
+        }
+    }
+    out.push_str("}")
+}
+
+pub fn registry_row_json(spec: ModelAdminSpec, row: Map<str, str>) -> str {
+    let out = std.bytes.Bytes.new()
+    push_map_json(mut out, spec, row)
+    out.to_str() ?? "{}"
+}
+
+pub fn registry_list_json(spec: ModelAdminSpec, res: ModelListResult) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"results\":[")
+    for i: u64 in 0..res.rows.len() {
+        if i > 0u64 { out.push_str(",") }
+        push_map_json(mut out, spec, res.rows[i].cells)
+    }
+    out.push_str("],\"count\":${res.total},\"page\":${res.page},\"page_size\":${res.page_size}}")
+    out.to_str() ?? "{\"results\":[],\"count\":0}"
+}

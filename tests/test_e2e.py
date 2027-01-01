@@ -140,9 +140,9 @@ def test_cli_exit_codes_config_precedence_users_and_jobs():
         assert subprocess.run([str(BIN), "check", "--db", db], cwd=tmp, env=env, capture_output=True, text=True).returncode != 0
 
         m1 = subprocess.run([str(BIN), "migrate", "--db", db], cwd=tmp, env=env, capture_output=True, text=True, check=True)
-        assert "migrated: 6 applied" in m1.stdout
+        assert "migrated: 7 core, 0 app applied" in m1.stdout
         m2 = subprocess.run([str(BIN), "migrate", "--db", db], cwd=tmp, env=env, capture_output=True, text=True, check=True)
-        assert "migrated: 0 applied" in m2.stdout
+        assert "migrated: 0 core, 0 app applied" in m2.stdout
         chk = subprocess.run([str(BIN), "check", "--db", db], cwd=tmp, env=env, capture_output=True, text=True, check=True)
         assert "check: ok" in chk.stdout
 
@@ -200,7 +200,7 @@ def test_live_http_full_batteries_admin_csrf_rbac_and_poll_concurrency():
 
             tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
             st, r_hdrs, body = jreq(base, "GET", "/ready", headers={"traceparent": tp})
-            assert st == 200 and body["schema_version"] == 6 and "pending_jobs" in body and "pending_outbox" in body
+            assert st == 200 and body["schema_version"] == 7 and "pending_jobs" in body and "pending_outbox" in body
             assert r_hdrs.get("traceparent") == tp
             st, b_hdrs, _ = jreq(base, "GET", "/ready", headers={"traceparent": "00-INVALID"})
             assert st == 200 and "traceparent" not in b_hdrs
@@ -1256,7 +1256,7 @@ def test_manage_cli_and_admin_bootstrap():
         env_base = {**os.environ, "TRANSFUSION_API_KEY": API_KEY, "TRANSFUSION_DB_PATH": db_path, "TRANSFUSION_COOKIE_SECURE": "true"}
         subprocess.run([BIN, "manage", "migrate", "--db", db_path], env=env_base, capture_output=True, text=True, check=True)
         sm = subprocess.run([BIN, "manage", "showmigrations", "--db", db_path], env=env_base, capture_output=True, text=True, check=True)
-        assert "[X] 006_tenant_scoped_project_slug" in sm.stdout
+        assert "[X] 006_tenant_scoped_project_slug" in sm.stdout and "[X] 007_django_auth_and_app_migrations" in sm.stdout
         subprocess.run([BIN, "manage", "loaddata", "--db", db_path], env=env_base, capture_output=True, text=True, check=True)
         dump = subprocess.run([BIN, "manage", "dumpdata", "--db", db_path], env=env_base, capture_output=True, text=True, check=True)
         dump_data = json.loads(dump.stdout)
@@ -1299,3 +1299,160 @@ def test_manage_cli_and_admin_bootstrap():
         finally:
             proc2.terminate()
             proc2.wait(timeout=5)
+
+
+def test_django_admin_crud_groups_custom_apps_and_static():
+    with tempfile.TemporaryDirectory() as tmp:
+        proj_dir = os.path.join(tmp, "djproj")
+        db_path = os.path.join(tmp, "dj.db")
+        media_dir = os.path.join(proj_dir, "media")
+        apps_dir = os.path.join(proj_dir, "apps")
+        static_dir = os.path.join(proj_dir, "static")
+        templates_dir = os.path.join(proj_dir, "templates")
+
+        subprocess.run([BIN, "startproject", proj_dir], capture_output=True, text=True, check=True)
+        os.makedirs(media_dir, exist_ok=True)
+        subprocess.run(
+            [BIN, "manage", "startapp", "blog", "--fields", "title:str,slug:slug,body:text,published:bool", "--out", proj_dir],
+            capture_output=True, text=True, check=True,
+        )
+        subprocess.run(
+            [BIN, "manage", "makemigrations", "blog", "--fields", "title:str,slug:slug,body:text,published:bool,views:int", "--out", proj_dir],
+            capture_output=True, text=True, check=True,
+        )
+        enc_key = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+        env = clean_env(
+            TRANSFUSION_API_KEY=API_KEY,
+            TRANSFUSION_DB_PATH=db_path,
+            TRANSFUSION_ENCRYPTION_KEY=enc_key,
+            TRANSFUSION_RATE_LIMIT_BURST="500",
+        )
+        subprocess.run([BIN, "manage", "migrate", "--db", db_path, "--apps-dir", apps_dir], env=env, capture_output=True, text=True, check=True)
+        sm = subprocess.run([BIN, "manage", "showmigrations", "--db", db_path, "--apps-dir", apps_dir], env=env, capture_output=True, text=True, check=True)
+        assert "[X] 0001_initial.sql" in sm.stdout and "[X] 0002_auto.sql" in sm.stdout
+        subprocess.run([BIN, "createsuperuser", "--username", "admin", "--password", "admin-pass-99", "--role", "admin", "--db", db_path], env=env, capture_output=True, text=True, check=True)
+        subprocess.run([BIN, "createsuperuser", "--username", "alice", "--password", "alice-pass-99", "--role", "user", "--db", db_path], env=env, capture_output=True, text=True, check=True)
+
+        proc = subprocess.Popen(
+            [
+                str(BIN), "serve", "--host", "127.0.0.1", "--port", "0", "--db", db_path,
+                "--apps-dir", apps_dir, "--static-dir", static_dir, "--templates-dir", templates_dir, "--media-dir", media_dir,
+            ],
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            port = wait_port(proc, "http")
+            base = f"http://127.0.0.1:{port}"
+            form_hdr = {"Content-Type": "application/x-www-form-urlencoded"}
+            auth = {"Authorization": f"Bearer {API_KEY}"}
+
+            # Static files served safely; traversal rejected.
+            st_css, h_css, body_css = req(base, "GET", "/static/site.css")
+            assert st_css == 200 and "text/css" in h_css.get("content-type", "") and "background" in body_css
+            st_trav, _, _ = req(base, "GET", "/static/../transfusion.toml")
+            assert st_trav == 400
+
+            # Login as admin via session cookie jar.
+            cj = http.cookiejar.CookieJar()
+            opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj))
+            st, _, lg = jreq(base, "POST", "/api/v1/auth/login", {"username": "admin", "password": "admin-pass-99"}, opener=opener)
+            assert st == 200
+            csrf = lg["csrf_token"]
+
+            def post_form(path, data, op=opener):
+                encoded = urllib.parse.urlencode({**data, "csrf_token": csrf}).encode()
+                return req(base, "POST", path, encoded, form_hdr, opener=op)
+
+            # Dashboard shows custom blog app + zero inline JS.
+            st, _, dash = req(base, "GET", "/admin", opener=opener)
+            assert st == 200 and "/admin/blog/blog" in dash and "Recent actions" in dash
+            assert "<script" not in dash.lower() and "onclick=" not in dash.lower() and "onchange=" not in dash.lower()
+
+            # Project add, change (incl. slug), history, inline item add.
+            st, _, p_html = post_form("/admin/projects/add", {"name": "Alpha", "slug": "alpha", "description": "Initial"})
+            assert st == 200 and "Alpha" in p_html and "created." in p_html
+            # Flash banner cleared on next load.
+            st, _, p_html2 = req(base, "GET", "/admin/projects", opener=opener)
+            assert st == 200 and "created." not in p_html2
+            st, _, p_chg = post_form("/admin/projects/1/change", {"name": "Alpha Renamed", "slug": "alpha-v2", "description": "Updated"})
+            assert st == 200 and "Alpha Renamed" in p_chg and "alpha-v2" in p_chg and "saved." in p_chg
+            st, _, p_hist = req(base, "GET", "/admin/projects/1/history", opener=opener)
+            assert st == 200 and "Added Project." in p_hist and "Updated Project." in p_hist
+            st, _, inl = post_form("/admin/projects/1/inlines/items/add", {"title": "Inline Task", "status": "open", "priority": "1"})
+            assert st == 200 and "Inline Task" in inl
+
+            # Item edit with FK, search/filter/sort/aria-sort, delete confirm + bulk delete.
+            post_form("/admin/items/add", {"title": "Second Task", "status": "done", "priority": "5", "project_id": "1"})
+            post_form("/admin/items/add", {"title": "Third Task", "status": "open", "priority": "3", "project_id": ""})
+            st, _, it_chg = post_form("/admin/items/1/change", {"title": "Inline Edited", "status": "in_progress", "priority": "2", "project_id": "1", "notes": "n1"})
+            assert st == 200 and "Inline Edited" in it_chg and "in_progress" in it_chg
+            st, _, it_list = req(base, "GET", "/admin/items?search=Edited&filter_status=in_progress&sort=-priority", opener=opener)
+            assert st == 200 and "Inline Edited" in it_list and "Second Task" not in it_list and 'aria-sort="descending"' in it_list
+            assert "<script" not in it_list.lower() and "onclick=" not in it_list.lower() and "onchange=" not in it_list.lower()
+            st, _, del_conf = req(base, "GET", "/admin/items/2/delete", opener=opener)
+            assert st == 200 and "Confirm deletion" in del_conf and "Second Task" in del_conf
+            st, _, del_done = post_form("/admin/items/2/delete", {})
+            assert st == 200 and "deleted." in del_done
+            bulk_body = urllib.parse.urlencode([("csrf_token", csrf), ("action", "delete_selected"), ("selected_ids", "3")]).encode()
+            st, _, blk_res = req(base, "POST", "/admin/items/action", bulk_body, form_hdr, opener=opener)
+            assert st == 200 and "Deleted 1" in blk_res
+
+            # Admin self-demotion rejected (400); group grants workspace.delete_items to alice.
+            st_dem, _, dem_html = post_form("/admin/users/1/change", {"role": "user", "active": "1"})
+            assert st_dem == 400 and "cannot remove admin role" in dem_html.lower()
+            st_grp, _, grp_html = post_form("/admin/groups", {"name": "deleters"})
+            assert st_grp == 200 and "deleters" in grp_html
+            grp_perm_body = urllib.parse.urlencode([("csrf_token", csrf), ("name", "deleters"), ("permissions", "workspace.delete_items")]).encode()
+            st_gp, _, _ = req(base, "POST", "/admin/groups/1/change", grp_perm_body, form_hdr, opener=opener)
+            assert st_gp == 200
+            assign_body = urllib.parse.urlencode([("csrf_token", csrf), ("role", "user"), ("active", "1"), ("groups", "1")]).encode()
+            st_as, _, _ = req(base, "POST", "/admin/users/2/change", assign_body, form_hdr, opener=opener)
+            assert st_as == 200
+
+            cj_a = http.cookiejar.CookieJar()
+            op_a = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj_a))
+            st, _, a_lg = jreq(base, "POST", "/api/v1/auth/login", {"username": "alice", "password": "alice-pass-99"}, opener=op_a)
+            assert st == 200
+            st_del_a, _, _ = jreq(base, "DELETE", "/api/v1/items/1", headers={"X-CSRF-Token": a_lg["csrf_token"]}, opener=op_a)
+            assert st_del_a == 200
+
+            # Webhook create, edit URL without secret (AAD re-seal), toggle, delete.
+            st_wc, _, wc_html = post_form("/admin/webhooks", {"url": "https://hooks.example.com/v1", "secret": "super-secret-key-1234", "events": "*"})
+            assert st_wc == 200 and "hooks.example.com/v1" in wc_html
+            st_wu, _, wu_html = post_form("/admin/webhooks/1/change", {"url": "https://hooks.example.com/v2", "events": "items.create", "active": "1", "secret": ""})
+            assert st_wu == 200 and "hooks.example.com/v2" in wu_html and "saved." in wu_html
+            st_wt, _, _ = post_form("/admin/webhooks/1/toggle", {"active": "0"})
+            assert st_wt == 200
+            st_wd, _, wd_html = post_form("/admin/webhooks/1/delete", {})
+            assert st_wd == 200 and "deleted." in wd_html
+
+            # Custom blog app live in Admin and REST API including migrated views:int field.
+            st_ba, _, ba_html = post_form("/admin/blog/blog/add", {"title": "First Post", "slug": "first-post", "body": "Hello!", "published": "true", "views": "42"})
+            assert st_ba == 200 and "First Post" in ba_html and "42" in ba_html
+            st_api_c, _, blog_rec = jreq(base, "POST", "/api/v1/apps/blog/blog", {"title": "API Post", "slug": "api-post", "body": "Body", "published": True, "views": 7}, auth)
+            assert st_api_c == 201 and blog_rec["views"] == 7
+            bid = blog_rec["id"]
+            st_api_p, _, blog_upd = jreq(base, "PATCH", f"/api/v1/apps/blog/blog/{bid}", {"views": 99}, auth)
+            assert st_api_p == 200 and blog_upd["views"] == 99 and blog_upd["slug"] == "api-post"
+            st_api_l, _, blog_list = jreq(base, "GET", "/api/v1/apps/blog/blog?search=API", headers=auth)
+            assert st_api_l == 200 and blog_list["count"] == 1
+            st_api_d, _, _ = jreq(base, "DELETE", f"/api/v1/apps/blog/blog/{bid}", headers=auth)
+            assert st_api_d == 200
+
+            # Multipart file upload with CSRF check.
+            mp_no_csrf = b"--MPBND\r\nContent-Disposition: form-data; name=\"file\"; filename=\"note.txt\"\r\nContent-Type: text/plain\r\n\r\nhello-upload\r\n--MPBND--\r\n"
+            st_mp_bad, _, _ = req(base, "POST", "/admin/upload", mp_no_csrf, {"Content-Type": "multipart/form-data; boundary=MPBND"}, opener=opener)
+            assert st_mp_bad == 403
+            mp_ok = (
+                f"--MPBND\r\nContent-Disposition: form-data; name=\"csrf_token\"\r\n\r\n{csrf}\r\n"
+                "--MPBND\r\nContent-Disposition: form-data; name=\"file\"; filename=\"note.txt\"\r\nContent-Type: text/plain\r\n\r\nhello-upload\r\n--MPBND--\r\n"
+            ).encode()
+            st_mp_ok, _, mp_html = req(base, "POST", "/admin/upload", mp_ok, {"Content-Type": "multipart/form-data; boundary=MPBND"}, opener=opener)
+            assert st_mp_ok == 200 and "Uploaded" in mp_html
+            saved_files = os.listdir(media_dir)
+            assert len(saved_files) == 1 and saved_files[0].endswith("_note.txt")
+            with open(os.path.join(media_dir, saved_files[0]), "rb") as f:
+                assert f.read() == b"hello-upload"
+        finally:
+            proc.terminate()
+            proc.wait(timeout=5)

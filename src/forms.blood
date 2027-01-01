@@ -1,0 +1,386 @@
+/// Django-style ModelForm layer bridging `transfusion_orm`, `transfusion_schema`, and accessible HTML controls.
+namespace transfusion
+
+pub struct FormState {
+    pub values: Map<str, str>
+    pub field_errors: Map<str, str>
+    pub non_field_errors: Vec<str>
+}
+
+pub fn FormState.empty() -> FormState {
+    FormState {
+        values: Map.new<str, str>(),
+        field_errors: Map.new<str, str>(),
+        non_field_errors: Vec.new<str>(),
+    }
+}
+
+pub fn FormState.from_values(move values: Map<str, str>) -> FormState {
+    FormState {
+        values: move values,
+        field_errors: Map.new<str, str>(),
+        non_field_errors: Vec.new<str>(),
+    }
+}
+
+pub fn FormState.has_errors(fs: FormState) -> bool {
+    !fs.field_errors.keys().is_empty() || !fs.non_field_errors.is_empty()
+}
+
+fn fk_record_exists(mut db: bsqlite.Database, fk_table: str, id: i64, tenant_id: str, has_tenant: bool) -> bool needs { std.sys.Fs } {
+    if id <= 0i64 || !transfusion_orm.is_safe_ident(fk_table) { return false }
+    let rs = if has_tenant {
+        db.query_params("SELECT 1 FROM ${fk_table} WHERE id = ? AND tenant_id = ? LIMIT 1", [.Int(id), .Text(std.bytes.of_str(tenant_id))]) catch { _ => return false }
+    } else {
+        db.query_params("SELECT 1 FROM ${fk_table} WHERE id = ? LIMIT 1", [.Int(id)]) catch { _ => return false }
+    }
+    !rs.is_empty()
+}
+
+fn check_unique_field(mut db: bsqlite.Database, spec: ModelAdminSpec, col: str, val: str, tenant_id: str, editing_id: Option<i64>) -> bool needs { std.sys.Fs } {
+    if !transfusion_orm.is_safe_ident(spec.model.table) || !transfusion_orm.is_safe_ident(col) { return true }
+    let has_tenant = spec.tenant_scoped && spec.model.has_field("tenant_id")
+    let rs = if has_tenant {
+        db.query_params("SELECT id FROM ${spec.model.table} WHERE ${col} = ? AND tenant_id = ? LIMIT 1", [.Text(std.bytes.of_str(val)), .Text(std.bytes.of_str(tenant_id))]) catch { _ => return true }
+    } else {
+        db.query_params("SELECT id FROM ${spec.model.table} WHERE ${col} = ? LIMIT 1", [.Text(std.bytes.of_str(val))]) catch { _ => return true }
+    }
+    let .Some(row) = rs.get(0u64) else { return true }
+    let found_id = cell_i64(row, 0u64)
+    match editing_id {
+        .Some(eid) => found_id == eid,
+        .None => false,
+    }
+}
+
+/// Validates submitted form fields against `spec.schema`, FK existence, and uniqueness.
+/// Returns typed `transfusion_orm.Assignment` list or a `FormState` preserving all user input.
+pub fn validate_model_form(
+    mut db: bsqlite.Database,
+    spec: ModelAdminSpec,
+    submitted: Map<str, str>,
+    tenant_id: str,
+    editing_id: Option<i64>,
+) -> Result<Vec<transfusion_orm.Assignment>, FormState> needs { std.sys.Fs } {
+    let preserved = Map.new<str, str>()
+    let normalized = Map.new<str, str>()
+    for i: u64 in 0..spec.field_specs.len() {
+        let fs = spec.field_specs[i]
+        if !fs.editable { continue }
+        let raw_opt = submitted.lookup(fs.name)
+        if fs.widget is .Checkbox {
+            let low = std.text.ascii_lower_str((raw_opt ?? "").trim())
+            let on = low == "1" || low == "on" || low == "true" || low == "yes"
+            let sval = if on { "true" } else { "false" }
+            preserved.insert(fs.name.clone(), sval.clone())
+            normalized.insert(fs.name.clone(), move sval)
+            continue
+        }
+        let raw = raw_opt ?? ""
+        preserved.insert(fs.name.clone(), raw.clone())
+        if fs.nullable && raw.trim().is_empty() {
+            // Omit empty optional nullable fields so validate_form does not fail int/float parsing.
+            continue
+        }
+        normalized.insert(fs.name.clone(), move raw)
+    }
+
+    let vd = transfusion_schema.validate_form(spec.schema, normalized)
+    let state = FormState.from_values(move preserved)
+    for i: u64 in 0..vd.issues.len() {
+        let iss = vd.issues[i].clone()
+        state.field_errors.insert(iss.field, iss.message)
+    }
+
+    let assigns = Vec.new<transfusion_orm.Assignment>()
+    for i: u64 in 0..spec.field_specs.len() {
+        let fs = spec.field_specs[i]
+        if !fs.editable { continue }
+        if state.field_errors.lookup(fs.name) is .Some(_) { continue }
+        let .Some(orm_f) = spec.model.find_field(fs.name) else { continue }
+        let raw_val = state.values.lookup(fs.name) ?? ""
+        if fs.nullable && raw_val.trim().is_empty() {
+            assigns.push(transfusion_orm.Assignment { col: fs.name.clone(), val: .Null })
+            continue
+        }
+        if fs.widget is .ForeignKey {
+            let fk_id = vd.get_i64(fs.name) ?? 0i64
+            if fk_id <= 0i64 {
+                if fs.nullable {
+                    assigns.push(transfusion_orm.Assignment { col: fs.name.clone(), val: .Null })
+                } else {
+                    state.field_errors.insert(fs.name.clone(), "Select a valid ${fs.label}.")
+                }
+                continue
+            }
+            if !fk_record_exists(mut db, fs.fk_table, fk_id, tenant_id, fs.fk_tenant_scoped) {
+                state.field_errors.insert(fs.name.clone(), "Selected ${fs.label} does not exist.")
+                continue
+            }
+            assigns.push(transfusion_orm.Assignment { col: fs.name.clone(), val: .Int(fk_id) })
+            continue
+        }
+        match orm_f.kind {
+            .Integer => {
+                let n = vd.get_i64(fs.name) ?? (std.num.parse_i64(raw_val.trim()) catch { _ => 0i64 })
+                assigns.push(transfusion_orm.Assignment { col: fs.name.clone(), val: .Int(n) })
+            },
+            .Bool => {
+                let b = vd.get_bool(fs.name) ?? false
+                assigns.push(transfusion_orm.Assignment { col: fs.name.clone(), val: .Bool(b) })
+            },
+            .Real => {
+                let x = vd.get_f64(fs.name) ?? (std.num.parse_f64(raw_val.trim()) catch { _ => 0.0 })
+                assigns.push(transfusion_orm.Assignment { col: fs.name.clone(), val: .Real(x) })
+            },
+            _ => {
+                let s = vd.get_str(fs.name) ?? raw_val
+                if fs.unique && !s.is_empty() {
+                    if !check_unique_field(mut db, spec, fs.name, s, tenant_id, editing_id) {
+                        state.field_errors.insert(fs.name.clone(), "${fs.label} '${s}' is already in use.")
+                        continue
+                    }
+                }
+                assigns.push(transfusion_orm.Assignment { col: fs.name.clone(), val: .Text(move s) })
+            },
+        }
+    }
+
+    if state.has_errors() {
+        .Err(move state)
+    } else {
+        .Ok(move assigns)
+    }
+}
+
+fn find_schema_rule(schema: transfusion_schema.Schema, name: str) -> Option<transfusion_schema.FieldRule> {
+    for i: u64 in 0..schema.fields.len() {
+        if schema.fields[i].name == name {
+            return .Some(schema.fields[i].clone())
+        }
+    }
+    .None
+}
+
+/// Renders an accessible Django-style form with per-field errors, hints, radio groups for 2-5 choices,
+/// FK `<select>` dropdowns, and preserved submitted values.
+pub fn render_model_form_html(
+    mut db: bsqlite.Database,
+    spec: ModelAdminSpec,
+    form_id: str,
+    action_url: str,
+    csrf_token: str,
+    state: FormState,
+    tenant_id: str,
+    submit_label: str,
+    cancel_url: str,
+) -> str needs { std.sys.Fs } {
+    let out = std.bytes.Bytes.new()
+    if !state.non_field_errors.is_empty() {
+        out.push_str("<div class=\"err\" role=\"alert\">")
+        for i: u64 in 0..state.non_field_errors.len() {
+            if i > 0u64 { out.push_str("<br>") }
+            out.push_str(html.escape_text(state.non_field_errors[i]))
+        }
+        out.push_str("</div>")
+    }
+    if !state.field_errors.keys().is_empty() {
+        out.push_str("<div class=\"err\" role=\"alert\">Please correct the highlighted errors below.</div>")
+    }
+    out.push_str("<form id=\"${html.escape_attr(form_id)}\" method=\"post\" action=\"${html.escape_attr(action_url)}\" class=\"model-form\">")
+    out.push_str("<input type=\"hidden\" name=\"csrf_token\" value=\"${html.escape_attr(csrf_token)}\">")
+
+    for i: u64 in 0..spec.field_specs.len() {
+        let fs = spec.field_specs[i]
+        if !fs.editable { continue }
+        let rule_opt = find_schema_rule(spec.schema, fs.name)
+        let is_req = match rule_opt { .Some(r) => r.required, .None => false }
+        let cur_val = state.values.lookup(fs.name) ?? ""
+        let err_opt = state.field_errors.lookup(fs.name)
+        let has_err = err_opt is .Some(_)
+        let id_attr = "f-${fs.name}"
+        let hint_id = "f-${fs.name}-hint"
+        let err_id = "f-${fs.name}-err"
+
+        let desc = std.bytes.Bytes.new()
+        if !fs.help_text.is_empty() { desc.push_str(hint_id) }
+        if has_err {
+            if desc.len() > 0u64 { desc.push_str(" ") }
+            desc.push_str(err_id)
+        }
+        let desc_str = desc.to_str() ?? ""
+        let aria_desc = if desc_str.is_empty() { "" } else { " aria-describedby=\"${desc_str}\"" }
+        let aria_inv = if has_err { " aria-invalid=\"true\"" } else { " aria-invalid=\"false\"" }
+        let req_attr = if is_req { " required" } else { "" }
+        let req_mark = if is_req { " <span aria-hidden=\"true\" class=\"req-mark\">*</span>" } else { "" }
+        let ph_attr = if fs.placeholder.is_empty() { "" } else { " placeholder=\"${html.escape_attr(fs.placeholder)}\"" }
+
+        let wrap_cls = if has_err { "form-row has-error" } else { "form-row" }
+        match fs.widget {
+            .Checkbox => {
+                let checked = cur_val == "true" || cur_val == "1" || cur_val == "on"
+                out.push_str("<div class=\"${wrap_cls}\"><div class=\"check-row\">")
+                out.push_str("<input id=\"${id_attr}\" type=\"checkbox\" name=\"${html.escape_attr(fs.name)}\" value=\"true\"${if checked { " checked" } else { "" }}${aria_desc}${aria_inv}>")
+                out.push_str("<label for=\"${id_attr}\">${html.escape_text(fs.label)}</label></div>")
+                if !fs.help_text.is_empty() {
+                    out.push_str("<span id=\"${hint_id}\" class=\"hint\">${html.escape_text(fs.help_text)}</span>")
+                }
+                if err_opt is .Some(em) {
+                    out.push_str("<div id=\"${err_id}\" class=\"field-err\">Error: ${html.escape_text(em)}</div>")
+                }
+                out.push_str("</div>")
+            },
+            .Select => {
+                if fs.choices.len() >= 2u64 && fs.choices.len() <= 5u64 {
+                    out.push_str("<fieldset class=\"${wrap_cls} radio-group\"${aria_desc}><legend>${html.escape_text(fs.label)}${req_mark}</legend>")
+                    if !fs.help_text.is_empty() {
+                        out.push_str("<span id=\"${hint_id}\" class=\"hint\">${html.escape_text(fs.help_text)}</span>")
+                    }
+                    out.push_str("<div class=\"radio-list\">")
+                    for ci: u64 in 0..fs.choices.len() {
+                        let ch = fs.choices[ci]
+                        let rid = "${id_attr}-${ci}"
+                        let sel = cur_val == ch || (cur_val.is_empty() && ci == 0u64)
+                        out.push_str("<label class=\"radio-opt\" for=\"${rid}\"><input id=\"${rid}\" type=\"radio\" name=\"${html.escape_attr(fs.name)}\" value=\"${html.escape_attr(ch)}\"${if sel { " checked" } else { "" }}${aria_inv}><span>${html.escape_text(ch)}</span></label>")
+                    }
+                    out.push_str("</div>")
+                    if err_opt is .Some(em) {
+                        out.push_str("<div id=\"${err_id}\" class=\"field-err\">Error: ${html.escape_text(em)}</div>")
+                    }
+                    out.push_str("</fieldset>")
+                } else {
+                    out.push_str("<div class=\"${wrap_cls}\"><label for=\"${id_attr}\">${html.escape_text(fs.label)}${req_mark}</label>")
+                    if !fs.help_text.is_empty() {
+                        out.push_str("<span id=\"${hint_id}\" class=\"hint\">${html.escape_text(fs.help_text)}</span>")
+                    }
+                    out.push_str("<select id=\"${id_attr}\" name=\"${html.escape_attr(fs.name)}\"${req_attr}${aria_desc}${aria_inv}>")
+                    for ci: u64 in 0..fs.choices.len() {
+                        let ch = fs.choices[ci]
+                        let sel = if cur_val == ch { " selected" } else { "" }
+                        out.push_str("<option value=\"${html.escape_attr(ch)}\"${sel}>${html.escape_text(ch)}</option>")
+                    }
+                    out.push_str("</select>")
+                    if err_opt is .Some(em) {
+                        out.push_str("<div id=\"${err_id}\" class=\"field-err\">Error: ${html.escape_text(em)}</div>")
+                    }
+                    out.push_str("</div>")
+                }
+            },
+            .ForeignKey => {
+                let opts = registry_fk_options(mut db, fs.fk_table, fs.fk_display_col, tenant_id, fs.fk_tenant_scoped)
+                out.push_str("<div class=\"${wrap_cls}\"><label for=\"${id_attr}\">${html.escape_text(fs.label)}${req_mark}</label>")
+                if !fs.help_text.is_empty() {
+                    out.push_str("<span id=\"${hint_id}\" class=\"hint\">${html.escape_text(fs.help_text)}</span>")
+                }
+                out.push_str("<select id=\"${id_attr}\" name=\"${html.escape_attr(fs.name)}\"${req_attr}${aria_desc}${aria_inv}>")
+                if fs.nullable {
+                    let none_sel = if cur_val.is_empty() { " selected" } else { "" }
+                    out.push_str("<option value=\"\"${none_sel}>-- None --</option>")
+                }
+                for oi: u64 in 0..opts.len() {
+                    let oid = "${opts[oi].0}"
+                    let sel = if cur_val == oid { " selected" } else { "" }
+                    out.push_str("<option value=\"${oid}\"${sel}>${html.escape_text(opts[oi].1)} (#${oid})</option>")
+                }
+                out.push_str("</select>")
+                if err_opt is .Some(em) {
+                    out.push_str("<div id=\"${err_id}\" class=\"field-err\">Error: ${html.escape_text(em)}</div>")
+                }
+                out.push_str("</div>")
+            },
+            .Textarea => {
+                out.push_str("<div class=\"${wrap_cls}\"><label for=\"${id_attr}\">${html.escape_text(fs.label)}${req_mark}</label>")
+                if !fs.help_text.is_empty() {
+                    out.push_str("<span id=\"${hint_id}\" class=\"hint\">${html.escape_text(fs.help_text)}</span>")
+                }
+                out.push_str("<textarea id=\"${id_attr}\" name=\"${html.escape_attr(fs.name)}\" rows=\"4\"${req_attr}${ph_attr}${aria_desc}${aria_inv}>${html.escape_text(cur_val)}</textarea>")
+                if err_opt is .Some(em) {
+                    out.push_str("<div id=\"${err_id}\" class=\"field-err\">Error: ${html.escape_text(em)}</div>")
+                }
+                out.push_str("</div>")
+            },
+            .Number => {
+                let bounds = match rule_opt {
+                    .Some(r) => {
+                        let lo = if r.min_i64 > -9000000000000000000i64 { " min=\"${r.min_i64}\"" } else { "" }
+                        let hi = if r.max_i64 < 9000000000000000000i64 { " max=\"${r.max_i64}\"" } else { "" }
+                        "${lo}${hi}"
+                    },
+                    .None => "",
+                }
+                out.push_str("<div class=\"${wrap_cls}\"><label for=\"${id_attr}\">${html.escape_text(fs.label)}${req_mark}</label>")
+                if !fs.help_text.is_empty() {
+                    out.push_str("<span id=\"${hint_id}\" class=\"hint\">${html.escape_text(fs.help_text)}</span>")
+                }
+                out.push_str("<input id=\"${id_attr}\" type=\"number\" name=\"${html.escape_attr(fs.name)}\" value=\"${html.escape_attr(cur_val)}\"${bounds}${req_attr}${ph_attr}${aria_desc}${aria_inv}>")
+                if err_opt is .Some(em) {
+                    out.push_str("<div id=\"${err_id}\" class=\"field-err\">Error: ${html.escape_text(em)}</div>")
+                }
+                out.push_str("</div>")
+            },
+            .Float => {
+                out.push_str("<div class=\"${wrap_cls}\"><label for=\"${id_attr}\">${html.escape_text(fs.label)}${req_mark}</label>")
+                if !fs.help_text.is_empty() {
+                    out.push_str("<span id=\"${hint_id}\" class=\"hint\">${html.escape_text(fs.help_text)}</span>")
+                }
+                out.push_str("<input id=\"${id_attr}\" type=\"number\" step=\"any\" name=\"${html.escape_attr(fs.name)}\" value=\"${html.escape_attr(cur_val)}\"${req_attr}${ph_attr}${aria_desc}${aria_inv}>")
+                if err_opt is .Some(em) {
+                    out.push_str("<div id=\"${err_id}\" class=\"field-err\">Error: ${html.escape_text(em)}</div>")
+                }
+                out.push_str("</div>")
+            },
+            .Email => {
+                out.push_str("<div class=\"${wrap_cls}\"><label for=\"${id_attr}\">${html.escape_text(fs.label)}${req_mark}</label>")
+                if !fs.help_text.is_empty() {
+                    out.push_str("<span id=\"${hint_id}\" class=\"hint\">${html.escape_text(fs.help_text)}</span>")
+                }
+                out.push_str("<input id=\"${id_attr}\" type=\"email\" name=\"${html.escape_attr(fs.name)}\" value=\"${html.escape_attr(cur_val)}\" autocorrect=\"off\" autocapitalize=\"none\" spellcheck=\"false\"${req_attr}${ph_attr}${aria_desc}${aria_inv}>")
+                if err_opt is .Some(em) {
+                    out.push_str("<div id=\"${err_id}\" class=\"field-err\">Error: ${html.escape_text(em)}</div>")
+                }
+                out.push_str("</div>")
+            },
+            .Url => {
+                out.push_str("<div class=\"${wrap_cls}\"><label for=\"${id_attr}\">${html.escape_text(fs.label)}${req_mark}</label>")
+                if !fs.help_text.is_empty() {
+                    out.push_str("<span id=\"${hint_id}\" class=\"hint\">${html.escape_text(fs.help_text)}</span>")
+                }
+                out.push_str("<input id=\"${id_attr}\" type=\"url\" name=\"${html.escape_attr(fs.name)}\" value=\"${html.escape_attr(cur_val)}\" autocorrect=\"off\" autocapitalize=\"none\" spellcheck=\"false\"${req_attr}${ph_attr}${aria_desc}${aria_inv}>")
+                if err_opt is .Some(em) {
+                    out.push_str("<div id=\"${err_id}\" class=\"field-err\">Error: ${html.escape_text(em)}</div>")
+                }
+                out.push_str("</div>")
+            },
+            .Slug | .Uuid => {
+                out.push_str("<div class=\"${wrap_cls}\"><label for=\"${id_attr}\">${html.escape_text(fs.label)}${req_mark}</label>")
+                if !fs.help_text.is_empty() {
+                    out.push_str("<span id=\"${hint_id}\" class=\"hint\">${html.escape_text(fs.help_text)}</span>")
+                }
+                out.push_str("<input id=\"${id_attr}\" type=\"text\" name=\"${html.escape_attr(fs.name)}\" value=\"${html.escape_attr(cur_val)}\" class=\"mono\" autocorrect=\"off\" autocapitalize=\"none\" spellcheck=\"false\"${req_attr}${ph_attr}${aria_desc}${aria_inv}>")
+                if err_opt is .Some(em) {
+                    out.push_str("<div id=\"${err_id}\" class=\"field-err\">Error: ${html.escape_text(em)}</div>")
+                }
+                out.push_str("</div>")
+            },
+            .ReadOnly => {},
+            _ => {
+                out.push_str("<div class=\"${wrap_cls}\"><label for=\"${id_attr}\">${html.escape_text(fs.label)}${req_mark}</label>")
+                if !fs.help_text.is_empty() {
+                    out.push_str("<span id=\"${hint_id}\" class=\"hint\">${html.escape_text(fs.help_text)}</span>")
+                }
+                out.push_str("<input id=\"${id_attr}\" type=\"text\" name=\"${html.escape_attr(fs.name)}\" value=\"${html.escape_attr(cur_val)}\"${req_attr}${ph_attr}${aria_desc}${aria_inv}>")
+                if err_opt is .Some(em) {
+                    out.push_str("<div id=\"${err_id}\" class=\"field-err\">Error: ${html.escape_text(em)}</div>")
+                }
+                out.push_str("</div>")
+            },
+        }
+    }
+
+    out.push_str("<div class=\"form-actions\"><button type=\"submit\">${html.escape_text(submit_label)}</button>")
+    if !cancel_url.is_empty() {
+        out.push_str("<a class=\"pill-link\" href=\"${html.escape_attr(cancel_url)}\">Cancel</a>")
+    }
+    out.push_str("</div></form>")
+    out.to_str() ?? ""
+}

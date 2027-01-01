@@ -1,0 +1,277 @@
+/// Django-style groups and per-model permissions (`<app>.<action>_<model>`).
+namespace transfusion
+
+pub struct GroupRecord {
+    pub id: i64
+    pub name: str
+    pub member_count: i64
+    pub perm_count: i64
+}
+
+pub fn perm_codename(app_label: str, model_name: str, action: str) -> str {
+    "${app_label}.${action}_${model_name}"
+}
+
+fn is_lower_ident(s: str) -> bool {
+    let b: [u8] = s
+    if b.is_empty() || b.len() > 64u64 { return false }
+    if b[0] < 'a' || b[0] > 'z' { return false }
+    for i: u64 in 0..b.len() {
+        let c = b[i]
+        let ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_'
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn is_valid_codename(raw: str) -> bool {
+    let s = raw.trim()
+    if s == "*" { return true }
+    if s.is_empty() || s.len() > 128u64 { return false }
+    let .Ok(dot) = (try s.find(".")) else { return false }
+    let app = s[0u64..dot].clone()
+    let perm = s[dot + 1u64..s.len()].clone()
+    is_lower_ident(app) && is_lower_ident(perm)
+}
+
+pub fn create_group(mut db: bsqlite.Database, raw_name: str) -> Result<i64, str> needs { std.sys.Fs, std.sys.Clock } {
+    let name = raw_name.trim()
+    if name.is_empty() || name.len() > 80u64 || has_ctl_chars(name) {
+        return .Err("group name must be 1..80 printable characters")
+    }
+    let now = unix_now_s()
+    let rs = db.returning_params(
+        "INSERT INTO transfusion_groups (name, created_at) VALUES (?, ?) RETURNING id",
+        [.Text(std.bytes.of_str(name)), .Int(now)],
+    ) catch {
+        bsqlite.Error.Constraint => return .Err("group '${name}' already exists"),
+        _ => return .Err("database error creating group"),
+    }
+    if rs.get(0u64) is .Some(row) {
+        .Ok(cell_i64(row, 0u64))
+    } else {
+        .Err("group insert returned no id")
+    }
+}
+
+pub fn rename_group(mut db: bsqlite.Database, group_id: i64, raw_name: str) -> Result<(), str> needs { std.sys.Fs } {
+    let name = raw_name.trim()
+    if group_id <= 0i64 { return .Err("invalid group id") }
+    if name.is_empty() || name.len() > 80u64 || has_ctl_chars(name) {
+        return .Err("group name must be 1..80 printable characters")
+    }
+    let ch = db.exec_params(
+        "UPDATE transfusion_groups SET name = ? WHERE id = ?",
+        [.Text(std.bytes.of_str(name)), .Int(group_id)],
+    ) catch {
+        bsqlite.Error.Constraint => return .Err("group '${name}' already exists"),
+        _ => return .Err("database error updating group"),
+    }
+    if ch > 0i64 { .Ok(()) } else { .Err("group not found") }
+}
+
+pub fn delete_group(mut db: bsqlite.Database, group_id: i64) -> bool needs { std.sys.Fs } {
+    if group_id <= 0i64 { return false }
+    let ch = db.exec_params("DELETE FROM transfusion_groups WHERE id = ?", [.Int(group_id)]) catch { _ => return false }
+    ch > 0i64
+}
+
+pub fn get_group(mut db: bsqlite.Database, group_id: i64) -> Option<GroupRecord> needs { std.sys.Fs } {
+    if group_id <= 0i64 { return .None }
+    let rs = db.query_params(
+        "SELECT g.id, g.name, (SELECT COUNT(*) FROM transfusion_user_groups ug WHERE ug.group_id = g.id), (SELECT COUNT(*) FROM transfusion_group_permissions gp WHERE gp.group_id = g.id) FROM transfusion_groups g WHERE g.id = ? LIMIT 1",
+        [.Int(group_id)],
+    ) catch { _ => return .None }
+    let .Some(row) = rs.get(0u64) else { return .None }
+    .Some(GroupRecord {
+        id: cell_i64(row, 0u64),
+        name: cell_str(row, 1u64),
+        member_count: cell_i64(row, 2u64),
+        perm_count: cell_i64(row, 3u64),
+    })
+}
+
+pub fn list_groups(mut db: bsqlite.Database) -> Vec<GroupRecord> needs { std.sys.Fs } {
+    let out = Vec.new<GroupRecord>()
+    let rs = db.query(
+        "SELECT g.id, g.name, (SELECT COUNT(*) FROM transfusion_user_groups ug WHERE ug.group_id = g.id), (SELECT COUNT(*) FROM transfusion_group_permissions gp WHERE gp.group_id = g.id) FROM transfusion_groups g ORDER BY g.name ASC LIMIT 200",
+    ) catch { _ => return move out }
+    for i: u64 in 0..rs.len() {
+        let .Some(row) = rs.get(i) else { continue }
+        out.push(GroupRecord {
+            id: cell_i64(row, 0u64),
+            name: cell_str(row, 1u64),
+            member_count: cell_i64(row, 2u64),
+            perm_count: cell_i64(row, 3u64),
+        })
+    }
+    move out
+}
+
+pub fn get_group_permissions(mut db: bsqlite.Database, group_id: i64) -> Vec<str> needs { std.sys.Fs } {
+    let out = Vec.new<str>()
+    let rs = db.query_params(
+        "SELECT codename FROM transfusion_group_permissions WHERE group_id = ? ORDER BY codename ASC",
+        [.Int(group_id)],
+    ) catch { _ => return move out }
+    for i: u64 in 0..rs.len() {
+        let .Some(row) = rs.get(i) else { continue }
+        out.push(cell_str(row, 0u64))
+    }
+    move out
+}
+
+pub fn set_group_permissions(mut db: bsqlite.Database, group_id: i64, perms: [str]) -> Result<(), str> needs { std.sys.Fs } {
+    if group_id <= 0i64 { return .Err("invalid group id") }
+    for i: u64 in 0..perms.len() {
+        if !is_valid_codename(perms[i]) {
+            return .Err("invalid permission codename: ${perms[i]}")
+        }
+    }
+    let ok = try {
+        db.transaction_immediate() { tx =>
+            let _ = tx.exec_params("DELETE FROM transfusion_group_permissions WHERE group_id = ?", [.Int(group_id)])?
+            for i: u64 in 0..perms.len() {
+                let code = perms[i].trim()
+                let _ = tx.exec_params(
+                    "INSERT OR IGNORE INTO transfusion_group_permissions (group_id, codename) VALUES (?, ?)",
+                    [.Int(group_id), .Text(std.bytes.of_str(code))],
+                )?
+            }
+            true
+        }?
+    } catch { _ => false }
+    if ok { .Ok(()) } else { .Err("database error updating group permissions") }
+}
+
+pub fn get_user_group_ids(mut db: bsqlite.Database, user_id: i64) -> Vec<i64> needs { std.sys.Fs } {
+    let out = Vec.new<i64>()
+    let rs = db.query_params(
+        "SELECT group_id FROM transfusion_user_groups WHERE user_id = ? ORDER BY group_id ASC",
+        [.Int(user_id)],
+    ) catch { _ => return move out }
+    for i: u64 in 0..rs.len() {
+        let .Some(row) = rs.get(i) else { continue }
+        out.push(cell_i64(row, 0u64))
+    }
+    move out
+}
+
+pub fn set_user_groups(mut db: bsqlite.Database, user_id: i64, group_ids: [i64]) -> Result<(), str> needs { std.sys.Fs } {
+    if user_id <= 0i64 { return .Err("invalid user id") }
+    let ok = try {
+        db.transaction_immediate() { tx =>
+            let _ = tx.exec_params("DELETE FROM transfusion_user_groups WHERE user_id = ?", [.Int(user_id)])?
+            for i: u64 in 0..group_ids.len() {
+                if group_ids[i] <= 0i64 { continue }
+                let _ = tx.exec_params(
+                    "INSERT OR IGNORE INTO transfusion_user_groups (user_id, group_id) VALUES (?, ?)",
+                    [.Int(user_id), .Int(group_ids[i])],
+                )?
+            }
+            true
+        }?
+    } catch { _ => false }
+    if ok { .Ok(()) } else { .Err("database error updating user groups") }
+}
+
+pub fn get_user_direct_permissions(mut db: bsqlite.Database, user_id: i64) -> Vec<str> needs { std.sys.Fs } {
+    let out = Vec.new<str>()
+    let rs = db.query_params(
+        "SELECT codename FROM transfusion_user_permissions WHERE user_id = ? ORDER BY codename ASC",
+        [.Int(user_id)],
+    ) catch { _ => return move out }
+    for i: u64 in 0..rs.len() {
+        let .Some(row) = rs.get(i) else { continue }
+        out.push(cell_str(row, 0u64))
+    }
+    move out
+}
+
+pub fn set_user_permissions(mut db: bsqlite.Database, user_id: i64, perms: [str]) -> Result<(), str> needs { std.sys.Fs } {
+    if user_id <= 0i64 { return .Err("invalid user id") }
+    for i: u64 in 0..perms.len() {
+        if !is_valid_codename(perms[i]) {
+            return .Err("invalid permission codename: ${perms[i]}")
+        }
+    }
+    let ok = try {
+        db.transaction_immediate() { tx =>
+            let _ = tx.exec_params("DELETE FROM transfusion_user_permissions WHERE user_id = ?", [.Int(user_id)])?
+            for i: u64 in 0..perms.len() {
+                let code = perms[i].trim()
+                let _ = tx.exec_params(
+                    "INSERT OR IGNORE INTO transfusion_user_permissions (user_id, codename) VALUES (?, ?)",
+                    [.Int(user_id), .Text(std.bytes.of_str(code))],
+                )?
+            }
+            true
+        }?
+    } catch { _ => false }
+    if ok { .Ok(()) } else { .Err("database error updating user permissions") }
+}
+
+pub fn get_user_effective_permissions(mut db: bsqlite.Database, user_id: i64) -> Vec<str> needs { std.sys.Fs } {
+    let out = Vec.new<str>()
+    let rs = db.query_params(
+        "SELECT DISTINCT codename FROM (SELECT up.codename FROM transfusion_user_permissions up JOIN transfusion_users u ON u.id = up.user_id WHERE u.id = ? AND u.is_active = 1 UNION SELECT gp.codename FROM transfusion_group_permissions gp JOIN transfusion_user_groups ug ON ug.group_id = gp.group_id JOIN transfusion_users u ON u.id = ug.user_id WHERE u.id = ? AND u.is_active = 1) ORDER BY codename ASC",
+        [.Int(user_id), .Int(user_id)],
+    ) catch { _ => return move out }
+    for i: u64 in 0..rs.len() {
+        let .Some(row) = rs.get(i) else { continue }
+        out.push(cell_str(row, 0u64))
+    }
+    move out
+}
+
+pub fn vec_contains_str(xs: [str], needle: str) -> bool {
+    for i: u64 in 0..xs.len() {
+        if xs[i] == needle { return true }
+    }
+    false
+}
+
+pub fn vec_contains_i64(xs: [i64], needle: i64) -> bool {
+    for i: u64 in 0..xs.len() {
+        if xs[i] == needle { return true }
+    }
+    false
+}
+
+/// Checks whether `auth` may perform `action` (`view`, `add`, `change`, `delete`) on `(app_label, model_name)`.
+pub fn user_has_model_perm(
+    mut db: bsqlite.Database,
+    auth: AuthResult,
+    app_label: str,
+    model_name: str,
+    action: str,
+) -> bool needs { std.sys.Fs } {
+    if !auth.ok { return false }
+    if !auth.is_session {
+        let needed_scope = match action {
+            "view" => "read",
+            "add" | "change" => "write",
+            "delete" => "delete",
+            _ => return false,
+        }
+        if !has_scope(auth, needed_scope) { return false }
+    }
+    if auth.role == "admin" || auth.role == "agent" { return true }
+    // Keep default user access to built-in workspace projects/items on view/add/change.
+    if auth.role == "user" && app_label == "workspace" && (model_name == "projects" || model_name == "items") {
+        if action == "view" || action == "add" || action == "change" {
+            return true
+        }
+    }
+    let code = perm_codename(app_label, model_name, action)
+    let direct_rs = db.query_params(
+        "SELECT 1 FROM transfusion_users u JOIN transfusion_user_permissions up ON up.user_id = u.id WHERE u.username = ? AND u.is_active = 1 AND (up.codename = ? OR up.codename = '*') LIMIT 1",
+        [.Text(std.bytes.of_str(auth.actor)), .Text(std.bytes.of_str(code))],
+    ) catch { _ => return false }
+    if !direct_rs.is_empty() { return true }
+    let grp_rs = db.query_params(
+        "SELECT 1 FROM transfusion_users u JOIN transfusion_user_groups ug ON ug.user_id = u.id JOIN transfusion_group_permissions gp ON gp.group_id = ug.group_id WHERE u.username = ? AND u.is_active = 1 AND (gp.codename = ? OR gp.codename = '*') LIMIT 1",
+        [.Text(std.bytes.of_str(auth.actor)), .Text(std.bytes.of_str(code))],
+    ) catch { _ => return false }
+    !grp_rs.is_empty()
+}
