@@ -1,6 +1,6 @@
 Package {
     name: "transfusion"
-    version: "0.3.0"
+    version: "0.3.0-alpha"
     src: "src"
     entry: "transfusion.main"
     caps: [.Env, .Fs, .Net, .Stdio, .Clock, .Random, .Process, .Scheduler]

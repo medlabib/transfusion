@@ -836,6 +836,8 @@ pub fn serve_transfusion_tls(listener: std.os.Fd, mut app: TransfusionApp, cert_
         let signals = std.sys.Signals.open([.Term, .Int])?
         defer { let _ = try std.sys.Signals.close(move signals) }
         std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: LISTENER_TOKEN }, std.sys.Interest.of(.Readable))?
+        let actual_port = std.sys.Net.local_port(listener) catch { _ => app.cfg.port }
+        std.sys.Stdio.eprintln("transfusion ${VERSION} listening on https://${app.cfg.host}:${actual_port} (db=${app.cfg.db_path})")
         let listener_armed = true
         let draining = false
         let drain_deadline_ns: u64 = 0u64

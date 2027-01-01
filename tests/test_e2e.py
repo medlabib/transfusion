@@ -89,14 +89,16 @@ def raw_http(port: int, payload: bytes) -> bytes:
 
 def wait_port(proc: subprocess.Popen, scheme: str = "http") -> int:
     assert proc.stderr is not None
+    lines = []
     for _ in range(20):
         line = proc.stderr.readline()
+        lines.append(line.rstrip())
         if not line:
             break
         m = re.search(rf"{scheme}://127\.0\.0\.1:(\d+)", line)
         if m:
             return int(m.group(1))
-    raise AssertionError("failed to detect bound server port")
+    raise AssertionError(f"failed to detect bound server port (exit={proc.poll()}, diagnostics={lines!r})")
 
 
 def test_query_spec_port_not_drifted():
@@ -405,15 +407,25 @@ def test_opt_in_tls_https():
     with tempfile.TemporaryDirectory() as tmp:
         cert = str(Path(tmp) / "cert.pem")
         key = str(Path(tmp) / "key.pem")
-        subprocess.run(
-            ["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
-             "-keyout", key, "-out", cert, "-days", "1", "-nodes", "-subj", "/CN=localhost",
-             "-addext", "basicConstraints=critical,CA:FALSE",
-             "-addext", "keyUsage=critical,digitalSignature",
-             "-addext", "extendedKeyUsage=serverAuth",
-             "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1"],
-            check=True, capture_output=True,
-        )
+        # Use a self-contained certificate profile and a PKCS#8 key on both
+        # platforms, independent of the runner's default OpenSSL configuration.
+        profile = Path(tmp) / "openssl.cnf"
+        profile.write_text("""[req]
+distinguished_name=dn
+prompt=no
+x509_extensions=server
+[dn]
+CN=localhost
+[server]
+basicConstraints=critical,CA:FALSE
+keyUsage=critical,digitalSignature
+extendedKeyUsage=serverAuth
+subjectAltName=DNS:localhost,IP:127.0.0.1
+""")
+        subprocess.run(["openssl", "genpkey", "-algorithm", "EC", "-pkeyopt",
+                        "ec_paramgen_curve:prime256v1", "-out", key], check=True, capture_output=True)
+        subprocess.run(["openssl", "req", "-x509", "-new", "-sha256", "-key", key,
+                        "-out", cert, "-days", "1", "-config", str(profile)], check=True, capture_output=True)
         db = str(Path(tmp) / "tls.db")
         env = clean_env(TRANSFUSION_API_KEY=API_KEY)
         subprocess.run([str(BIN), "createsuperuser", "--db", db, "--username", "admin", "--password", "tls-pass-123", "--role", "admin"], cwd=tmp, env=env, check=True, capture_output=True)
@@ -698,7 +710,6 @@ def test_v030_transfusion_libraries_and_live_redis():
                 for _ in range(3):
                     t, v = _resp_cmd(sock2, buf2, "AUTH", "bad")
                     assert t == "err" and "WRONGPASS" in v
-                sock2.sendall(_resp_encode("PING"))
                 assert sock2.recv(64) == b""
         finally:
             rproc.terminate()
@@ -734,6 +745,8 @@ def test_graphql_read_only_schema_projection_and_security():
     with tempfile.TemporaryDirectory() as tmp:
         db = str(Path(tmp) / "graphql.db")
         env = clean_env(
+            # The conformance corpus exceeds the default burst on fast runners.
+            TRANSFUSION_RATE_LIMIT_BURST="1000",
             TRANSFUSION_API_KEY=API_KEY,
             TRANSFUSION_CORS_ORIGINS="https://app.example",
             TRANSFUSION_JWT_SECRET="transfusion-test-jwt-secret-key-32b!",

@@ -306,7 +306,6 @@ fn run_serve(move cfg: TransfusionConfig) needs { std.sys.Net, std.sys.Poll, std
             defer TransfusionApp.close(move app)
             if use_tls {
                 std.sys.Stdio.eprintln("warning: pkg/tls is unaudited; use Caddy/nginx for production TLS")
-                std.sys.Stdio.eprintln("transfusion ${VERSION} listening on https://${app.cfg.host}:${actual_port} (db=${app.cfg.db_path})")
                 try {
                     serve_transfusion_tls(listener, mut app, app.cfg.tls_cert.clone(), app.cfg.tls_key.clone(), 1048576u64)?
                 } catch {
