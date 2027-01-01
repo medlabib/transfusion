@@ -138,7 +138,7 @@ def test_cli_exit_codes_config_precedence_users_and_jobs():
         assert subprocess.run([str(BIN), "check", "--db", db], cwd=tmp, env=env, capture_output=True, text=True).returncode != 0
 
         m1 = subprocess.run([str(BIN), "migrate", "--db", db], cwd=tmp, env=env, capture_output=True, text=True, check=True)
-        assert "migrated: 5 applied" in m1.stdout
+        assert "migrated: 6 applied" in m1.stdout
         m2 = subprocess.run([str(BIN), "migrate", "--db", db], cwd=tmp, env=env, capture_output=True, text=True, check=True)
         assert "migrated: 0 applied" in m2.stdout
         chk = subprocess.run([str(BIN), "check", "--db", db], cwd=tmp, env=env, capture_output=True, text=True, check=True)
@@ -198,7 +198,7 @@ def test_live_http_full_batteries_admin_csrf_rbac_and_poll_concurrency():
 
             tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
             st, r_hdrs, body = jreq(base, "GET", "/ready", headers={"traceparent": tp})
-            assert st == 200 and body["schema_version"] == 5 and "pending_jobs" in body and "pending_outbox" in body
+            assert st == 200 and body["schema_version"] == 6 and "pending_jobs" in body and "pending_outbox" in body
             assert r_hdrs.get("traceparent") == tp
             st, b_hdrs, _ = jreq(base, "GET", "/ready", headers={"traceparent": "00-INVALID"})
             assert st == 200 and "traceparent" not in b_hdrs
@@ -322,18 +322,29 @@ def test_live_http_full_batteries_admin_csrf_rbac_and_poll_concurrency():
             assert st == 200 and len(tool_names) == 16
             assert {"create_project", "get_project", "update_project", "delete_project", "request_approval", "approve_action"}.issubset(tool_names)
 
-            # Outbox events, scoped tenant API key lifecycle, and revocation over live HTTP.
+            # Outbox events, scoped tenant API key lifecycle, negative security gates, and revocation over live HTTP.
             st_ob, _, ob = jreq(base, "GET", "/api/v1/outbox?limit=10", headers=auth)
             assert st_ob == 200 and len(ob["events"]) >= 1
+            assert jreq(base, "GET", "/api/v1/outbox?limit=+5", headers=auth)[0] == 400
+            assert req(base, "POST", "/mcp", b'{"jsonrpc":"2.0","id":1,"method":"ping"}', {**auth, "Content-Type": "text/plain"})[0] == 415
+            assert req(base, "POST", "/api/v1/items", b'{"title":"no-json"}', {**auth, "Content-Type": "text/plain"})[0] == 415
             assert jreq(base, "GET", "/api/v1/api-keys", headers=auth)[0] == 403
             st_ad, _, ad_login = jreq(base, "POST", "/api/v1/auth/login", {"username": "admin", "password": "castle-pass-9"}, opener=opener)
             assert st_ad == 200
             ad_csrf = ad_login["csrf_token"]
-            st_ck, _, ck = jreq(base, "POST", "/api/v1/api-keys", {"name": "t-b", "role": "user", "scopes": "read", "tenant_id": "tenant_b", "ttl_s": 300}, {"X-CSRF-Token": ad_csrf}, opener=opener)
+            st_ck, _, ck = jreq(base, "POST", "/api/v1/api-keys", {"name": "t-b", "role": "admin", "scopes": "admin,read,write", "tenant_id": "tenant_b", "ttl_s": 300}, {"X-CSRF-Token": ad_csrf}, opener=opener)
             assert st_ck == 201 and ck["api_key"].startswith("tf_")
             tb_hdr = {"Authorization": f"Bearer {ck['api_key']}"}
             assert jreq(base, "GET", "/api/v1/items", headers=tb_hdr)[2]["count"] == 0
-            assert jreq(base, "POST", "/api/v1/items", {"title": "Blocked"}, headers=tb_hdr)[0] == 403
+            # Tenant-scoped admin key cannot escalate into cluster-global admin endpoints.
+            assert jreq(base, "GET", "/api/v1/api-keys", headers=tb_hdr)[0] == 403
+            assert jreq(base, "GET", "/api/v1/outbox", headers=tb_hdr)[0] == 403
+            assert jreq(base, "GET", "/api/v1/audit", headers=tb_hdr)[0] == 403
+            assert jreq(base, "GET", "/api/v1/jobs", headers=tb_hdr)[0] == 403
+            assert jreq(base, "GET", "/api/v1/webhooks", headers=tb_hdr)[0] == 403
+            assert jreq(base, "GET", "/api/v1/approvals", headers=tb_hdr)[0] == 403
+            # Same project slug allowed in tenant_b (v6 per-tenant UNIQUE).
+            assert jreq(base, "POST", "/api/v1/projects", {"name": "TenantB Castle", "slug": "castle"}, tb_hdr)[0] == 201
             assert jreq(base, "DELETE", f"/api/v1/api-keys/{ck['id']}", headers={"X-CSRF-Token": ad_csrf}, opener=opener)[0] == 200
             assert jreq(base, "GET", "/api/v1/items", headers=tb_hdr)[0] == 401
         finally:

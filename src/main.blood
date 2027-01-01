@@ -17,6 +17,8 @@ struct CliFlags {
     pub out_dir: str
     pub file: str
     pub watch_path: str
+    pub db_url: str
+    pub redis_url: str
 }
 
 fn collect_args() -> Vec<str> needs { std.sys.Env } {
@@ -55,6 +57,8 @@ fn apply_cli_overrides(mut cfg: TransfusionConfig, args: [str]) -> Result<CliFla
         out_dir: ".",
         file: "",
         watch_path: ".",
+        db_url: "",
+        redis_url: "",
     }
     let i: u64 = 1u64
     while i < args.len() {
@@ -143,6 +147,14 @@ fn apply_cli_overrides(mut cfg: TransfusionConfig, args: [str]) -> Result<CliFla
             if i + 1u64 >= args.len() { return .Err("--watch requires a value") }
             flags.watch_path = args[i + 1u64].clone()
             i += 2u64
+        } else if a == "--db-url" {
+            if i + 1u64 >= args.len() { return .Err("--db-url requires a value") }
+            flags.db_url = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--redis-url" {
+            if i + 1u64 >= args.len() { return .Err("--redis-url requires a value") }
+            flags.redis_url = args[i + 1u64].clone()
+            i += 2u64
         } else if !a.starts_with("-") && flags.subcmd.is_empty() {
             flags.subcmd = a.clone()
             i += 1u64
@@ -221,7 +233,7 @@ fn run_mcp_stdio(mut db: bsqlite.Database) needs { std.sys.Fs, std.sys.Clock, st
 }
 
 fn usage() -> str {
-    "transfusion ${VERSION} - agent-first batteries-included backend in Blood\n\nCommands:\n  serve [--host H] [--port P] [--db PATH] [--dev] [--tls-cert CERT --tls-key KEY]\n  dev [--host H] [--port P] [--db PATH] [--watch PATH] [--check-once]\n  redis-serve [--host H] [--port P] [--aof PATH]\n  new <dir>\n  scaffold model <name> [--fields f1:type,f2:type] [--out DIR] [--stdout]\n  config check\n  migrate [--db PATH]\n  check [--db PATH]\n  fixtures load [--db PATH] [--file PATH]\n  createsuperuser --username U [--password P] [--role admin|user|agent] [--db PATH]\n  jobs list|run [--db PATH]\n  routes\n  schema graphql|openapi|json|agent|asyncapi|proto\n  sdk ts\n  mcp --stdio [--db PATH]\n  doctor\n"
+    "transfusion ${VERSION} - agent-first batteries-included backend in Blood\n\nCommands:\n  serve [--host H] [--port P] [--db PATH] [--dev] [--tls-cert CERT --tls-key KEY]\n  dev [--host H] [--port P] [--db PATH] [--watch PATH] [--check-once]\n  redis-serve [--host H] [--port P] [--aof PATH]\n  probe [--db-url URL] [--redis-url URL]\n  new <dir>\n  scaffold model <name> [--fields f1:type,f2:type] [--out DIR] [--stdout]\n  config check\n  migrate [--db PATH]\n  check [--db PATH]\n  fixtures load [--db PATH] [--file PATH]\n  createsuperuser --username U [--password P] [--role admin|user|agent] [--db PATH]\n  jobs list|run [--db PATH]\n  webhooks dispatch [--db PATH]\n  routes\n  schema graphql|openapi|json|agent|asyncapi|proto\n  sdk ts\n  mcp --stdio [--db PATH]\n  doctor\n"
 }
 
 fn fail_exit(msg: str) needs { std.sys.Stdio, std.sys.Process } {
@@ -551,8 +563,59 @@ pub fn main() {
                 println_out("metrics:     ${if cfg.public_metrics { "public /metrics" } else { "auth-gated /metrics" }}")
                 println_out("tls:         ${tls_mode}")
                 println_out("libraries:   transfusion_schema, transfusion_crypto, transfusion_security, transfusion_redis, transfusion_obs, transfusion_graphql")
-                println_out("graphql:     experimental read-only (/graphql; schema graphql)")
+                println_out("graphql:     queries + mutations (/graphql; schema graphql)")
                 println_out("query_spec:  ports/query_spec (ported via medlabib/bloodanything)")
+            },
+            "probe" => {
+                let pg_url = if !flags.db_url.is_empty() { flags.db_url.clone() } else { cfg.database_url.clone() }
+                let rd_url = if !flags.redis_url.is_empty() { flags.redis_url.clone() } else { cfg.redis_url.clone() }
+                let has_pg = detect_db_kind(pg_url) is .Postgres
+                let has_rd = !rd_url.is_empty()
+                if !has_pg && !has_rd {
+                    fail_exit("provide --db-url postgres://... and/or --redis-url redis://... (or set TRANSFUSION_DATABASE_URL / TRANSFUSION_REDIS_URL)")
+                    return
+                }
+                let ok = true
+                std.sys.Stdio.eprintln("warning: Blood 0.0.28 pkg/tls and pkg/crypto providers are unaudited")
+                provide { crypto.Unaudited, tls.Unaudited } {
+                    if has_pg {
+                        let res = probe_postgres(pg_url)
+                        println_out("postgres (${redact_url_credentials(pg_url)}): ${res}")
+                        if !res.starts_with("ok") { ok = false }
+                    }
+                    if has_rd {
+                        let res = probe_redis(rd_url)
+                        println_out("redis (${redact_url_credentials(rd_url)}): ${res}")
+                        if !res.starts_with("ok") { ok = false }
+                    }
+                }
+                if !ok { fail_exit("one or more probes failed") }
+            },
+            "webhooks" => {
+                if flags.subcmd != "dispatch" {
+                    fail_exit("use: transfusion webhooks dispatch [--db PATH]")
+                    return
+                }
+                if cfg.encryption_key.len() != 64u64 {
+                    fail_exit("TRANSFUSION_ENCRYPTION_KEY (64 hex chars) is required to decrypt webhook signing secrets")
+                    return
+                }
+                match (try open_db(cfg.db_path)) {
+                    .Ok(db) => {
+                        if (try migrate(mut db)) is .Err(_) {
+                            bsqlite.Database.close(move db)
+                            fail_exit("migration failed")
+                            return
+                        }
+                        std.sys.Stdio.eprintln("warning: Blood 0.0.28 pkg/tls is unaudited")
+                        let sum = provide { tls.Unaudited } {
+                            dispatch_outbox_webhooks(mut db, cfg, 50u64)
+                        }
+                        bsqlite.Database.close(move db)
+                        println_out(webhook_dispatch_summary_json(sum))
+                    },
+                    .Err(_) => fail_exit("could not open database ${cfg.db_path}"),
+                }
             },
             "migrate" => {
                 match (try open_db(cfg.db_path)) {

@@ -31,9 +31,9 @@ pub fn mcp_resources_list_json() -> str {
     "{\"resources\":[{\"uri\":\"transfusion://manifest\",\"name\":\"Agent Manifest\",\"mimeType\":\"application/json\"},{\"uri\":\"transfusion://openapi\",\"name\":\"OpenAPI 3.1 Spec\",\"mimeType\":\"application/json\"},{\"uri\":\"transfusion://audit\",\"name\":\"Audit Log\",\"mimeType\":\"application/json\"}]}"
 }
 
-fn namespaced_mcp_idem_key(actor: str, raw_key: str) -> str {
+fn namespaced_mcp_idem_key(tenant_id: str, actor: str, raw_key: str) -> str {
     if raw_key.is_empty() { return "" }
-    "mcp:${actor.len()}:${actor}:${raw_key}"
+    "mcp:${tenant_id.len()}:${tenant_id}:${actor.len()}:${actor}:${raw_key}"
 }
 
 fn mcp_mutate_resource(
@@ -53,7 +53,7 @@ fn mcp_mutate_resource(
     idempotency_ttl_s: i64,
     request_id: str,
 ) -> Result<(ModelReply, bool), (i64, str)> needs { std.sys.Fs, std.sys.Clock } {
-    let storage_key = namespaced_mcp_idem_key(actor, raw_idem_key)
+    let storage_key = namespaced_mcp_idem_key(tenant_id, actor, raw_idem_key)
     let bhash = if !dry_run && !storage_key.is_empty() { body_sha256_hex("${tool_name}:${args_json}") } else { "" }
     if !dry_run && !storage_key.is_empty() {
         let cached = match (try lookup_idempotency(mut db, storage_key, "MCP", tool_name, bhash, idempotency_ttl_s)) {
@@ -178,8 +178,8 @@ fn handle_mcp_jsonrpc_core(
                 "transfusion://manifest" => agent_manifest_json(),
                 "transfusion://openapi" => openapi_json(),
                 "transfusion://audit" => {
-                    if !privileged || !scopes_allow(scopes, "admin") {
-                        return (.Some(rpc_err(id_raw, -32003i64, "forbidden: admin or agent role with admin scope required")), false)
+                    if !privileged || tenant_id != "default" || !scopes_allow(scopes, "admin") {
+                        return (.Some(rpc_err(id_raw, -32003i64, "forbidden: default-tenant admin or agent role with admin scope required")), false)
                     }
                     list_audit_json(mut db, 50u64) catch {
                         _ => return (.Some(rpc_err(id_raw, -32603i64, "audit query failed")), false),
@@ -351,7 +351,7 @@ fn handle_mcp_jsonrpc_core(
                     }
                 },
                 "list_jobs" => {
-                    if !privileged || !scopes_allow(scopes, "admin") { return (.Some(rpc_err(id_raw, -32003i64, "forbidden: admin or agent role with admin scope required")), false) }
+                    if !privileged || tenant_id != "default" || !scopes_allow(scopes, "admin") { return (.Some(rpc_err(id_raw, -32003i64, "forbidden: default-tenant admin or agent role with admin scope required")), false) }
                     let lim = match (try ac.opt_i64("limit")) {
                         .Ok(.Some(n)) if n >= 1i64 && n <= 200i64 => n.to_u64(),
                         .Ok(.None) => 50u64,
@@ -360,13 +360,13 @@ fn handle_mcp_jsonrpc_core(
                     list_jobs_json(mut db, lim, request_id)
                 },
                 "enqueue_job" => {
-                    if !privileged || !scopes_allow(scopes, "admin") { return (.Some(rpc_err(id_raw, -32003i64, "forbidden: admin or agent role with admin scope required")), false) }
+                    if !privileged || tenant_id != "default" || !scopes_allow(scopes, "admin") { return (.Some(rpc_err(id_raw, -32003i64, "forbidden: default-tenant admin or agent role with admin scope required")), false) }
                     let r = enqueue_job(mut db, args_json, request_id)
                     let _ = try record_audit(mut db, request_id, actor, "mcp.enqueue_job", "transfusion_jobs", r.target_id, false, r.status)
                     r
                 },
                 "run_jobs" => {
-                    if !privileged || !scopes_allow(scopes, "admin") { return (.Some(rpc_err(id_raw, -32003i64, "forbidden: admin or agent role with admin scope required")), false) }
+                    if !privileged || tenant_id != "default" || !scopes_allow(scopes, "admin") { return (.Some(rpc_err(id_raw, -32003i64, "forbidden: default-tenant admin or agent role with admin scope required")), false) }
                     let force = match (try ac.opt_bool("force")) {
                         .Ok(.Some(b)) => b,
                         .Ok(.None) => false,
@@ -377,7 +377,7 @@ fn handle_mcp_jsonrpc_core(
                     ModelReply { status: 200u16, body: job_summary_json(sum), target_id: "" }
                 },
                 "list_audit" => {
-                    if !privileged || !scopes_allow(scopes, "admin") { return (.Some(rpc_err(id_raw, -32003i64, "forbidden: admin or agent role with admin scope required")), false) }
+                    if !privileged || tenant_id != "default" || !scopes_allow(scopes, "admin") { return (.Some(rpc_err(id_raw, -32003i64, "forbidden: default-tenant admin or agent role with admin scope required")), false) }
                     let lim = match (try ac.opt_i64("limit")) {
                         .Ok(.Some(n)) if n >= 1i64 && n <= 200i64 => n.to_u64(),
                         .Ok(.None) => 50u64,
@@ -414,8 +414,8 @@ fn handle_mcp_jsonrpc_core(
                     }
                 },
                 "approve_action" => {
-                    if role != "admin" || !scopes_allow(scopes, "admin") {
-                        return (.Some(rpc_err(id_raw, -32003i64, "forbidden: admin role with admin scope required")), false)
+                    if role != "admin" || tenant_id != "default" || !scopes_allow(scopes, "admin") {
+                        return (.Some(rpc_err(id_raw, -32003i64, "forbidden: default-tenant admin role with admin scope required")), false)
                     }
                     let aid = match (try ac.opt_i64("approval_id")) {
                         .Ok(.Some(n)) if n > 0i64 => n,

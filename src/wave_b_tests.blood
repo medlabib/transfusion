@@ -69,13 +69,13 @@ fn response_body(resp: str) -> str {
     }
 }
 
-test "P4 migration v4 -> v5 -> v4 -> v5 round-trip preserves rows and rejects bad targets" {
+test "P4 migration v6 -> v5 -> v6 and v3 -> v2 round-trip preserves rows and FK integrity" {
     provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
         let db = bsqlite.Database.open_writer("/wb_mig.db", "")?
         defer bsqlite.Database.close(move db)
         let _ = db.exec("PRAGMA foreign_keys=ON;")?
 
-        assert migrate(mut db)? == 5i64
+        assert migrate(mut db)? == 6i64
         assert migrate(mut db)? == 0i64
         assert current_schema_version(mut db)? == SCHEMA_VERSION
         assert table_has_column(mut db, "projects", "tenant_id")?
@@ -83,18 +83,41 @@ test "P4 migration v4 -> v5 -> v4 -> v5 round-trip preserves rows and rejects ba
 
         let p = projects_create(mut db, "{\"name\":\"KeepMe\",\"slug\":\"keep-me\"}", false, "r1")
         assert p.status == 201u16
+        let it = items_create(mut db, "{\"title\":\"Linked\",\"project_id\":1}", false, "ri1")
+        assert it.status == 201u16
 
         assert (try rollback_migration(mut db, -1i64)) is .Err
-        assert (try rollback_migration(mut db, 6i64)) is .Err
+        assert (try rollback_migration(mut db, 7i64)) is .Err
 
-        assert rollback_migration(mut db, 4i64)? == 1i64
-        assert current_schema_version(mut db)? == 4i64
-        assert rollback_migration(mut db, 4i64)? == 0i64
+        assert rollback_migration(mut db, 5i64)? == 1i64
+        assert current_schema_version(mut db)? == 5i64
+        assert rollback_migration(mut db, 5i64)? == 0i64
         assert projects_get(mut db, 1i64, "r2").status == 200u16
 
         assert migrate(mut db)? == 1i64
-        assert current_schema_version(mut db)? == 5i64
+        assert current_schema_version(mut db)? == 6i64
         assert projects_get(mut db, 1i64, "r3").body.contains("keep-me")
+        assert items_get(mut db, 1i64, "ri2").body.contains("\"project_id\":1")
+        let fk_chk = db.query("PRAGMA foreign_key_check")?
+        assert fk_chk.is_empty()
+
+        // Cross-tenant identical slug allowed in v6; same-tenant duplicate still returns 409.
+        let p_dup = projects_create_for_tenant(mut db, "{\"name\":\"Dup\",\"slug\":\"keep-me\"}", false, "r4", "default")
+        assert p_dup.status == 409u16
+        let p_other = projects_create_for_tenant(mut db, "{\"name\":\"Other\",\"slug\":\"keep-me\"}", false, "r5", "tenant_b")
+        assert p_other.status == 201u16
+
+        // Rolling back past v3 to v2 on a clean DB rebuilds items without dangling project_id FK.
+        let db2 = bsqlite.Database.open_writer("/wb_mig2.db", "")?
+        defer bsqlite.Database.close(move db2)
+        let _ = db2.exec("PRAGMA foreign_keys=ON;")?
+        assert migrate(mut db2)? == 6i64
+        assert projects_create(mut db2, "{\"name\":\"P\",\"slug\":\"p\"}", false, "p1").status == 201u16
+        assert items_create(mut db2, "{\"title\":\"Survives\",\"project_id\":1}", false, "i1").status == 201u16
+        assert rollback_migration(mut db2, 2i64)? == 4i64
+        assert !table_has_column(mut db2, "items", "project_id")?
+        assert count_table(mut db2, "items") == 1i64
+        assert db2.query("PRAGMA foreign_key_check")?.is_empty()
     }
 }
 
@@ -105,7 +128,7 @@ test "P5 scoped API keys, revocation, expiry, REST idempotency namespacing, and 
             let _ = db.exec("PRAGMA foreign_keys=ON;")?
             migrate(mut db)?
         }) {
-            .Ok(v) => assert v == 5i64,
+            .Ok(v) => assert v == 6i64,
             .Err(e) => { bsqlite.Database.close(move db); fail e },
         }
 
@@ -200,7 +223,7 @@ test "P7 outbox atomicity, rollback on dedup conflict, stale lease recovery, DLQ
         let db = bsqlite.Database.open_writer("/wb_outbox.db", "")?
         defer bsqlite.Database.close(move db)
         let _ = db.exec("PRAGMA foreign_keys=ON;")?
-        assert migrate(mut db)? == 5i64
+        assert migrate(mut db)? == 6i64
 
         // 2xx mutation writes outbox atomically; 4xx mutation writes none.
         let bad = run_resource_tx(mut db, "items", "create", 0i64, "{\"title\":\"Orphan\",\"project_id\":999}", false, "a", "create_item", "POST", "/api/v1/items", "", "", "ro0")
@@ -302,7 +325,7 @@ test "P11 MCP project tools, idempotency_key, scopes, and approval gate + P10 re
             let _ = db.exec("PRAGMA foreign_keys=ON;")?
             migrate(mut db)?
         }) {
-            .Ok(v) => assert v == 5i64,
+            .Ok(v) => assert v == 6i64,
             .Err(e) => { bsqlite.Database.close(move db); fail e },
         }
 
@@ -371,7 +394,7 @@ test "P11 MCP project tools, idempotency_key, scopes, and approval gate + P10 re
         assert ready_ok.starts_with("HTTP/1.1 200")
         assert ready_ok.contains("traceparent: ${tp}\r\n")
         let rb = response_body(ready_ok)
-        assert json_str_field(rb, "db") == "ok" && json_i64_field(rb, "schema_version") == 5i64
+        assert json_str_field(rb, "db") == "ok" && json_i64_field(rb, "schema_version") == 6i64
         assert rb.contains("\"pending_jobs\":") && rb.contains("\"pending_outbox\":")
 
         let ready_bad_tp = dispatch_raw(mut app, "GET /ready HTTP/1.1\r\nHost: 127.0.0.1\r\ntraceparent: 00-INVALID\r\n\r\n")
@@ -384,5 +407,57 @@ test "P11 MCP project tools, idempotency_key, scopes, and approval gate + P10 re
         let _ = run_resource_tx_for_tenant(mut app.db, "projects", "create", 0i64, "{\"name\":\"Iso\",\"slug\":\"iso-t1\"}", false, "t1", "create_project", "POST", "/api/v1/projects", "", "", "rt1", "tenant_t1")
         let def_list = dispatch_raw(mut app, "GET /api/v1/projects HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer master-secret\r\n\r\n")
         assert def_list.starts_with("HTTP/1.1 200") && !def_list.contains("iso-t1")
+    }
+}
+
+test "security audit regressions: Host validation, URL redaction, err sanitize, MCP tenant guards, and GraphQL Idempotency-Key" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null } {
+        assert !same_origin_ok(.Some("evil@127.0.0.1"), .None, .None)
+        assert !same_origin_ok(.Some("127.0.0.1/evil"), .None, .None)
+        assert !same_origin_ok(.Some("127.0.0.1\\evil"), .None, .None)
+        assert !same_origin_ok(.Some("127.0.0.1 extra"), .None, .None)
+        assert !same_origin_ok(.Some("127.0.0.1\r\nX: 1"), .None, .None)
+        assert same_origin_ok(.Some("127.0.0.1:8000"), .Some("http://127.0.0.1:8000"), .None)
+
+        assert redact_url_credentials("postgres://user:supersecret@db.example.com:5432/app?sslmode=require") == "postgres://***@db.example.com:5432/app?sslmode=require"
+        assert redact_url_credentials("rediss://default:tok@redis.example.com:6379") == "rediss://***@redis.example.com:6379"
+        assert !redact_url_credentials("postgres://admin:pw123@host/db").contains("pw123")
+        assert redact_url_credentials("redis://localhost:6379") == "redis://localhost:6379"
+
+        let clean = sanitize_err_msg("line1\r\nline2\x00end")
+        assert !has_ctl_chars(clean) && clean.contains("line1  line2 end")
+        let long_buf = std.bytes.Bytes.new()
+        for _: u64 in 0..700u64 { long_buf.push_byte('x') }
+        let long_s = long_buf.to_str() ?? ""
+        assert sanitize_err_msg(long_s).len() == 512u64
+
+        assert namespaced_mcp_idem_key("tenant_a", "act", "k") != namespaced_mcp_idem_key("tenant_b", "act", "k")
+
+        let db = bsqlite.Database.open_writer("/wb_sec.db", "")?
+        match (try {
+            let _ = db.exec("PRAGMA foreign_keys=ON;")?
+            migrate(mut db)?
+        }) {
+            .Ok(v) => assert v == 6i64,
+            .Err(e) => { bsqlite.Database.close(move db); fail e },
+        }
+        // Tenant-scoped admin key cannot call global MCP tools/resources.
+        let (mj, _) = handle_mcp_jsonrpc_scoped(mut db, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"list_jobs\",\"arguments\":{}}}", "a", "admin", "*", "tenant_a", 3600i64, "s1")
+        assert mj is .Some(s) && s.contains("-32003")
+        let (ma, _) = handle_mcp_jsonrpc_scoped(mut db, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"list_audit\",\"arguments\":{}}}", "a", "admin", "*", "tenant_a", 3600i64, "s2")
+        assert ma is .Some(s) && s.contains("-32003")
+        let (map, _) = handle_mcp_jsonrpc_scoped(mut db, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"approve_action\",\"arguments\":{\"approval_id\":1}}}", "a", "admin", "*", "tenant_a", 3600i64, "s3")
+        assert map is .Some(s) && s.contains("-32003")
+        let (mra, _) = handle_mcp_jsonrpc_scoped(mut db, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"resources/read\",\"params\":{\"uri\":\"transfusion://audit\"}}", "a", "admin", "*", "tenant_a", 3600i64, "s4")
+        assert mra is .Some(s) && s.contains("-32003")
+
+        // GraphQL rejects oversized Idempotency-Key header.
+        let app = TransfusionApp.new(move db, wb_cfg("master-secret", ""))?
+        defer TransfusionApp.close(move app)
+        let big_k = std.bytes.Bytes.new()
+        for _: u64 in 0..140u64 { big_k.push_byte('k') }
+        let bk = big_k.to_str() ?? ""
+        let gql_big = dispatch_raw(mut app, "POST /graphql HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer master-secret\r\nContent-Type: application/json\r\nIdempotency-Key: ${bk}\r\nContent-Length: 27\r\n\r\n{\"query\":\"{ projects{id} }\"}")
+        assert gql_big.starts_with("HTTP/1.1 400")
     }
 }

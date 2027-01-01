@@ -1,4 +1,4 @@
-/// Bearer API key authentication (constant-time) and public route allowlist.
+/// Bearer master key, SHA-256-hashed scoped tenant-bound API keys, and public route allowlist.
 namespace transfusion
 
 pub struct AuthResult {

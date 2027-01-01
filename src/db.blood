@@ -1,7 +1,7 @@
 /// SQLite (bsqlite) database lifecycle, ORM-driven migrations, audit log, idempotency store, and TTL pruning.
 namespace transfusion
 
-pub const SCHEMA_VERSION: i64 = 5i64
+pub const SCHEMA_VERSION: i64 = 6i64
 
 pub fn open_db(path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Random } fails { bsqlite.Error } {
     let key = std.crypto.SipKey.random() catch { _ => fail bsqlite.Error.UnseededRandom }
@@ -173,12 +173,23 @@ pub fn migrate(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs, std.sys.Cloc
             )?
             applied += 1i64
         }
+        if ver < 6i64 {
+            // Save/restore items.project_id because DROP TABLE projects fires ON DELETE SET NULL even with defer_foreign_keys=ON.
+            let _ = tx.exec(
+                "PRAGMA defer_foreign_keys = ON; CREATE TABLE _item_proj_map (item_id INTEGER PRIMARY KEY, project_id INTEGER); INSERT INTO _item_proj_map (item_id, project_id) SELECT id, project_id FROM items WHERE project_id IS NOT NULL; CREATE TABLE projects_v6 (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, slug TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, tenant_id TEXT NOT NULL DEFAULT 'default', UNIQUE(tenant_id, slug)); INSERT INTO projects_v6 (id, name, slug, description, created_at, updated_at, tenant_id) SELECT id, name, slug, description, created_at, updated_at, tenant_id FROM projects; DROP TABLE projects; ALTER TABLE projects_v6 RENAME TO projects; CREATE INDEX IF NOT EXISTS idx_projects_slug ON projects(slug); CREATE INDEX IF NOT EXISTS idx_projects_tenant ON projects(tenant_id); UPDATE items SET project_id = (SELECT project_id FROM _item_proj_map WHERE item_id = items.id) WHERE id IN (SELECT item_id FROM _item_proj_map); DROP TABLE _item_proj_map;"
+            )?
+            let _ = tx.exec_params(
+                "INSERT INTO transfusion_migrations (version, name, applied_at) VALUES (?, ?, ?)",
+                [.Int(6i64), .Text(std.bytes.of_str("006_tenant_scoped_project_slug")), .Int(now)],
+            )?
+            applied += 1i64
+        }
         applied
     }?
 }
 
 /// Rolls schema back step-by-step down to target_version. Additive tenant_id columns stay on
-/// projects/items so existing rows are preserved without destructive table rebuilds.
+/// projects/items so existing rows are preserved without losing data.
 pub fn rollback_migration(mut db: bsqlite.Database, target_version: i64) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
     if target_version < 0i64 || target_version > SCHEMA_VERSION {
         fail bsqlite.Error.Usage
@@ -187,6 +198,13 @@ pub fn rollback_migration(mut db: bsqlite.Database, target_version: i64) -> i64 
         let cur = current_schema_version(mut tx)?
         if target_version >= cur { return 0i64 }
         let rolled: i64 = 0i64
+        if cur >= 6i64 && target_version < 6i64 {
+            let _ = tx.exec(
+                "PRAGMA defer_foreign_keys = ON; CREATE TABLE _item_proj_map (item_id INTEGER PRIMARY KEY, project_id INTEGER); INSERT INTO _item_proj_map (item_id, project_id) SELECT id, project_id FROM items WHERE project_id IS NOT NULL; CREATE TABLE projects_v5 (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, slug TEXT UNIQUE NOT NULL, description TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, tenant_id TEXT NOT NULL DEFAULT 'default'); INSERT INTO projects_v5 (id, name, slug, description, created_at, updated_at, tenant_id) SELECT id, name, slug, description, created_at, updated_at, tenant_id FROM projects; DROP TABLE projects; ALTER TABLE projects_v5 RENAME TO projects; CREATE INDEX IF NOT EXISTS idx_projects_slug ON projects(slug); CREATE INDEX IF NOT EXISTS idx_projects_tenant ON projects(tenant_id); UPDATE items SET project_id = (SELECT project_id FROM _item_proj_map WHERE item_id = items.id) WHERE id IN (SELECT item_id FROM _item_proj_map); DROP TABLE _item_proj_map;"
+            )?
+            let _ = tx.exec("DELETE FROM transfusion_migrations WHERE version = 6")?
+            rolled += 1i64
+        }
         if cur >= 5i64 && target_version < 5i64 {
             let _ = tx.exec("DROP INDEX IF EXISTS idx_outbox_status_next; DROP TABLE IF EXISTS transfusion_approvals; DROP TABLE IF EXISTS transfusion_webhooks; DROP TABLE IF EXISTS transfusion_outbox; DROP TABLE IF EXISTS transfusion_api_keys;")?
             let _ = tx.exec("DELETE FROM transfusion_migrations WHERE version = 5")?
@@ -199,9 +217,13 @@ pub fn rollback_migration(mut db: bsqlite.Database, target_version: i64) -> i64 
         }
         if cur >= 3i64 && target_version < 3i64 {
             let _ = tx.exec("DROP TABLE IF EXISTS transfusion_jobs; DROP TABLE IF EXISTS transfusion_sessions; DROP TABLE IF EXISTS transfusion_users;")?
-            // Drop items before projects when rolling past v2 so FK constraints stay satisfied.
             if target_version < 2i64 {
                 let _ = tx.exec("DROP TABLE IF EXISTS items;")?
+            } else {
+                // Rebuild items without project_id so dropping projects leaves no dangling FK.
+                let _ = tx.exec(
+                    "CREATE TABLE items_v2 (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'open', priority INTEGER NOT NULL DEFAULT 3, notes TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL); INSERT INTO items_v2 (id, title, status, priority, notes, created_at, updated_at) SELECT id, title, status, priority, notes, created_at, updated_at FROM items; DROP TABLE items; ALTER TABLE items_v2 RENAME TO items; CREATE INDEX IF NOT EXISTS idx_items_status_priority ON items(status, priority);"
+                )?
             }
             let _ = tx.exec("DROP TABLE IF EXISTS projects;")?
             let _ = tx.exec("DELETE FROM transfusion_migrations WHERE version = 3")?

@@ -113,10 +113,19 @@ fn is_unsafe_method(m: http.Method) -> bool {
     }
 }
 
+fn is_ascii_digits(s: str) -> bool {
+    let b: [u8] = s
+    if b.is_empty() { return false }
+    for i: u64 in 0..b.len() {
+        if b[i] < '0' || b[i] > '9' { return false }
+    }
+    true
+}
+
 fn parse_resource_id(path: str, prefix: str) -> Option<i64> {
     if !path.starts_with(prefix) { return .None }
     let raw = path[prefix.len()..path.len()].clone()
-    if raw.is_empty() || raw.contains("/") { return .None }
+    if !is_ascii_digits(raw) { return .None }
     let n = std.num.parse_i64(raw) catch { _ => return .None }
     if n > 0i64 { .Some(n) } else { .None }
 }
@@ -125,7 +134,7 @@ fn parse_admin_action_id(path: str, prefix: str, suffix: str) -> Option<i64> {
     if !path.starts_with(prefix) || !path.ends_with(suffix) { return .None }
     if path.len() <= prefix.len() + suffix.len() { return .None }
     let raw = path[prefix.len()..path.len() - suffix.len()].clone()
-    if raw.contains("/") { return .None }
+    if !is_ascii_digits(raw) { return .None }
     let n = std.num.parse_i64(raw) catch { _ => return .None }
     if n > 0i64 { .Some(n) } else { .None }
 }
@@ -158,7 +167,9 @@ fn parse_audit_limit(query: str) -> Option<u64> {
         let p = parts[i].clone()
         if p.is_empty() { continue }
         if p.starts_with("limit=") {
-            let v = std.num.parse_u64(p[6..p.len()].clone()) catch { _ => return .None }
+            let raw = p[6..p.len()].clone()
+            if !is_ascii_digits(raw) { return .None }
+            let v = std.num.parse_u64(raw) catch { _ => return .None }
             if v == 0u64 || v > 200u64 { return .None }
             lim = v
         }
@@ -237,6 +248,10 @@ fn handle_api_mutation(
             write_json_response(mut tx, 400u16, error_envelope("invalid_dry_run", "invalid dry_run query or X-Transfusion-Dry-Run header", "Use 1, true, 0, or false.", false, request_id), request_id, false, date, close)
             return
         },
+    }
+    if op != "delete" && !media_type_is(rx, head, "application/json") {
+        write_json_response(mut tx, 415u16, error_envelope("unsupported_media_type", "Content-Type must be application/json", "Send 'Content-Type: application/json'.", false, request_id), request_id, false, date, close)
+        return
     }
     let idem_key = ""
     if header_opt(rx, head, "Idempotency-Key") is .Some(raw_k) {
@@ -765,8 +780,8 @@ fn dispatch_request(
     let auth = resolve_auth(mut h, rx, head)
 
     if m is .Get && path == "/metrics" {
-        if !h.cfg.public_metrics && (!auth.ok || (auth.role != "admin" && auth.role != "agent") || !has_scope(auth, "admin")) {
-            write_json_response(mut tx, 403u16, error_envelope("forbidden", "metrics require admin or agent auth", "Set TRANSFUSION_PUBLIC_METRICS=true or send Bearer token.", false, request_id), request_id, false, date, close)
+        if !h.cfg.public_metrics && (!auth.ok || auth.tenant_id != "default" || (auth.role != "admin" && auth.role != "agent") || !has_scope(auth, "admin")) {
+            write_json_response(mut tx, 403u16, error_envelope("forbidden", "metrics require default-tenant admin or agent auth", "Set TRANSFUSION_PUBLIC_METRICS=true or send Bearer token.", false, request_id), request_id, false, date, close)
             return
         }
         let body = h.metrics.render_prometheus("transfusion")
@@ -867,6 +882,10 @@ fn dispatch_request(
             let idem_hdr_opt = header_opt(rx, head, "Idempotency-Key")
             let idem_hdr = ""
             if idem_hdr_opt is .Some(raw_k) {
+                if raw_k.len() > MAX_IDEMPOTENCY_KEY_LEN || has_ctl_chars(raw_k) {
+                    write_full_response(mut tx, 400u16, "application/graphql-response+json; charset=utf-8", transfusion_graphql.error_json("Idempotency-Key must be printable and <= ${MAX_IDEMPOTENCY_KEY_LEN} bytes"), request_id, [("Cache-Control", "no-store")], date, close)
+                    return
+                }
                 let trimmed = raw_k.trim()
                 if trimmed.is_empty() {
                     write_full_response(mut tx, 400u16, "application/graphql-response+json; charset=utf-8", transfusion_graphql.error_json("Idempotency-Key header must not be empty"), request_id, [("Cache-Control", "no-store")], date, close)
@@ -903,8 +922,8 @@ fn dispatch_request(
         return
     }
     if path == "/api/v1/api-keys" {
-        if auth.role != "admin" || !has_scope(auth, "admin") {
-            write_json_response(mut tx, 403u16, error_envelope("forbidden", "admin role and admin scope required", "Sign in as an admin account.", false, request_id), request_id, false, date, close)
+        if auth.role != "admin" || auth.tenant_id != "default" || !has_scope(auth, "admin") {
+            write_json_response(mut tx, 403u16, error_envelope("forbidden", "default-tenant admin role and admin scope required", "Sign in as a default-tenant admin account.", false, request_id), request_id, false, date, close)
             return
         }
         if m is .Get {
@@ -956,8 +975,8 @@ fn dispatch_request(
     }
     if parse_resource_id(path, "/api/v1/api-keys/") is .Some(key_id) {
         if m is .Delete {
-            if auth.role != "admin" || !has_scope(auth, "admin") {
-                write_json_response(mut tx, 403u16, error_envelope("forbidden", "admin role and admin scope required", "Sign in as an admin account.", false, request_id), request_id, false, date, close)
+            if auth.role != "admin" || auth.tenant_id != "default" || !has_scope(auth, "admin") {
+                write_json_response(mut tx, 403u16, error_envelope("forbidden", "default-tenant admin role and admin scope required", "Sign in as a default-tenant admin account.", false, request_id), request_id, false, date, close)
                 return
             }
             if revoke_api_key(mut h.db, key_id) {
@@ -972,8 +991,8 @@ fn dispatch_request(
         return
     }
     if m is .Get && path == "/api/v1/audit" {
-        if !privileged || !has_scope(auth, "admin") {
-            write_json_response(mut tx, 403u16, error_envelope("forbidden", "admin or agent role with admin scope required", "Sign in as an admin or agent account.", false, request_id), request_id, false, date, close)
+        if !privileged || auth.tenant_id != "default" || !has_scope(auth, "admin") {
+            write_json_response(mut tx, 403u16, error_envelope("forbidden", "default-tenant admin or agent role with admin scope required", "Sign in as a default-tenant admin or agent account.", false, request_id), request_id, false, date, close)
             return
         }
         let lim = match parse_audit_limit(query) {
@@ -990,8 +1009,8 @@ fn dispatch_request(
         return
     }
     if m is .Get && path == "/api/v1/outbox" {
-        if !privileged || !has_scope(auth, "admin") {
-            write_json_response(mut tx, 403u16, error_envelope("forbidden", "admin or agent role with admin scope required", "Sign in as an admin or agent account.", false, request_id), request_id, false, date, close)
+        if !privileged || auth.tenant_id != "default" || !has_scope(auth, "admin") {
+            write_json_response(mut tx, 403u16, error_envelope("forbidden", "default-tenant admin or agent role with admin scope required", "Sign in as a default-tenant admin or agent account.", false, request_id), request_id, false, date, close)
             return
         }
         let lim = match parse_audit_limit(query) {
@@ -1009,8 +1028,8 @@ fn dispatch_request(
     }
     if m is .Post {
         if parse_admin_action_id(path, "/api/v1/outbox/", "/replay") is .Some(oid) {
-            if !privileged || !has_scope(auth, "admin") {
-                write_json_response(mut tx, 403u16, error_envelope("forbidden", "admin or agent role with admin scope required", "Sign in as an admin or agent account.", false, request_id), request_id, false, date, close)
+            if !privileged || auth.tenant_id != "default" || !has_scope(auth, "admin") {
+                write_json_response(mut tx, 403u16, error_envelope("forbidden", "default-tenant admin or agent role with admin scope required", "Sign in as a default-tenant admin or agent account.", false, request_id), request_id, false, date, close)
                 return
             }
             if replay_outbox_event(mut h.db, oid) {
@@ -1022,8 +1041,8 @@ fn dispatch_request(
             return
         }
         if parse_admin_action_id(path, "/api/v1/jobs/", "/replay") is .Some(jid) {
-            if !privileged || !has_scope(auth, "admin") {
-                write_json_response(mut tx, 403u16, error_envelope("forbidden", "admin or agent role with admin scope required", "Sign in as an admin or agent account.", false, request_id), request_id, false, date, close)
+            if !privileged || auth.tenant_id != "default" || !has_scope(auth, "admin") {
+                write_json_response(mut tx, 403u16, error_envelope("forbidden", "default-tenant admin or agent role with admin scope required", "Sign in as a default-tenant admin or agent account.", false, request_id), request_id, false, date, close)
                 return
             }
             if replay_dead_letter_job(mut h.db, jid) {
@@ -1036,8 +1055,8 @@ fn dispatch_request(
         }
     }
     if path == "/api/v1/webhooks" {
-        if !privileged || !has_scope(auth, "admin") {
-            write_json_response(mut tx, 403u16, error_envelope("forbidden", "admin or agent role with admin scope required", "Sign in as an admin or agent account.", false, request_id), request_id, false, date, close)
+        if !privileged || auth.tenant_id != "default" || !has_scope(auth, "admin") {
+            write_json_response(mut tx, 403u16, error_envelope("forbidden", "default-tenant admin or agent role with admin scope required", "Sign in as a default-tenant admin or agent account.", false, request_id), request_id, false, date, close)
             return
         }
         if m is .Get {
@@ -1069,8 +1088,8 @@ fn dispatch_request(
     }
     if path == "/api/v1/approvals" {
         if m is .Get {
-            if !privileged || !has_scope(auth, "admin") {
-                write_json_response(mut tx, 403u16, error_envelope("forbidden", "admin or agent role with admin scope required", "Sign in as an admin or agent account.", false, request_id), request_id, false, date, close)
+            if !privileged || auth.tenant_id != "default" || !has_scope(auth, "admin") {
+                write_json_response(mut tx, 403u16, error_envelope("forbidden", "default-tenant admin or agent role with admin scope required", "Sign in as a default-tenant admin or agent account.", false, request_id), request_id, false, date, close)
                 return
             }
             let lim = match parse_audit_limit(query) {
@@ -1116,8 +1135,8 @@ fn dispatch_request(
     }
     if m is .Post {
         if parse_admin_action_id(path, "/api/v1/approvals/", "/approve") is .Some(aid) {
-            if auth.role != "admin" || !has_scope(auth, "admin") {
-                write_json_response(mut tx, 403u16, error_envelope("forbidden", "admin role and admin scope required", "Sign in as an admin account.", false, request_id), request_id, false, date, close)
+            if auth.role != "admin" || auth.tenant_id != "default" || !has_scope(auth, "admin") {
+                write_json_response(mut tx, 403u16, error_envelope("forbidden", "default-tenant admin role and admin scope required", "Sign in as a default-tenant admin account.", false, request_id), request_id, false, date, close)
                 return
             }
             if approve_action(mut h.db, aid) {
@@ -1130,8 +1149,8 @@ fn dispatch_request(
         }
     }
     if m is .Get && path == "/api/v1/jobs" {
-        if !privileged || !has_scope(auth, "admin") {
-            write_json_response(mut tx, 403u16, error_envelope("forbidden", "admin or agent role with admin scope required", "Sign in as an admin or agent account.", false, request_id), request_id, false, date, close)
+        if !privileged || auth.tenant_id != "default" || !has_scope(auth, "admin") {
+            write_json_response(mut tx, 403u16, error_envelope("forbidden", "default-tenant admin or agent role with admin scope required", "Sign in as a default-tenant admin or agent account.", false, request_id), request_id, false, date, close)
             return
         }
         let lim = match parse_audit_limit(query) {
@@ -1146,8 +1165,12 @@ fn dispatch_request(
         return
     }
     if m is .Post && path == "/api/v1/jobs" {
-        if !privileged || !has_scope(auth, "admin") {
-            write_json_response(mut tx, 403u16, error_envelope("forbidden", "admin or agent role with admin scope required", "Sign in as an admin or agent account.", false, request_id), request_id, false, date, close)
+        if !privileged || auth.tenant_id != "default" || !has_scope(auth, "admin") {
+            write_json_response(mut tx, 403u16, error_envelope("forbidden", "default-tenant admin or agent role with admin scope required", "Sign in as a default-tenant admin or agent account.", false, request_id), request_id, false, date, close)
+            return
+        }
+        if !media_type_is(rx, head, "application/json") {
+            write_json_response(mut tx, 415u16, error_envelope("unsupported_media_type", "Content-Type must be application/json", "Send 'Content-Type: application/json'.", false, request_id), request_id, false, date, close)
             return
         }
         let r = enqueue_job(mut h.db, body_str, request_id)
@@ -1156,8 +1179,8 @@ fn dispatch_request(
         return
     }
     if m is .Post && path == "/api/v1/jobs/run" {
-        if !privileged || !has_scope(auth, "admin") {
-            write_json_response(mut tx, 403u16, error_envelope("forbidden", "admin or agent role with admin scope required", "Sign in as an admin or agent account.", false, request_id), request_id, false, date, close)
+        if !privileged || auth.tenant_id != "default" || !has_scope(auth, "admin") {
+            write_json_response(mut tx, 403u16, error_envelope("forbidden", "default-tenant admin or agent role with admin scope required", "Sign in as a default-tenant admin or agent account.", false, request_id), request_id, false, date, close)
             return
         }
         let sum = run_due_jobs(mut h.db, h.cfg.idempotency_ttl_s, true)
@@ -1166,8 +1189,8 @@ fn dispatch_request(
         return
     }
     if m is .Post && (path == "/api/v1/crypto/seal" || path == "/api/v1/crypto/open") {
-        if !privileged || !has_scope(auth, "admin") {
-            write_json_response(mut tx, 403u16, error_envelope("forbidden", "admin or agent role with admin scope required", "Sign in as an admin or agent account.", false, request_id), request_id, false, date, close)
+        if !privileged || auth.tenant_id != "default" || !has_scope(auth, "admin") {
+            write_json_response(mut tx, 403u16, error_envelope("forbidden", "default-tenant admin or agent role with admin scope required", "Sign in as a default-tenant admin or agent account.", false, request_id), request_id, false, date, close)
             return
         }
         if !media_type_is(rx, head, "application/json") {
@@ -1392,6 +1415,10 @@ fn dispatch_request(
     if m is .Post && path == "/mcp" {
         if !(has_scope(auth, "mcp") || has_scope(auth, "read") || has_scope(auth, "write") || has_scope(auth, "delete") || has_scope(auth, "admin")) {
             write_json_response(mut tx, 403u16, error_envelope("forbidden", "mcp scope required", "Use a key with mcp or tool scope.", false, request_id), request_id, false, date, close)
+            return
+        }
+        if !media_type_is(rx, head, "application/json") {
+            write_json_response(mut tx, 415u16, error_envelope("unsupported_media_type", "Content-Type must be application/json", "Send 'Content-Type: application/json'.", false, request_id), request_id, false, date, close)
             return
         }
         let (rpc_opt, mutated) = handle_mcp_jsonrpc_scoped(mut h.db, body_str, auth.actor, auth.role, auth.scopes, auth.tenant_id, h.cfg.idempotency_ttl_s, request_id)

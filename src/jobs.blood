@@ -297,8 +297,20 @@ pub fn deliver_outbox_event(mut db: bsqlite.Database, id: i64) -> Result<str, st
     .Ok("delivered")
 }
 
+fn sanitize_err_msg(raw: str) -> str {
+    let b: [u8] = raw
+    let lim = if b.len() > 512u64 { 512u64 } else { b.len() }
+    let out = std.bytes.Bytes.with_capacity(lim)
+    for i: u64 in 0..lim {
+        let c = b[i]
+        if c < 32u8 || c == 127u8 { out.push_byte(' ') } else { out.push_byte(c) }
+    }
+    out.to_str() ?? "error"
+}
+
 pub fn fail_outbox_attempt(mut db: bsqlite.Database, id: i64, err_msg: str) -> str needs { std.sys.Fs, std.sys.Clock } {
     let now = unix_now_s()
+    let safe_err = sanitize_err_msg(err_msg)
     let rs = db.query_params(
         "SELECT attempts, max_attempts FROM transfusion_outbox WHERE id = ? AND status IN ('pending', 'delivering') LIMIT 1",
         [.Int(id)],
@@ -311,7 +323,7 @@ pub fn fail_outbox_attempt(mut db: bsqlite.Database, id: i64, err_msg: str) -> s
     let backoff: i64 = 15i64 * (1i64 << shift)
     let _ = try db.exec_params(
         "UPDATE transfusion_outbox SET status = ?, next_run_at = ?, last_error = ?, updated_at = ? WHERE id = ? AND status IN ('pending', 'delivering')",
-        [.Text(std.bytes.of_str(next_st)), .Int(now + backoff), .Text(std.bytes.of_str(err_msg)), .Int(now), .Int(id)],
+        [.Text(std.bytes.of_str(next_st)), .Int(now + backoff), .Text(std.bytes.of_str(safe_err)), .Int(now), .Int(id)],
     )
     next_st
 }
@@ -705,4 +717,132 @@ pub fn run_due_jobs(mut db: bsqlite.Database, idempotency_ttl_s: i64, force: boo
 
 pub fn job_summary_json(s: JobRunSummary) -> str {
     "{\"executed\":${s.executed},\"succeeded\":${s.succeeded},\"failed\":${s.failed},\"pruned_idempotency\":${s.pruned_idempotency},\"pruned_sessions\":${s.pruned_sessions}}"
+}
+
+pub fn webhook_event_matches(subscribed: str, event_type: str) -> bool {
+    let parts = subscribed.split(",")
+    for i: u64 in 0..parts.len() {
+        let p = parts[i].trim()
+        if p == "*" || p == event_type { return true }
+    }
+    false
+}
+
+pub struct WebhookDispatchSummary {
+    pub attempted: u64
+    pub delivered: u64
+    pub failed: u64
+    pub skipped: u64
+}
+
+/// Delivers pending due outbox events to matching active HTTPS webhooks using
+/// `http.ClientFetchConfig.default()` (TLS only, private IPs blocked) and HMAC-SHA256 signing.
+pub fn dispatch_outbox_webhooks(
+    mut db: bsqlite.Database,
+    cfg: TransfusionConfig,
+    limit: u64,
+) -> WebhookDispatchSummary needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
+    let summary = WebhookDispatchSummary { attempted: 0u64, delivered: 0u64, failed: 0u64, skipped: 0u64 }
+    let capped: i64 = if limit == 0u64 { 20i64 } else if limit > 100u64 { 100i64 } else { limit.to_i64() }
+    let now = unix_now_s()
+    let hooks = db.query("SELECT id, url, events FROM transfusion_webhooks WHERE active = 1 ORDER BY id ASC LIMIT 50") catch { _ => return summary }
+    if hooks.is_empty() { return summary }
+    let evs = db.query_params(
+        "SELECT id, event_type, resource, target_id, tenant_id, payload FROM transfusion_outbox WHERE status = 'pending' AND next_run_at <= ? ORDER BY id ASC LIMIT ?",
+        [.Int(now), .Int(capped)],
+    ) catch { _ => return summary }
+    provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
+        for i: u64 in 0..evs.len() {
+            let .Some(ev) = evs.get(i) else { continue }
+            let oid = cell_i64(ev, 0u64)
+            let etype = cell_str(ev, 1u64)
+            let res_name = cell_str(ev, 2u64)
+            let tid = cell_str(ev, 3u64)
+            let tenant = cell_str(ev, 4u64)
+            let payload_raw = cell_str(ev, 5u64)
+            let matched = false
+            for j: u64 in 0..hooks.len() {
+                if rs_ev_matches(hooks, j, etype) { matched = true; break }
+            }
+            if !matched {
+                summary.skipped += 1u64
+                continue
+            }
+            let claimed = try {
+                db.transaction_immediate() { tx =>
+                    let ch = tx.exec_params(
+                        "UPDATE transfusion_outbox SET status = 'delivering', attempts = attempts + 1, updated_at = ? WHERE id = ? AND status = 'pending'",
+                        [.Int(now), .Int(oid)],
+                    )?
+                    ch > 0i64
+                }?
+            } catch {
+                _ => false,
+            }
+            if !claimed { continue }
+            summary.attempted += 1u64
+            let all_ok = true
+            let last_err = ""
+            for j: u64 in 0..hooks.len() {
+                let .Some(wh) = hooks.get(j) else { continue }
+                let wh_id = cell_i64(wh, 0u64)
+                let url = cell_str(wh, 1u64)
+                let sub = cell_str(wh, 2u64)
+                if !webhook_event_matches(sub, etype) { continue }
+                if !is_safe_webhook_url(url) {
+                    all_ok = false
+                    last_err = "blocked unsafe webhook url"
+                    continue
+                }
+                let body = "{\"id\":${oid},\"event_type\":${json_quote(etype)},\"resource\":${json_quote(res_name)},\"target_id\":${json_quote(tid)},\"tenant_id\":${json_quote(tenant)},\"payload\":${json_quote(payload_raw)}}"
+                let sig = match webhook_delivery_request_sig(mut db, cfg, wh_id, now, body) {
+                    .Ok(s) => move s,
+                    .Err(e) => { all_ok = false; last_err = move e; continue },
+                }
+                let timeout = http.ClientTimeout { connect_ms: 5000u64, headers_ms: 8000u64, total_ms: 10000u64, idle_ms: 5000u64 }
+                let req_res = try {
+                    http.ClientRequest.post(url)
+                        .with_header("X-Transfusion-Event", etype.clone())?
+                        .with_header("X-Transfusion-Signature", sig)?
+                        .with_json_body(body)
+                        .with_timeout(timeout)
+                        .with_max_response_bytes(4096u64)
+                }
+                let req = match req_res {
+                    .Ok(r) => move r,
+                    .Err(_) => { all_ok = false; last_err = "invalid webhook request headers"; continue },
+                }
+                let resp = http.Client.execute(req) catch {
+                    err => { all_ok = false; last_err = err.describe(); continue },
+                }
+                if resp.status < 200u16 || resp.status >= 300u16 {
+                    all_ok = false
+                    last_err = "webhook HTTP ${resp.status}"
+                }
+            }
+            if all_ok {
+                let _ = try db.exec_params(
+                    "UPDATE transfusion_outbox SET status = 'delivered', last_error = '', updated_at = ? WHERE id = ? AND status = 'delivering'",
+                    [.Int(now), .Int(oid)],
+                )
+                summary.delivered += 1u64
+            } else {
+                let _ = fail_outbox_attempt(mut db, oid, last_err)
+                summary.failed += 1u64
+            }
+        }
+    }
+    summary
+}
+
+fn rs_ev_matches(hooks: view bsqlite.RowSet, idx: u64, etype: str) -> bool {
+    if hooks.get(idx) is .Some(wh) {
+        webhook_event_matches(cell_str(wh, 2u64), etype)
+    } else {
+        false
+    }
+}
+
+pub fn webhook_dispatch_summary_json(s: WebhookDispatchSummary) -> str {
+    "{\"attempted\":${s.attempted},\"delivered\":${s.delivered},\"failed\":${s.failed},\"skipped\":${s.skipped}}"
 }

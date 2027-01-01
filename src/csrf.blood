@@ -106,11 +106,13 @@ fn authority_of_url(u: str) -> Option<str> {
     .Some(rest[0..end].clone())
 }
 
-/// Checks Origin/Referer host matches Host header; fails closed when Host is missing.
+/// Checks Origin/Referer host matches Host header; fails closed when Host is missing or malformed.
 pub fn same_origin_ok(host_hdr: Option<str>, origin_hdr: Option<str>, referer_hdr: Option<str>) -> bool {
     let .Some(host) = host_hdr else { return false }
     let h = std.text.ascii_lower_str(host.trim())
-    if h.is_empty() { return false }
+    if h.is_empty() || has_ctl_chars(h) || h.contains("@") || h.contains("/") || h.contains("\\") || h.contains(" ") || h.contains("\t") {
+        return false
+    }
     if origin_hdr is .Some(orig) {
         let .Some(auth) = authority_of_url(orig) else { return false }
         if auth != h { return false }
