@@ -47,3 +47,169 @@ test "validate_json, coercion, email/slug/url/uuid/enum, and JSON Schema export"
     assert !is_valid_email("x\"><script>@a/b.c")
     assert !is_valid_http_url("https://?x=1") && !is_valid_http_url("https://a\\b")
 }
+
+test "float, int exclusive/multiple_of, and string affixes" {
+    let s = Schema {
+        title: "Order",
+        fields: [
+            FieldRule { name: "code", kind: .Str, required: true, min_len: 4u64, max_len: 16u64, prefix: "ORD-", suffix: "-OK", contains_str: "1", trim: true },
+            FieldRule { name: "qty", kind: .Int, required: true, min_i64: 0i64, max_i64: 100i64, exclusive_min: true, exclusive_max: true, multiple_of: 5i64 },
+            FieldRule { name: "price", kind: .Float, required: true, min_f64: 0.0, max_f64: 1000.0, exclusive_min: true },
+            FieldRule { name: "tax", kind: .Float, required: false, has_default: true, default_f64: 0.15, min_f64: 0.0, max_f64: 1.0 },
+        ],
+    }
+    let ok = validate_json(s, "{\"code\":\"  ORD-12-OK  \",\"qty\":10,\"price\":19.5}")
+    assert ok.ok()
+    assert (ok.get_str("code") ?? "") == "ORD-12-OK"
+    assert (ok.get_i64("qty") ?? 0i64) == 10i64
+    assert (ok.get_f64("price") ?? 0.0) == 19.5
+    assert (ok.get_f64("tax") ?? 0.0) == 0.15
+
+    let bad = validate_json(s, "{\"code\":\"BAD-9-NO\",\"qty\":7,\"price\":0.0}")
+    assert !bad.ok() && bad.issues.len() == 3u64
+    let ej = errors_json(bad.issues.view_of())
+    assert ej.contains("prefix_mismatch") && ej.contains("multiple_of") && ej.contains("min_value")
+
+    let bad_bounds = validate_json(s, "{\"code\":\"ORD-1-NO\",\"qty\":100,\"price\":\"NaN\"}")
+    assert !bad_bounds.ok() && bad_bounds.issues.len() == 3u64
+    let bej = errors_json(bad_bounds.issues.view_of())
+    assert bej.contains("suffix_mismatch") && bej.contains("max_value") && bej.contains("invalid_type")
+
+    let bad_sub = validate_json(s, "{\"code\":\"ORD-2-OK\",\"qty\":0,\"price\":1.0}")
+    assert !bad_sub.ok() && bad_sub.issues.len() == 2u64
+    let sej = errors_json(bad_sub.issues.view_of())
+    assert sej.contains("missing_substring") && sej.contains("min_value")
+
+    let js = to_json_schema(s)
+    assert js.contains("\"$$schema\":\"https://json-schema.org/draft/2020-12/schema\"")
+    assert js.contains("\"type\":\"number\"")
+    assert js.contains("\"exclusiveMinimum\":0")
+    assert js.contains("\"exclusiveMaximum\":100")
+    assert js.contains("\"multipleOf\":5")
+    assert js.contains("\"default\":0.15")
+}
+
+test "lists, strict coercion, alias, and model_dump_json" {
+    let base = Schema {
+        title: "Profile",
+        fields: [
+            FieldRule.with_alias(FieldRule.int_field("user_id", true, 1i64, 999i64), "userId"),
+            FieldRule.str_list_field("tags", true, 1u64, 3u64, true),
+            FieldRule.int_list_field("scores", false, 0u64, 3u64, true),
+            FieldRule.float_field("ratio", false, 0.0, 1.0),
+            FieldRule.bool_field("verified", false, false),
+        ],
+        forbid_extra: true,
+        strict: false,
+    }
+    let lax = validate_json(base, "{\"userId\":\"42\",\"tags\":[\"blood\",\"orm\"],\"scores\":[1,2],\"ratio\":\"0.5\",\"verified\":\"true\"}")
+    assert lax.ok()
+    assert (lax.get_i64("user_id") ?? 0i64) == 42i64
+    assert (lax.get_f64("ratio") ?? 0.0) == 0.5
+    assert (lax.get_bool("verified") ?? false)
+    assert (lax.get_str_list("tags") ?? Vec.new<str>()).len() == 2u64
+    assert (lax.get_int_list("scores") ?? Vec.new<i64>()).len() == 2u64
+
+    let dumped_alias = model_dump_json(base, lax, true, true)
+    assert dumped_alias.contains("\"userId\":42") && dumped_alias.contains("\"tags\":[\"blood\",\"orm\"]") && dumped_alias.contains("\"scores\":[1,2]")
+    let dumped_all = model_dump_json(base, lax, false, false)
+    assert dumped_all.contains("\"user_id\":42")
+
+    let opt_only = validate_json(base, "{\"userId\":7,\"tags\":[\"solo\"]}")
+    assert opt_only.ok()
+    assert !model_dump_json(base, opt_only, true, false).contains("\"scores\"")
+    assert model_dump_json(base, opt_only, false, false).contains("\"scores\":null")
+
+    let dup_json = validate_json(base, "{\"userId\":1,\"tags\":[\"a\",\"a\"],\"scores\":[5,5]}")
+    assert !dup_json.ok() && dup_json.issues.len() == 2u64
+    assert errors_json(dup_json.issues.view_of()).contains("duplicate_item")
+
+    let fm = Map.new<str, str>()
+    fm.insert("userId", "10")
+    fm.insert("tags", "a, b")
+    fm.insert("scores", "3,4")
+    let fv = validate_form(base, fm)
+    assert fv.ok() && (fv.get_i64("user_id") ?? 0i64) == 10i64
+
+    let fm_dup = Map.new<str, str>()
+    fm_dup.insert("userId", "10")
+    fm_dup.insert("tags", "x, x")
+    fm_dup.insert("scores", "9,9")
+    let fvd = validate_form(base, fm_dup)
+    assert !fvd.ok() && fvd.issues.len() == 2u64
+
+    let strict_schema = Schema {
+        title: "StrictProfile",
+        fields: [
+            FieldRule.int_field("user_id", true, 1i64, 999i64),
+            FieldRule.float_field("ratio", true, 0.0, 1.0),
+            FieldRule.bool_field("verified", true, false),
+        ],
+        strict: true,
+    }
+    let strict_bad = validate_json(strict_schema, "{\"user_id\":\"42\",\"ratio\":\"0.5\",\"verified\":\"true\"}")
+    assert !strict_bad.ok() && strict_bad.issues.len() == 3u64
+
+    let js = to_json_schema(base)
+    assert js.contains("\"type\":\"array\"")
+    assert js.contains("\"minItems\":1")
+    assert js.contains("\"maxItems\":3")
+    assert js.contains("\"uniqueItems\":true")
+}
+
+test "nested objects, arrays, cross-field rules, and errors_detail_json" {
+    let addr_schema = Schema {
+        title: "Address",
+        fields: [
+            FieldRule.str_field("city", true, 2u64, 64u64),
+            FieldRule.str_list_field("lines", false, 1u64, 2u64, false),
+        ],
+        forbid_extra: true,
+    }
+    let user_schema = Schema {
+        title: "User",
+        fields: [
+            FieldRule.str_field("password", true, 6u64, 64u64),
+            FieldRule.str_field("confirm", true, 6u64, 64u64),
+            FieldRule.str_field("company", false, 1u64, 64u64),
+            FieldRule.str_field("tax_id", false, 1u64, 32u64),
+            FieldRule.str_field("token", false, 1u64, 32u64),
+            FieldRule.str_field("api_key", false, 1u64, 32u64),
+            FieldRule.int_field("min_age", false, 0i64, 150i64),
+            FieldRule.int_field("max_age", false, 0i64, 150i64),
+        ],
+    }
+    let raw = "{\"password\":\"secret1\",\"confirm\":\"secret2\",\"company\":\"Acme\",\"token\":\"t1\",\"api_key\":\"k1\",\"min_age\":40,\"max_age\":20,\"address\":{\"city\":\"Tunis\",\"lines\":[\"Av 1\"]}}"
+    let data = validate_json(user_schema, raw)
+    validate_nested_json(mut data, raw, "address", addr_schema, true)
+    assert (data.get_str("address.city") ?? "") == "Tunis"
+    assert (data.get_str_list("address.lines") ?? Vec.new<str>()).len() == 1u64
+
+    let rules = [
+        CrossRule.Equal("password", "confirm"),
+        CrossRule.RequireIfPresent("company", "tax_id"),
+        CrossRule.MutuallyExclusive("token", "api_key"),
+        CrossRule.IntGte("max_age", "min_age"),
+    ]
+    apply_cross_rules(mut data, rules)
+    assert !data.ok() && data.issues.len() == 4u64
+    let cej = errors_json(data.issues.view_of())
+    assert cej.contains("mismatch") && cej.contains("required_with") && cej.contains("mutually_exclusive") && cej.contains("cross_range")
+
+    let bad_nested_raw = "{\"password\":\"secret1\",\"confirm\":\"secret1\",\"address\":{\"city\":\"x\"}}"
+    let nd = validate_json(user_schema, bad_nested_raw)
+    validate_nested_json(mut nd, bad_nested_raw, "address", addr_schema, true)
+    assert !nd.ok() && nd.issues.len() == 1u64 && nd.issues[0].field == "address.city"
+    let detail = errors_detail_json(nd.issues.view_of())
+    assert detail.contains("{\"detail\":[{\"loc\":[\"address\",\"city\"],\"type\":\"min_length\"")
+
+    let item_schema = Schema {
+        title: "Item",
+        fields: [FieldRule.int_field("id", true, 1i64, 999i64)],
+    }
+    let (rows, arr_issues) = validate_json_array(item_schema, "[{\"id\":1},{\"id\":0}]", 5u64)
+    assert rows.len() == 2u64 && arr_issues.len() == 1u64
+    assert arr_issues[0].field == "[1].id"
+    let (_, too_many) = validate_json_array(item_schema, "[{\"id\":1},{\"id\":2}]", 1u64)
+    assert too_many.len() == 1u64 && too_many[0].code == "invalid_array"
+}
