@@ -5,7 +5,7 @@
 <h1 align="center">Transfusion</h1>
 
 <p align="center">
-  Six backend libraries and a Django-style single-binary framework written in <a href="https://github.com/anomalyco/blood">Blood</a>.
+  Seven backend libraries and a Django-style single-binary framework written in <a href="https://github.com/anomalyco/blood">Blood</a>.
 </p>
 
 <p align="center">
@@ -14,7 +14,7 @@
   <img src="https://img.shields.io/badge/status-pre--alpha%20%7C%20not%20for%20production-dc2626.svg" alt="Status: pre-alpha, not for production" />
   <a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/blood-v0.0.28-7f1d1d.svg" alt="Blood v0.0.28" /></a>
   <a href="https://github.com/medlabib/bloodanything"><img src="https://img.shields.io/badge/ported%20with-bloodanything%20(8.00x)-b91c1c.svg" alt="Ported with bloodanything (8.00x)" /></a>
-  <img src="https://img.shields.io/badge/libs-6%20standalone-6b1414.svg" alt="6 standalone libraries" />
+  <img src="https://img.shields.io/badge/libs-7%20standalone-6b1414.svg" alt="7 standalone libraries" />
   <img src="https://img.shields.io/badge/MCP-JSON--RPC%202.0-450a0a.svg" alt="MCP JSON-RPC 2.0" />
   <a href="https://medlabib.github.io/transfusion/docs/"><img src="https://img.shields.io/badge/docs-live-181715.svg" alt="Live documentation" /></a>
 </p>
@@ -54,6 +54,7 @@ Each package in [`workspace.blood`](workspace.blood) builds and tests on its own
 | [`libs/transfusion_security`](libs/transfusion_security) | `Random`, `Clock` | JWT (`HS256` and `EdDSA`, rejects `alg:none`, strict claim parsing, overflow-safe `exp`/`nbf`/`iat`), [RFC 4226](https://datatracker.ietf.org/doc/html/rfc4226)/[RFC 6238](https://datatracker.ietf.org/doc/html/rfc6238) HOTP and TOTP, percent-encoded `otpauth://` URIs, hashed API keys, 80-bit recovery codes, Stripe-style multi-`v1` webhook verification, CORS policy checks, safe relative redirects, HSTS header helper, and secret redaction. |
 | [`libs/transfusion_redis`](libs/transfusion_redis) | `Net`, `Clock`, `Fs` | Streaming RESP2 codec (`parse_resp`, CRLF sanitization, 4096-node cap), embedded store (strings, hashes, lists, sets, sorted sets, lazy TTL, `EX`/`PX`/`NX`/`XX`, `WRONGTYPE`, safe `i64` arithmetic, glob `KEYS`, opt-in AOF export/replay), and non-blocking `std.sys.Poll` TCP server with constant-time `AUTH`, 3-strike/20-per-10s throttling, listener disarm/re-arm, `EINTR` retries, and per-command flushing. |
 | [`libs/transfusion_obs`](libs/transfusion_obs) | `Clock`, `Stdio` | JSON logger with secret redaction and case-insensitive reserved-key suppression, strict W3C `parse_traceparent` and `format_log_with_trace`, mutex-free Prometheus registry (`http_requests_total`, `http_responses_total` for `2xx`/`3xx`/`4xx`/`5xx`, `rate_limited_total`, `cache_lookups_total`, `active_connections`, latency histogram) with label escaping, and overflow-safe pagination envelopes. |
+| [`libs/transfusion_orm`](libs/transfusion_orm) | none | Dialect-aware (`Sqlite` `?` and `Postgres` `$N`) Django-style ORM: `Model`/`Field`/`Relation` DDL, `diff_models` migration planner, safe identifier checks, fluent `Query` (joins, `GROUP BY`, `HAVING`, aggregates, `IN`, `BETWEEN`, `OR`, `NOT`, escaped `LIKE`, `for_tenant`), `INSERT`/`UPSERT`/batch insert, un-scoped mutation guards, and batched `IN (...)` relation loader. |
 | [`libs/transfusion_graphql`](libs/transfusion_graphql) | none | Bounded GraphQL parser, scalars/lists/enums/input objects, fragments, abstract types, lazy introspection, opt-in mutations and single-root subscriptions, persisted SHA-256 operations, `check_permissions_with_all_roots`, and JSON projection. See [GraphQL](docs/graphql.md). |
 
 ## What the framework includes

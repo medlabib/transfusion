@@ -4,7 +4,7 @@
 
 > Pre-alpha: Transfusion is not for production use.
 
-Transfusion is a Blood workspace ([`workspace.blood`](../workspace.blood): `members = [".", "libs/*"]`) with six backend libraries and the `transfusion` server binary. Runtime state is linearly owned by `TransfusionApp` (`db`, `cfg`, `seq`, `limiter`, `query_cache`, `metrics`, `last_tick_ns`) with no global mutable singletons and no mutexes.
+Transfusion is a Blood workspace ([`workspace.blood`](../workspace.blood): `members = [".", "libs/*"]`) with seven backend libraries and the `transfusion` server binary. Runtime state is linearly owned by `TransfusionApp` (`db`, `cfg`, `seq`, `limiter`, `query_cache`, `metrics`, `last_tick_ns`) with no global mutable singletons and no mutexes.
 
 ```mermaid
 flowchart LR
@@ -16,13 +16,13 @@ flowchart LR
     W --> L3["transfusion_security"]
     R --> L4["transfusion_obs"]
     H --> L5["transfusion_redis"]
-    R --> A["admin_ui.blood (escaped HTML)"]
-    R --> M["mcp_rpc.blood (16 JSON-RPC tools)"]
+    R --> A["admin_ui.blood (blood-themed HTML)"]
+    R --> M["mcp_rpc.blood (28 JSON-RPC tools)"]
     R --> G["graphql_api.blood (queries + mutations)"]
     G --> L6["transfusion_graphql"]
     G --> P["projects.blood / models.blood / jobs.blood"]
     R --> P
-    P --> O["orm.blood + query_parser.blood + db.blood (bsqlite v6)"]
+    P --> O["orm.blood + transfusion_orm + query_parser.blood + db.blood (bsqlite v6)"]
 ```
 
 ## Workspace layout
@@ -37,16 +37,17 @@ flowchart LR
 | [`transfusion_redis`](../libs/transfusion_redis) | [`resp.blood`](../libs/transfusion_redis/src/resp.blood), [`store.blood`](../libs/transfusion_redis/src/store.blood), [`server.blood`](../libs/transfusion_redis/src/server.blood), [`redis_tests.blood`](../libs/transfusion_redis/src/redis_tests.blood) | Streaming RESP2 parser (`parse_resp`) with depth (`8`), array (`1024`), bulk (`1 MiB`), and total node (`4096`) caps plus CRLF sanitization on encode. Store enforces `WRONGTYPE`, safe `i64` arithmetic on `EXPIRE`/`SET EX`/`PX`/`INCR*`, caps, single-allocation `LPUSH`, and `MSET` pre-check. `serve_redis_with_aof` runs on `std.sys.Poll` with constant-time `AUTH`, 3-strike per-connection disconnect and 20/10s global throttling, startup AOF replay and snapshot rewrite (`Fs.write`), listener disarm/re-arm at 64 conns, `EINTR` retries, 15s command deadline, and per-command flushing. |
 | [`transfusion_obs`](../libs/transfusion_obs) | [`obs.blood`](../libs/transfusion_obs/src/obs.blood), [`obs_tests.blood`](../libs/transfusion_obs/src/obs_tests.blood) | Redacted JSON log formatter (case-insensitive/trimmed reserved-key suppression), strict W3C `parse_traceparent` and `format_log_with_trace`, mutex-free Prometheus registry (`2xx`/`3xx`/`4xx`/`5xx`, `# HELP`/`# TYPE`, label escaping), and overflow-safe pagination envelope. |
 | [`transfusion_graphql`](../libs/transfusion_graphql) | [`graphql.blood`](../libs/transfusion_graphql/src/graphql.blood), [`graphql_tests.blood`](../libs/transfusion_graphql/src/graphql_tests.blood) | Capability-free bounded query parser, scalars/lists/enums/input objects, fragments, abstract types, lazy introspection, opt-in mutations and single-root subscriptions, persisted SHA-256 operations, `check_permissions_with_all_roots`, SDL emission, and JSON projection. |
+| [`transfusion_orm`](../libs/transfusion_orm) | [`orm.blood`](../libs/transfusion_orm/src/orm.blood), [`orm_tests.blood`](../libs/transfusion_orm/src/orm_tests.blood) | Zero capabilities, zero deps. Dialect-aware (`Sqlite` / `Postgres`) ORM: DDL generation with composite `UNIQUE`, `FK`, `CHECK`, `diff_models` migration planner, identifier/value validation, fluent `Query` (joins, `GROUP BY`, `HAVING`, aggregates, `IN`, `BETWEEN`, `OR`, `NOT`, escaped `LIKE`, `for_tenant`), `INSERT`/`UPSERT`/batch insert, un-scoped `UPDATE`/`DELETE` safety rails, and batched `IN (...)` relation loader. |
 
 ### Framework core
 
 | File | Responsibility |
 | --- | --- |
-| [`src/main.blood`](../src/main.blood) | CLI (`serve`, `dev`, `redis-serve`, `probe`, `new`, `scaffold model`, `config check`, `migrate`, `check`, `fixtures load`, `createsuperuser`, `jobs list\|run`, `webhooks dispatch`, `routes`, `schema graphql\|openapi\|json\|agent\|asyncapi\|proto`, `sdk ts`, `mcp --stdio`, `doctor`), config warnings, TLS error reporting, and UTF-8 stdio loop (1 MiB cap). |
+| [`src/main.blood`](../src/main.blood) | CLI (`serve`, `dev`, `redis-serve`, `probe`, `startproject`, `startapp`, `apps list`, `makemigrations`, `showmigrations`, `new`, `scaffold model`, `config check`, `migrate`, `check --deploy`, `dumpdata`, `loaddata`, `fixtures load`, `createsuperuser`, `changepassword`, `jobs list\|run`, `webhooks dispatch`, `routes \| showurls`, `schema graphql\|openapi\|json\|agent\|asyncapi\|proto`, `sdk ts`, `mcp --stdio`, `manage`, `doctor`), config warnings, TLS error reporting, and UTF-8 stdio loop (1 MiB cap). |
 | [`src/dx.blood`](../src/dx.blood), [`src/dx_tests.blood`](../src/dx_tests.blood) | Starter app scaffolding, model/SQL/test codegen, bounded JSON fixture loading (symlink-safe, 64 KiB cap), offline TypeScript client export, and bounded directory-snapshot `dev` checks. |
 | [`src/config.blood`](../src/config.blood) | Single-read `transfusion.toml` validation (BOM, `\r\n`, multiline arrays, unknown keys), `.env`, and `TRANSFUSION_*` env vars. Rejects invalid ports, booleans, control characters (including on secrets), bad hex keys, and short `JWT_SECRET`. `TransfusionConfig` omits `Show`. |
 | [`src/transfusion_wire.blood`](../src/transfusion_wire.blood) | Integration glue: aligned `Project`/`Item`/`Login` schemas (`trim: false` on password), HKDF subkey (`transfusion.api.crypto.v1`) for `/api/v1/crypto/*`, HS256 JWT issuance (random 16-byte `jti`) and checks against `transfusion_revoked_jtis` and live `transfusion_users`, and CORS headers. |
-| [`src/orm.blood`](../src/orm.blood) | `ModelDef` DDL generator and parameterized `QuerySet` with escaped `LIKE` patterns. |
+| [`src/orm.blood`](../src/orm.blood) | `ModelDef` DDL generator, parameterized `QuerySet` with escaped `LIKE` patterns, and `bsqlite` execution bridge (`orm_params_to_sqlite`, `exec_orm_stmt`, `query_orm_stmt`) for `transfusion_orm.Statement`. |
 | [`src/db.blood`](../src/db.blood) | `bsqlite` open (WAL, `foreign_keys=ON`, random `SipKey`), transactional `v1..v6` migrations (`v6` per-tenant `UNIQUE(tenant_id, slug)` on `projects` with `_item_proj_map` FK preservation), clean `v6 <-> v5` and `v3 -> v2` `rollback_migration`, audit log, idempotency store, session/JTI pruning, tenant-bound `transfusion_outbox`, and single-use `transfusion_approvals`. |
 | [`src/db_drivers.blood`](../src/db_drivers.blood) | URL scheme detection, `redact_url_credentials`, and live-verified `probe_postgres` / `probe_redis` helpers (tested against Render Postgres 16 and Key Value over TLS). |
 | [`src/users.blood`](../src/users.blood) | Argon2id hashing (`19456 KiB` OWASP minimum, 2 iters, 1 lane, 1024-byte cap), dummy hash verification, transactional `set_user_active` and `change_user_password`, `list_users_json` (no hashes), and SHA-256-hashed sessions joined against live `transfusion_users`. |

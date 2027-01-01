@@ -314,6 +314,31 @@ pub fn QuerySet.delete_all(qs: QuerySet, mut db: bsqlite.Database) -> i64 needs 
     db.exec_params(plan.sql, plan.params.view_of())?
 }
 
+/// Converts dialect-independent `transfusion_orm.Param` values into `bsqlite.OwnedVal`.
+pub fn orm_params_to_sqlite(params: [transfusion_orm.Param]) -> Vec<bsqlite.OwnedVal> {
+    let out = Vec.new<bsqlite.OwnedVal>()
+    for i: u64 in 0..params.len() {
+        match params[i].clone() {
+            .Int(v) => out.push(.Int(v)),
+            .Real(v) => out.push(.Real(v)),
+            .Text(s) => out.push(.Text(std.bytes.of_str(s))),
+            .Bool(b) => out.push(.Int(if b { 1i64 } else { 0i64 })),
+            .Null => out.push(.Null),
+        }
+    }
+    out
+}
+
+pub fn exec_orm_stmt(mut db: bsqlite.Database, stmt: transfusion_orm.Statement) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let bound = orm_params_to_sqlite(stmt.params.view_of())
+    db.exec_params(stmt.sql, bound.view_of())?
+}
+
+pub fn query_orm_stmt(mut db: bsqlite.Database, stmt: transfusion_orm.Statement) -> bsqlite.RowSet needs { std.sys.Fs } fails { bsqlite.Error } {
+    let bound = orm_params_to_sqlite(stmt.params.view_of())
+    db.query_params(stmt.sql, bound.view_of())?
+}
+
 // Built-in Django-style declarative models.
 pub fn projects_model() -> ModelDef {
     ModelDef {

@@ -1,0 +1,199 @@
+/// Positive and negative unit tests for the standalone dialect-aware transfusion_orm library.
+namespace transfusion_orm
+
+fn sample_projects_model() -> Model {
+    Model {
+        table: "projects",
+        fields: [
+            Field { name: "id", kind: .Integer, primary_key: true, autoincrement: true },
+            Field { name: "name", kind: .Text, max_len: 120u64 },
+            Field { name: "slug", kind: .Text, max_len: 64u64 },
+            Field { name: "tenant_id", kind: .Text, default_sql: "'default'" },
+            Field { name: "created_at", kind: .Integer },
+        ],
+        index_sql: ["CREATE INDEX IF NOT EXISTS idx_projects_slug ON projects(slug);"],
+        unique_together: [["tenant_id", "slug"]],
+        relations: [],
+    }
+}
+
+fn sample_items_model() -> Model {
+    Model {
+        table: "items",
+        fields: [
+            Field { name: "id", kind: .Integer, primary_key: true, autoincrement: true },
+            Field { name: "title", kind: .Text, max_len: 200u64 },
+            Field { name: "status", kind: .Text, default_sql: "'open'" },
+            Field { name: "priority", kind: .Integer, default_sql: "3", check_sql: "priority >= 1 AND priority <= 5" },
+            Field { name: "project_id", kind: .Integer, nullable: true, fk_table: "projects", fk_col: "id", fk_on_delete: "SET NULL" },
+            Field { name: "meta", kind: .Json, nullable: true },
+            Field { name: "tenant_id", kind: .Text, default_sql: "'default'" },
+        ],
+        index_sql: [],
+        unique_together: [],
+        relations: [
+            Relation { name: "project", kind: .BelongsTo, target_table: "projects", local_col: "project_id", foreign_col: "id" },
+        ],
+    }
+}
+
+test "DDL generation supports SQLite and Postgres with composite unique, FK, and CHECK" {
+    let pm = sample_projects_model()
+    let .Ok(sq) = pm.create_table_sql(.Sqlite) else { assert false; return }
+    assert sq.contains("INTEGER PRIMARY KEY AUTOINCREMENT") && sq.contains("UNIQUE(tenant_id, slug)") && sq.contains("idx_projects_slug")
+
+    let .Ok(pg) = pm.create_table_sql(.Postgres) else { assert false; return }
+    assert pg.contains("BIGSERIAL PRIMARY KEY") && pg.contains("UNIQUE(tenant_id, slug)")
+
+    let im = sample_items_model()
+    let .Ok(isq) = im.create_table_sql(.Sqlite) else { assert false; return }
+    assert isq.contains("CHECK (priority >= 1 AND priority <= 5)") && isq.contains("REFERENCES projects(id) ON DELETE SET NULL")
+    let .Ok(ipg) = im.create_table_sql(.Postgres) else { assert false; return }
+    assert ipg.contains("JSONB") && ipg.contains("BIGINT")
+}
+
+test "identifier validation rejects SQL injection and bad names" {
+    assert is_safe_ident("projects")
+    assert !is_safe_ident("projects; DROP TABLE users")
+    assert !is_safe_ident("1bad")
+    assert !is_safe_ident("")
+    assert !is_safe_ident("Upper")
+
+    let bad = Model { table: "bad;table", fields: [Field { name: "id", kind: .Integer, primary_key: true }] }
+    assert bad.create_table_sql(.Sqlite) is .Err(.InvalidIdent(_))
+
+    let bad_fk = Model {
+        table: "good_tbl",
+        fields: [
+            Field { name: "id", kind: .Integer, primary_key: true },
+            Field { name: "pid", kind: .Integer, fk_table: "projects", fk_col: "id", fk_on_delete: "DROP ALL" },
+        ],
+    }
+    assert bad_fk.validate() is .Err(.InvalidValue(_))
+}
+
+test "fluent query builder supports dialect placeholders, tenant isolation, LIKE escaping, IN, BETWEEN, OR, NOT, and JOIN" {
+    let im = sample_items_model()
+    let in_vals = Vec.new<Param>()
+    in_vals.push(.Text("open"))
+    in_vals.push(.Text("in_progress"))
+    let q_res = Query.from(im)
+        .with_dialect(.Postgres)
+        .select(["id", "title", "status"])
+        .distinct()
+        .for_tenant("acme")
+        .where_in("status", move in_vals)
+        .where_contains("title", "100%_done\\")
+        .where_between("priority", .Int(1i64), .Int(4i64))
+        .where_is_not_null("project_id")
+        .or_where_cmp("status", "eq", .Text("done"))
+        .exclude_cmp("priority", "eq", .Int(5i64))
+        .left_join_relation("project", "proj")
+    let .Ok(q) = q_res else { assert false; return }
+    let .Ok(stmt) = q.order_by("priority", true).limit(20u64).offset(10u64).to_select_sql() else { assert false; return }
+    assert stmt.sql.contains("SELECT DISTINCT items.id, items.title, items.status FROM items LEFT JOIN projects AS proj ON items.project_id = proj.id")
+    assert stmt.sql.contains("$1") && stmt.sql.contains("ESCAPE '\\'") && stmt.sql.contains("BETWEEN") && stmt.sql.contains("OR items.status =") && stmt.sql.contains("NOT (items.priority =") && stmt.sql.contains("LIMIT $") && stmt.sql.contains("OFFSET $")
+    assert stmt.params.len() == 10u64
+}
+
+test "GROUP BY, HAVING, aggregates, count, and exists SQL generation" {
+    let im = sample_items_model()
+    let .Ok(agg) = Query.from(im.clone())
+        .with_dialect(.Postgres)
+        .select(["status"])
+        .for_tenant("default")
+        .group_by(["status"])
+        .having_count("gte", 2i64)
+        .to_select_sql() else { assert false; return }
+    assert agg.sql.contains("GROUP BY status HAVING COUNT(*) >= $2")
+
+    let .Ok(sum_q) = Query.from(im.clone()).to_aggregate_sql("SUM", "priority") else { assert false; return }
+    assert sum_q.sql == "SELECT SUM(priority) FROM items"
+    assert Query.from(im.clone()).to_aggregate_sql("DROP", "priority") is .Err(.UnknownOperator(_))
+
+    let .Ok(ex) = Query.from(im).where_eq("status", .Text("open")).to_exists_sql() else { assert false; return }
+    assert ex.sql == "SELECT 1 FROM items WHERE status = ? LIMIT 1"
+}
+
+test "mutations support insert, upsert, batch insert, and block unsafe un-scoped update/delete" {
+    let pm = sample_projects_model()
+    let ins_vals = [
+        Assignment { col: "name", val: .Text("Core") },
+        Assignment { col: "slug", val: .Text("core") },
+        Assignment { col: "tenant_id", val: .Text("default") },
+        Assignment { col: "created_at", val: .Int(100i64) },
+    ]
+    let .Ok(ins) = build_insert(pm.clone(), ins_vals, ["id", "slug"], .Postgres) else { assert false; return }
+    assert ins.sql == "INSERT INTO projects (name, slug, tenant_id, created_at) VALUES ($1, $2, $3, $4) RETURNING id, slug"
+    assert ins.params.len() == 4u64
+
+    let .Ok(ups) = build_upsert(pm.clone(), ins_vals, ["tenant_id", "slug"], ["name"], ["id"], .Postgres) else { assert false; return }
+    assert ups.sql.contains("ON CONFLICT (tenant_id, slug) DO UPDATE SET name = excluded.name RETURNING id")
+
+    let r1 = Vec.new<Param>()
+    r1.push(.Text("A"))
+    r1.push(.Text("a"))
+    r1.push(.Text("default"))
+    r1.push(.Int(1i64))
+    let r2 = Vec.new<Param>()
+    r2.push(.Text("B"))
+    r2.push(.Text("b"))
+    r2.push(.Text("default"))
+    r2.push(.Int(2i64))
+    let rows = Vec.new<Vec<Param>>()
+    rows.push(move r1)
+    rows.push(move r2)
+    let .Ok(bi) = build_batch_insert(pm.clone(), ["name", "slug", "tenant_id", "created_at"], rows.view_of(), ["id"], .Sqlite) else { assert false; return }
+    assert bi.sql == "INSERT INTO projects (name, slug, tenant_id, created_at) VALUES (?, ?, ?, ?), (?, ?, ?, ?) RETURNING id"
+    assert bi.params.len() == 8u64
+
+    // Reject oversized max_len, missing WHERE on UPDATE/DELETE, and unknown columns.
+    let too_long = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+    assert build_insert(pm.clone(), [Assignment { col: "slug", val: .Text(too_long) }], [], .Sqlite) is .Err(.InvalidValue(_))
+    assert Query.from(pm.clone()).to_delete_sql(true) is .Err(.UnsafeMutation(_))
+    assert Query.from(pm.clone()).to_update_sql([Assignment { col: "name", val: .Text("x") }], true) is .Err(.UnsafeMutation(_))
+
+    let .Ok(del_ok) = Query.from(pm.clone()).for_tenant("default").where_eq("id", .Int(9i64)).to_delete_sql(true) else { assert false; return }
+    assert del_ok.sql == "DELETE FROM projects WHERE tenant_id = ? AND id = ?"
+    assert del_ok.params.len() == 2u64
+}
+
+test "diff_models plans additive migrations and warns on destructive changes" {
+    let v1 = sample_projects_model()
+    let v2 = Model {
+        table: "projects",
+        fields: [
+            Field { name: "id", kind: .Integer, primary_key: true, autoincrement: true },
+            Field { name: "name", kind: .Text, max_len: 120u64 },
+            Field { name: "slug", kind: .Text, max_len: 64u64 },
+            Field { name: "description", kind: .Text, default_sql: "''" },
+            Field { name: "created_at", kind: .Integer },
+        ],
+        index_sql: [
+            "CREATE INDEX IF NOT EXISTS idx_projects_slug ON projects(slug);",
+            "CREATE INDEX IF NOT EXISTS idx_projects_name ON projects(name);",
+        ],
+        unique_together: [["slug"]],
+        relations: [],
+    }
+    let .Ok(diff) = diff_models(v1, v2, .Postgres) else { assert false; return }
+    assert diff.up_sql.len() == 2u64
+    assert diff.up_sql[0].contains("ALTER TABLE projects ADD COLUMN IF NOT EXISTS description TEXT NOT NULL DEFAULT '';")
+    assert diff.up_sql[1].contains("idx_projects_name")
+    assert diff.warnings.len() == 1u64 && diff.warnings[0].contains("tenant_id")
+}
+
+test "build_load_related_in batches IDs and rejects >400 IDs" {
+    let im = sample_items_model()
+    let ids = Vec.new<Param>()
+    ids.push(.Int(1i64))
+    ids.push(.Int(2i64))
+    let .Ok(stmt) = build_load_related_in(im.clone(), "project_id", move ids, ["id", "title", "project_id"], .Postgres) else { assert false; return }
+    assert stmt.sql == "SELECT id, title, project_id FROM items WHERE project_id IN ($1, $2)"
+
+    let too_many = Vec.new<Param>()
+    for i: u64 in 0..401u64 {
+        too_many.push(.Int(i.to_i64()))
+    }
+    assert build_load_related_in(im, "project_id", move too_many, ["id"], .Sqlite) is .Err(.LimitExceeded(_))
+}

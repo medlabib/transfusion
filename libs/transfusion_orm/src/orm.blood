@@ -1,0 +1,1025 @@
+/// Pure, dialect-aware (SQLite + PostgreSQL) Django-style ORM query builder, DDL generator,
+/// schema diff planner, validator, and batch relation loader with zero external dependencies.
+namespace transfusion_orm
+
+pub const MAX_QUERY_LIMIT: u64 = 1000u64
+pub const MAX_IN_PARAMS: u64 = 400u64
+pub const MAX_BATCH_ROWS: u64 = 100u64
+pub const MAX_BATCH_PARAMS: u64 = 900u64
+
+@derive(Eq, Show)
+pub enum Dialect {
+    Sqlite
+    Postgres
+}
+
+@derive(Eq, Show)
+pub enum FieldKind {
+    Integer
+    Text
+    Real
+    Bool
+    Blob
+    Json
+}
+
+@derive(Eq, Show)
+pub enum RelationKind {
+    BelongsTo
+    HasMany
+    ManyToMany
+}
+
+@derive(Eq, Show)
+pub enum OrmError {
+    InvalidIdent(str)
+    UnknownField(str)
+    UnknownOperator(str)
+    InvalidValue(str)
+    EmptySet
+    UnsafeMutation(str)
+    LimitExceeded(str)
+    MissingRelation(str)
+}
+
+@derive(Eq, Show)
+pub enum Param {
+    Int(i64)
+    Real(f64)
+    Text(str)
+    Bool(bool)
+    Null
+}
+
+@derive(Eq, Show)
+pub struct Field {
+    pub name: str
+    pub kind: FieldKind
+    pub primary_key: bool = false
+    pub autoincrement: bool = false
+    pub nullable: bool = false
+    pub unique: bool = false
+    pub default_sql: str = ""
+    pub fk_table: str = ""
+    pub fk_col: str = ""
+    pub fk_on_delete: str = "SET NULL"
+    pub check_sql: str = ""
+    pub max_len: u64 = 0u64
+}
+
+@derive(Eq, Show)
+pub struct Relation {
+    pub name: str
+    pub kind: RelationKind
+    pub target_table: str
+    pub local_col: str
+    pub foreign_col: str
+    pub join_table: str = ""
+}
+
+@derive(Eq, Show)
+pub struct Model {
+    pub table: str
+    pub fields: Vec<Field>
+    pub index_sql: Vec<str> = []
+    pub unique_together: Vec<Vec<str>> = []
+    pub relations: Vec<Relation> = []
+}
+
+@derive(Eq, Show)
+pub struct Predicate {
+    pub col: str
+    pub op: str
+    pub values: Vec<Param>
+    pub negated: bool = false
+    pub or_with_prev: bool = false
+}
+
+@derive(Eq, Show)
+pub struct JoinSpec {
+    pub kind: str
+    pub table: str
+    pub alias: str
+    pub left_col: str
+    pub right_col: str
+}
+
+@derive(Eq, Show)
+pub struct OrderSpec {
+    pub col: str
+    pub desc: bool = false
+}
+
+@derive(Eq, Show)
+pub struct Assignment {
+    pub col: str
+    pub val: Param
+}
+
+@derive(Eq, Show)
+pub struct Statement {
+    pub sql: str
+    pub params: Vec<Param>
+}
+
+@derive(Eq, Show)
+pub struct SchemaDiff {
+    pub up_sql: Vec<str>
+    pub warnings: Vec<str>
+}
+
+pub struct Query {
+    pub model: Model
+    pub dialect: Dialect
+    pub select_cols: Vec<str>
+    pub distinct_rows: bool
+    pub predicates: Vec<Predicate>
+    pub joins: Vec<JoinSpec>
+    pub group_cols: Vec<str>
+    pub having_op: str
+    pub having_val: i64
+    pub has_having: bool
+    pub orders: Vec<OrderSpec>
+    pub limit_val: u64
+    pub offset_val: u64
+    pub has_limit: bool
+}
+
+pub fn format_error(err: OrmError) -> str {
+    match err {
+        .InvalidIdent(s) => "invalid identifier: ${s}",
+        .UnknownField(s) => "unknown field: ${s}",
+        .UnknownOperator(s) => "unknown operator: ${s}",
+        .InvalidValue(s) => "invalid value: ${s}",
+        .EmptySet => "empty column or value set",
+        .UnsafeMutation(s) => "unsafe mutation blocked: ${s}",
+        .LimitExceeded(s) => "limit exceeded: ${s}",
+        .MissingRelation(s) => "unknown relation: ${s}",
+    }
+}
+
+pub fn is_safe_ident(raw: str) -> bool {
+    let b: [u8] = raw
+    if b.len() == 0u64 || b.len() > 64u64 { return false }
+    if b[0] < 'a' || b[0] > 'z' { return false }
+    for i: u64 in 0..b.len() {
+        let c = b[i]
+        let ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_'
+        if !ok { return false }
+    }
+    true
+}
+
+fn require_ident(raw: str) -> Result<str, OrmError> {
+    if is_safe_ident(raw) { .Ok(raw.clone()) } else { .Err(.InvalidIdent(raw.clone())) }
+}
+
+fn validate_on_delete(raw: str) -> bool {
+    match raw {
+        "SET NULL" | "CASCADE" | "RESTRICT" | "NO ACTION" | "SET DEFAULT" => true,
+        _ => false,
+    }
+}
+
+fn sql_type_for(kind: FieldKind, dialect: Dialect, pk_auto: bool) -> str {
+    match dialect {
+        .Sqlite => match kind {
+            .Integer | .Bool => "INTEGER",
+            .Text | .Json => "TEXT",
+            .Real => "REAL",
+            .Blob => "BLOB",
+        },
+        .Postgres => {
+            if pk_auto && (kind is .Integer) { return "BIGSERIAL" }
+            match kind {
+                .Integer => "BIGINT",
+                .Bool => "BOOLEAN",
+                .Text => "TEXT",
+                .Json => "JSONB",
+                .Real => "DOUBLE PRECISION",
+                .Blob => "BYTEA",
+            }
+        },
+    }
+}
+
+pub fn escape_like_pattern(raw: str) -> str {
+    let b: [u8] = raw
+    let out = std.bytes.Bytes.with_capacity(b.len() + 4u64)
+    for i: u64 in 0..b.len() {
+        let ch = b[i]
+        if ch == '%' || ch == '_' || ch == '\\' {
+            out.push_byte('\\')
+        }
+        out.push_byte(ch)
+    }
+    out.to_str() ?? raw.clone()
+}
+
+fn push_placeholder(mut sql: std.bytes.Bytes, dialect: Dialect, idx_one_based: u64) {
+    match dialect {
+        .Sqlite => sql.push_str("?"),
+        .Postgres => {
+            sql.push_str("$")
+            sql.push_u64(idx_one_based)
+        },
+    }
+}
+
+pub fn Model.find_field(m: Model, name: str) -> Option<Field> {
+    for i: u64 in 0..m.fields.len() {
+        if m.fields[i].name == name {
+            return .Some(m.fields[i].clone())
+        }
+    }
+    .None
+}
+
+pub fn Model.has_field(m: Model, name: str) -> bool {
+    m.find_field(name) is .Some(_)
+}
+
+pub fn Model.find_relation(m: Model, name: str) -> Option<Relation> {
+    for i: u64 in 0..m.relations.len() {
+        if m.relations[i].name == name {
+            return .Some(m.relations[i].clone())
+        }
+    }
+    .None
+}
+
+pub fn Model.validate(m: Model) -> Result<(), OrmError> {
+    let _ = require_ident(m.table)?
+    if m.fields.is_empty() { return .Err(.EmptySet) }
+    for i: u64 in 0..m.fields.len() {
+        let f = m.fields[i].clone()
+        let _ = require_ident(f.name)?
+        for j: u64 in 0..i {
+            if m.fields[j].name == f.name {
+                return .Err(.InvalidIdent("duplicate field ${f.name}"))
+            }
+        }
+        if !f.fk_table.is_empty() || !f.fk_col.is_empty() {
+            let _ = require_ident(f.fk_table)?
+            let _ = require_ident(f.fk_col)?
+            if !validate_on_delete(f.fk_on_delete) {
+                return .Err(.InvalidValue("unsupported ON DELETE action: ${f.fk_on_delete}"))
+            }
+        }
+    }
+    for i: u64 in 0..m.unique_together.len() {
+        let grp = m.unique_together[i].view_of()
+        if grp.len() == 0u64 { return .Err(.EmptySet) }
+        for j: u64 in 0..grp.len() {
+            if !m.has_field(grp[j]) {
+                return .Err(.UnknownField(grp[j].clone()))
+            }
+        }
+    }
+    for i: u64 in 0..m.relations.len() {
+        let r = m.relations[i].clone()
+        let _ = require_ident(r.name)?
+        let _ = require_ident(r.target_table)?
+        let _ = require_ident(r.local_col)?
+        let _ = require_ident(r.foreign_col)?
+        if !r.join_table.is_empty() {
+            let _ = require_ident(r.join_table)?
+        }
+    }
+    .Ok(())
+}
+
+pub fn Model.create_table_sql(m: Model, dialect: Dialect) -> Result<str, OrmError> {
+    m.validate()?
+    let out = std.bytes.Bytes.new()
+    out.push_str("CREATE TABLE IF NOT EXISTS ")
+    out.push_str(m.table)
+    out.push_str(" (")
+    for i: u64 in 0..m.fields.len() {
+        if i > 0u64 { out.push_str(", ") }
+        let f = m.fields[i].clone()
+        let pk_auto = f.primary_key && f.autoincrement
+        out.push_str(f.name)
+        out.push_str(" ")
+        out.push_str(sql_type_for(f.kind, dialect, pk_auto))
+        if f.primary_key {
+            out.push_str(" PRIMARY KEY")
+            if f.autoincrement && (dialect is .Sqlite) {
+                out.push_str(" AUTOINCREMENT")
+            }
+        } else {
+            if !f.nullable { out.push_str(" NOT NULL") }
+            if f.unique { out.push_str(" UNIQUE") }
+        }
+        if !f.default_sql.is_empty() {
+            out.push_str(" DEFAULT ")
+            out.push_str(f.default_sql)
+        }
+        if !f.check_sql.is_empty() {
+            out.push_str(" CHECK (")
+            out.push_str(f.check_sql)
+            out.push_str(")")
+        }
+        if !f.fk_table.is_empty() && !f.fk_col.is_empty() {
+            out.push_str(" REFERENCES ")
+            out.push_str(f.fk_table)
+            out.push_str("(")
+            out.push_str(f.fk_col)
+            out.push_str(") ON DELETE ")
+            out.push_str(f.fk_on_delete)
+        }
+    }
+    for i: u64 in 0..m.unique_together.len() {
+        let grp = m.unique_together[i].view_of()
+        out.push_str(", UNIQUE(")
+        for j: u64 in 0..grp.len() {
+            if j > 0u64 { out.push_str(", ") }
+            out.push_str(grp[j])
+        }
+        out.push_str(")")
+    }
+    out.push_str(");")
+    for i: u64 in 0..m.index_sql.len() {
+        out.push_str(" ")
+        out.push_str(m.index_sql[i])
+    }
+    .Ok(out.to_str() ?? "")
+}
+
+pub fn Model.drop_table_sql(m: Model, if_exists: bool) -> Result<str, OrmError> {
+    let _ = require_ident(m.table)?
+    if if_exists {
+        .Ok("DROP TABLE IF EXISTS ${m.table};")
+    } else {
+        .Ok("DROP TABLE ${m.table};")
+    }
+}
+
+pub fn Model.add_column_sql(m: Model, f: Field, dialect: Dialect) -> Result<str, OrmError> {
+    let _ = require_ident(m.table)?
+    let _ = require_ident(f.name)?
+    let out = std.bytes.Bytes.new()
+    out.push_str("ALTER TABLE ")
+    out.push_str(m.table)
+    out.push_str(" ADD COLUMN ")
+    if dialect is .Postgres {
+        out.push_str("IF NOT EXISTS ")
+    }
+    out.push_str(f.name)
+    out.push_str(" ")
+    out.push_str(sql_type_for(f.kind, dialect, false))
+    if !f.nullable { out.push_str(" NOT NULL") }
+    if !f.default_sql.is_empty() {
+        out.push_str(" DEFAULT ")
+        out.push_str(f.default_sql)
+    }
+    if !f.fk_table.is_empty() && !f.fk_col.is_empty() {
+        let _ = require_ident(f.fk_table)?
+        let _ = require_ident(f.fk_col)?
+        if !validate_on_delete(f.fk_on_delete) {
+            return .Err(.InvalidValue("unsupported ON DELETE action: ${f.fk_on_delete}"))
+        }
+        out.push_str(" REFERENCES ")
+        out.push_str(f.fk_table)
+        out.push_str("(")
+        out.push_str(f.fk_col)
+        out.push_str(") ON DELETE ")
+        out.push_str(f.fk_on_delete)
+    }
+    out.push_str(";")
+    .Ok(out.to_str() ?? "")
+}
+
+/// Plans additive schema migrations between two model revisions and flags destructive changes.
+pub fn diff_models(old_m: Model, new_m: Model, dialect: Dialect) -> Result<SchemaDiff, OrmError> {
+    old_m.validate()?
+    new_m.validate()?
+    if old_m.table != new_m.table {
+        return .Err(.InvalidIdent("table mismatch: ${old_m.table} != ${new_m.table}"))
+    }
+    let up = Vec.new<str>()
+    let warnings = Vec.new<str>()
+    for i: u64 in 0..new_m.fields.len() {
+        let nf = new_m.fields[i].clone()
+        match old_m.find_field(nf.name) {
+            .None => {
+                if !nf.nullable && nf.default_sql.is_empty() {
+                    warnings.push("added NOT NULL column '${nf.name}' without default requires backfill")
+                }
+                up.push(new_m.add_column_sql(nf, dialect)?)
+            },
+            .Some(of) => {
+                if !(of.kind == nf.kind) {
+                    warnings.push("column '${nf.name}' changed type (manual table rebuild required)")
+                }
+            },
+        }
+    }
+    for i: u64 in 0..old_m.fields.len() {
+        let of = old_m.fields[i].clone()
+        if !new_m.has_field(of.name) {
+            warnings.push("column '${of.name}' removed (destructive drop skipped)")
+        }
+    }
+    for i: u64 in 0..new_m.index_sql.len() {
+        let idx = new_m.index_sql[i].clone()
+        let existed = false
+        for j: u64 in 0..old_m.index_sql.len() {
+            if old_m.index_sql[j] == idx { existed = true; break }
+        }
+        if !existed { up.push(idx) }
+    }
+    .Ok(SchemaDiff { up_sql: move up, warnings: move warnings })
+}
+
+pub fn validate_param_for_field(f: Field, val: Param) -> Result<(), OrmError> {
+    match val {
+        .Null => {
+            if !f.nullable && !f.primary_key {
+                return .Err(.InvalidValue("field '${f.name}' is NOT NULL"))
+            }
+            .Ok(())
+        },
+        .Int(_) => {
+            if (f.kind is .Integer) || (f.kind is .Bool) { .Ok(()) } else { .Err(.InvalidValue("field '${f.name}' does not accept Int")) }
+        },
+        .Bool(_) => {
+            if (f.kind is .Bool) || (f.kind is .Integer) { .Ok(()) } else { .Err(.InvalidValue("field '${f.name}' does not accept Bool")) }
+        },
+        .Real(_) => {
+            if f.kind is .Real { .Ok(()) } else { .Err(.InvalidValue("field '${f.name}' does not accept Real")) }
+        },
+        .Text(s) => {
+            if !((f.kind is .Text) || (f.kind is .Json) || (f.kind is .Blob)) {
+                return .Err(.InvalidValue("field '${f.name}' does not accept Text"))
+            }
+            if f.max_len > 0u64 && s.len() > f.max_len {
+                return .Err(.InvalidValue("field '${f.name}' exceeds max_len ${f.max_len}"))
+            }
+            .Ok(())
+        },
+    }
+}
+
+pub fn Query.from(move model: Model) -> Query {
+    Query {
+        model: move model,
+        dialect: .Sqlite,
+        select_cols: Vec.new<str>(),
+        distinct_rows: false,
+        predicates: Vec.new<Predicate>(),
+        joins: Vec.new<JoinSpec>(),
+        group_cols: Vec.new<str>(),
+        having_op: "",
+        having_val: 0i64,
+        has_having: false,
+        orders: Vec.new<OrderSpec>(),
+        limit_val: 50u64,
+        offset_val: 0u64,
+        has_limit: false,
+    }
+}
+
+pub fn Query.with_dialect(move q: Query, d: Dialect) -> Query {
+    q.dialect = d.clone()
+    move q
+}
+
+pub fn Query.select(move q: Query, cols: [str]) -> Query {
+    q.select_cols.clear()
+    for i: u64 in 0..cols.len() {
+        q.select_cols.push(cols[i].clone())
+    }
+    move q
+}
+
+pub fn Query.distinct(move q: Query) -> Query {
+    q.distinct_rows = true
+    move q
+}
+
+pub fn Query.where_cmp(move q: Query, col: str, op: str, val: Param) -> Query {
+    q.predicates.push(Predicate { col: col.clone(), op: op.clone(), values: [val.clone()], negated: false, or_with_prev: false })
+    move q
+}
+
+pub fn Query.or_where_cmp(move q: Query, col: str, op: str, val: Param) -> Query {
+    q.predicates.push(Predicate { col: col.clone(), op: op.clone(), values: [val.clone()], negated: false, or_with_prev: true })
+    move q
+}
+
+pub fn Query.exclude_cmp(move q: Query, col: str, op: str, val: Param) -> Query {
+    q.predicates.push(Predicate { col: col.clone(), op: op.clone(), values: [val.clone()], negated: true, or_with_prev: false })
+    move q
+}
+
+pub fn Query.where_eq(move q: Query, col: str, val: Param) -> Query {
+    q.where_cmp(col, "eq", val)
+}
+
+pub fn Query.where_contains(move q: Query, col: str, needle: str) -> Query {
+    q.where_cmp(col, "contains", .Text(needle.clone()))
+}
+
+pub fn Query.where_is_null(move q: Query, col: str) -> Query {
+    q.predicates.push(Predicate { col: col.clone(), op: "is_null", values: [], negated: false, or_with_prev: false })
+    move q
+}
+
+pub fn Query.where_is_not_null(move q: Query, col: str) -> Query {
+    q.predicates.push(Predicate { col: col.clone(), op: "is_not_null", values: [], negated: false, or_with_prev: false })
+    move q
+}
+
+pub fn Query.where_between(move q: Query, col: str, lo: Param, hi: Param) -> Query {
+    q.predicates.push(Predicate { col: col.clone(), op: "between", values: [lo.clone(), hi.clone()], negated: false, or_with_prev: false })
+    move q
+}
+
+pub fn Query.where_in(move q: Query, col: str, move vals: Vec<Param>) -> Query {
+    q.predicates.push(Predicate { col: col.clone(), op: "in", values: move vals, negated: false, or_with_prev: false })
+    move q
+}
+
+/// Applies tenant isolation automatically when the model declares a `tenant_id` column.
+pub fn Query.for_tenant(move q: Query, tenant_id: str) -> Query {
+    if q.model.has_field("tenant_id") {
+        q.predicates.push(Predicate { col: "tenant_id", op: "eq", values: [.Text(tenant_id.clone())], negated: false, or_with_prev: false })
+    }
+    move q
+}
+
+pub fn Query.left_join_relation(move q: Query, rel_name: str, alias: str) -> Result<Query, OrmError> {
+    let .Some(rel) = q.model.find_relation(rel_name) else {
+        return .Err(.MissingRelation(rel_name.clone()))
+    }
+    let _ = require_ident(alias)?
+    q.joins.push(JoinSpec {
+        kind: "LEFT JOIN",
+        table: rel.target_table,
+        alias: alias.clone(),
+        left_col: rel.local_col,
+        right_col: rel.foreign_col,
+    })
+    .Ok(move q)
+}
+
+pub fn Query.group_by(move q: Query, cols: [str]) -> Query {
+    q.group_cols.clear()
+    for i: u64 in 0..cols.len() {
+        q.group_cols.push(cols[i].clone())
+    }
+    move q
+}
+
+pub fn Query.having_count(move q: Query, op: str, n: i64) -> Query {
+    q.having_op = op.clone()
+    q.having_val = n
+    q.has_having = true
+    move q
+}
+
+pub fn Query.order_by(move q: Query, col: str, desc: bool) -> Query {
+    q.orders.push(OrderSpec { col: col.clone(), desc: desc })
+    move q
+}
+
+pub fn Query.limit(move q: Query, n: u64) -> Query {
+    q.limit_val = if n == 0u64 { 50u64 } else if n > MAX_QUERY_LIMIT { MAX_QUERY_LIMIT } else { n }
+    q.has_limit = true
+    move q
+}
+
+pub fn Query.offset(move q: Query, n: u64) -> Query {
+    q.offset_val = n
+    move q
+}
+
+fn qualify_col(model_table: str, has_joins: bool, col: str) -> str {
+    if has_joins { "${model_table}.${col}" } else { col.clone() }
+}
+
+fn push_predicates(
+    model: Model,
+    dialect: Dialect,
+    has_joins: bool,
+    preds: [Predicate],
+    mut sql: std.bytes.Bytes,
+    mut params: Vec<Param>,
+) -> Result<(), OrmError> {
+    if preds.len() == 0u64 { return .Ok(()) }
+    sql.push_str(" WHERE ")
+    for i: u64 in 0..preds.len() {
+        let p = preds[i].clone()
+        let .Some(fdef) = model.find_field(p.col) else {
+            return .Err(.UnknownField(p.col.clone()))
+        }
+        if i > 0u64 {
+            sql.push_str(if p.or_with_prev { " OR " } else { " AND " })
+        }
+        if p.negated { sql.push_str("NOT (") }
+        let qcol = qualify_col(model.table, has_joins, p.col)
+        match p.op {
+            "eq" | "ne" | "gt" | "gte" | "lt" | "lte" => {
+                if p.values.len() != 1u64 { return .Err(.InvalidValue("${p.op} expects 1 value")) }
+                let v = p.values[0].clone()
+                validate_param_for_field(fdef, v.clone())?
+                let sym = match p.op {
+                    "eq" => " = ",
+                    "ne" => " != ",
+                    "gt" => " > ",
+                    "gte" => " >= ",
+                    "lt" => " < ",
+                    _ => " <= ",
+                }
+                sql.push_str(qcol)
+                sql.push_str(sym)
+                params.push(move v)
+                push_placeholder(mut sql, dialect, params.len())
+            },
+            "contains" => {
+                if p.values.len() != 1u64 { return .Err(.InvalidValue("contains expects 1 text value")) }
+                let .Text(needle) = p.values[0].clone() else {
+                    return .Err(.InvalidValue("contains expects Text"))
+                }
+                sql.push_str(qcol)
+                sql.push_str(" LIKE ")
+                let esc = escape_like_pattern(needle)
+                params.push(.Text("%${esc}%"))
+                push_placeholder(mut sql, dialect, params.len())
+                sql.push_str(" ESCAPE '\\'")
+            },
+            "is_null" => {
+                sql.push_str(qcol)
+                sql.push_str(" IS NULL")
+            },
+            "is_not_null" => {
+                sql.push_str(qcol)
+                sql.push_str(" IS NOT NULL")
+            },
+            "between" => {
+                if p.values.len() != 2u64 { return .Err(.InvalidValue("between expects 2 values")) }
+                let lo = p.values[0].clone()
+                let hi = p.values[1].clone()
+                validate_param_for_field(fdef.clone(), lo.clone())?
+                validate_param_for_field(fdef, hi.clone())?
+                sql.push_str(qcol)
+                sql.push_str(" BETWEEN ")
+                params.push(move lo)
+                push_placeholder(mut sql, dialect, params.len())
+                sql.push_str(" AND ")
+                params.push(move hi)
+                push_placeholder(mut sql, dialect, params.len())
+            },
+            "in" => {
+                if p.values.is_empty() { return .Err(.EmptySet) }
+                if p.values.len() > MAX_IN_PARAMS {
+                    return .Err(.LimitExceeded("IN clause exceeds ${MAX_IN_PARAMS} values"))
+                }
+                sql.push_str(qcol)
+                sql.push_str(" IN (")
+                for k: u64 in 0..p.values.len() {
+                    if k > 0u64 { sql.push_str(", ") }
+                    let v = p.values[k].clone()
+                    validate_param_for_field(fdef.clone(), v.clone())?
+                    params.push(move v)
+                    push_placeholder(mut sql, dialect, params.len())
+                }
+                sql.push_str(")")
+            },
+            _ => return .Err(.UnknownOperator(p.op.clone())),
+        }
+        if p.negated { sql.push_str(")") }
+    }
+    .Ok(())
+}
+
+fn push_joins(model_table: str, joins: [JoinSpec], mut sql: std.bytes.Bytes) -> Result<(), OrmError> {
+    for i: u64 in 0..joins.len() {
+        let j = joins[i].clone()
+        let _ = require_ident(j.table)?
+        let _ = require_ident(j.alias)?
+        let _ = require_ident(j.left_col)?
+        let _ = require_ident(j.right_col)?
+        sql.push_str(" ")
+        sql.push_str(j.kind)
+        sql.push_str(" ")
+        sql.push_str(j.table)
+        sql.push_str(" AS ")
+        sql.push_str(j.alias)
+        sql.push_str(" ON ")
+        sql.push_str(model_table)
+        sql.push_str(".")
+        sql.push_str(j.left_col)
+        sql.push_str(" = ")
+        sql.push_str(j.alias)
+        sql.push_str(".")
+        sql.push_str(j.right_col)
+    }
+    .Ok(())
+}
+
+pub fn Query.to_select_sql(q: Query) -> Result<Statement, OrmError> {
+    q.model.validate()?
+    let has_joins = !q.joins.is_empty()
+    let sql = std.bytes.Bytes.new()
+    sql.push_str("SELECT ")
+    if q.distinct_rows { sql.push_str("DISTINCT ") }
+    if q.select_cols.is_empty() {
+        for i: u64 in 0..q.model.fields.len() {
+            if i > 0u64 { sql.push_str(", ") }
+            sql.push_str(qualify_col(q.model.table, has_joins, q.model.fields[i].name))
+        }
+    } else {
+        for i: u64 in 0..q.select_cols.len() {
+            let c = q.select_cols[i]
+            if !q.model.has_field(c) { return .Err(.UnknownField(c.clone())) }
+            if i > 0u64 { sql.push_str(", ") }
+            sql.push_str(qualify_col(q.model.table, has_joins, c))
+        }
+    }
+    sql.push_str(" FROM ")
+    sql.push_str(q.model.table)
+    push_joins(q.model.table, q.joins.view_of(), mut sql)?
+    let params = Vec.new<Param>()
+    push_predicates(q.model.clone(), q.dialect, has_joins, q.predicates.view_of(), mut sql, mut params)?
+    if !q.group_cols.is_empty() {
+        sql.push_str(" GROUP BY ")
+        for i: u64 in 0..q.group_cols.len() {
+            let gc = q.group_cols[i]
+            if !q.model.has_field(gc) { return .Err(.UnknownField(gc.clone())) }
+            if i > 0u64 { sql.push_str(", ") }
+            sql.push_str(qualify_col(q.model.table, has_joins, gc))
+        }
+    }
+    if q.has_having {
+        let hsym = match q.having_op {
+            "eq" => "=",
+            "ne" => "!=",
+            "gt" => ">",
+            "gte" => ">=",
+            "lt" => "<",
+            "lte" => "<=",
+            _ => return .Err(.UnknownOperator(q.having_op.clone())),
+        }
+        sql.push_str(" HAVING COUNT(*) ")
+        sql.push_str(hsym)
+        sql.push_str(" ")
+        params.push(.Int(q.having_val))
+        push_placeholder(mut sql, q.dialect, params.len())
+    }
+    if !q.orders.is_empty() {
+        sql.push_str(" ORDER BY ")
+        for i: u64 in 0..q.orders.len() {
+            let o = q.orders[i].clone()
+            if !q.model.has_field(o.col) { return .Err(.UnknownField(o.col.clone())) }
+            if i > 0u64 { sql.push_str(", ") }
+            sql.push_str(qualify_col(q.model.table, has_joins, o.col))
+            sql.push_str(if o.desc { " DESC" } else { " ASC" })
+        }
+    }
+    if q.has_limit {
+        sql.push_str(" LIMIT ")
+        params.push(.Int(q.limit_val.to_i64()))
+        push_placeholder(mut sql, q.dialect, params.len())
+        if q.offset_val > 0u64 {
+            sql.push_str(" OFFSET ")
+            params.push(.Int(q.offset_val.to_i64()))
+            push_placeholder(mut sql, q.dialect, params.len())
+        }
+    }
+    .Ok(Statement { sql: sql.to_str() ?? "", params: move params })
+}
+
+pub fn Query.to_count_sql(q: Query) -> Result<Statement, OrmError> {
+    q.model.validate()?
+    let has_joins = !q.joins.is_empty()
+    let sql = std.bytes.Bytes.new()
+    sql.push_str("SELECT COUNT(*) FROM ")
+    sql.push_str(q.model.table)
+    push_joins(q.model.table, q.joins.view_of(), mut sql)?
+    let params = Vec.new<Param>()
+    push_predicates(q.model.clone(), q.dialect, has_joins, q.predicates.view_of(), mut sql, mut params)?
+    .Ok(Statement { sql: sql.to_str() ?? "", params: move params })
+}
+
+pub fn Query.to_exists_sql(q: Query) -> Result<Statement, OrmError> {
+    q.model.validate()?
+    let has_joins = !q.joins.is_empty()
+    let sql = std.bytes.Bytes.new()
+    sql.push_str("SELECT 1 FROM ")
+    sql.push_str(q.model.table)
+    push_joins(q.model.table, q.joins.view_of(), mut sql)?
+    let params = Vec.new<Param>()
+    push_predicates(q.model.clone(), q.dialect, has_joins, q.predicates.view_of(), mut sql, mut params)?
+    sql.push_str(" LIMIT 1")
+    .Ok(Statement { sql: sql.to_str() ?? "", params: move params })
+}
+
+pub fn Query.to_aggregate_sql(q: Query, agg_fn: str, col: str) -> Result<Statement, OrmError> {
+    q.model.validate()?
+    let upper = match agg_fn {
+        "count" | "COUNT" => "COUNT",
+        "sum" | "SUM" => "SUM",
+        "avg" | "AVG" => "AVG",
+        "min" | "MIN" => "MIN",
+        "max" | "MAX" => "MAX",
+        _ => return .Err(.UnknownOperator("unsupported aggregate: ${agg_fn}")),
+    }
+    if col != "*" && !q.model.has_field(col) {
+        return .Err(.UnknownField(col.clone()))
+    }
+    let has_joins = !q.joins.is_empty()
+    let target = if col == "*" { "*" } else { qualify_col(q.model.table, has_joins, col) }
+    let sql = std.bytes.Bytes.new()
+    sql.push_str("SELECT ${upper}(${target}) FROM ")
+    sql.push_str(q.model.table)
+    push_joins(q.model.table, q.joins.view_of(), mut sql)?
+    let params = Vec.new<Param>()
+    push_predicates(q.model.clone(), q.dialect, has_joins, q.predicates.view_of(), mut sql, mut params)?
+    .Ok(Statement { sql: sql.to_str() ?? "", params: move params })
+}
+
+pub fn Query.to_update_sql(q: Query, sets: [Assignment], require_where: bool) -> Result<Statement, OrmError> {
+    q.model.validate()?
+    if sets.len() == 0u64 { return .Err(.EmptySet) }
+    if require_where && q.predicates.is_empty() {
+        return .Err(.UnsafeMutation("UPDATE without WHERE clause blocked"))
+    }
+    let sql = std.bytes.Bytes.new()
+    sql.push_str("UPDATE ")
+    sql.push_str(q.model.table)
+    sql.push_str(" SET ")
+    let params = Vec.new<Param>()
+    for i: u64 in 0..sets.len() {
+        let a = sets[i].clone()
+        let .Some(fdef) = q.model.find_field(a.col) else {
+            return .Err(.UnknownField(a.col.clone()))
+        }
+        validate_param_for_field(fdef, a.val.clone())?
+        if i > 0u64 { sql.push_str(", ") }
+        sql.push_str(a.col)
+        sql.push_str(" = ")
+        params.push(move a.val)
+        push_placeholder(mut sql, q.dialect, params.len())
+    }
+    push_predicates(q.model.clone(), q.dialect, false, q.predicates.view_of(), mut sql, mut params)?
+    .Ok(Statement { sql: sql.to_str() ?? "", params: move params })
+}
+
+pub fn Query.to_delete_sql(q: Query, require_where: bool) -> Result<Statement, OrmError> {
+    q.model.validate()?
+    if require_where && q.predicates.is_empty() {
+        return .Err(.UnsafeMutation("DELETE without WHERE clause blocked"))
+    }
+    let sql = std.bytes.Bytes.new()
+    sql.push_str("DELETE FROM ")
+    sql.push_str(q.model.table)
+    let params = Vec.new<Param>()
+    push_predicates(q.model.clone(), q.dialect, false, q.predicates.view_of(), mut sql, mut params)?
+    .Ok(Statement { sql: sql.to_str() ?? "", params: move params })
+}
+
+fn push_returning(model: Model, returning: [str], mut sql: std.bytes.Bytes) -> Result<(), OrmError> {
+    if returning.len() == 0u64 { return .Ok(()) }
+    sql.push_str(" RETURNING ")
+    for i: u64 in 0..returning.len() {
+        if !model.has_field(returning[i]) {
+            return .Err(.UnknownField(returning[i].clone()))
+        }
+        if i > 0u64 { sql.push_str(", ") }
+        sql.push_str(returning[i])
+    }
+    .Ok(())
+}
+
+pub fn build_insert(model: Model, assignments: [Assignment], returning: [str], dialect: Dialect) -> Result<Statement, OrmError> {
+    model.validate()?
+    if assignments.len() == 0u64 { return .Err(.EmptySet) }
+    let sql = std.bytes.Bytes.new()
+    let params = Vec.new<Param>()
+    sql.push_str("INSERT INTO ")
+    sql.push_str(model.table)
+    sql.push_str(" (")
+    for i: u64 in 0..assignments.len() {
+        let a = assignments[i].clone()
+        let .Some(fdef) = model.find_field(a.col) else {
+            return .Err(.UnknownField(a.col.clone()))
+        }
+        validate_param_for_field(fdef, a.val.clone())?
+        if i > 0u64 { sql.push_str(", ") }
+        sql.push_str(a.col)
+    }
+    sql.push_str(") VALUES (")
+    for i: u64 in 0..assignments.len() {
+        if i > 0u64 { sql.push_str(", ") }
+        params.push(assignments[i].val.clone())
+        push_placeholder(mut sql, dialect, params.len())
+    }
+    sql.push_str(")")
+    push_returning(model, returning, mut sql)?
+    .Ok(Statement { sql: sql.to_str() ?? "", params: move params })
+}
+
+pub fn build_upsert(
+    model: Model,
+    assignments: [Assignment],
+    conflict_cols: [str],
+    update_cols: [str],
+    returning: [str],
+    dialect: Dialect,
+) -> Result<Statement, OrmError> {
+    if conflict_cols.len() == 0u64 { return .Err(.EmptySet) }
+    let stmt = build_insert(model.clone(), assignments, [], dialect)?
+    let sql = std.bytes.Bytes.new()
+    sql.push_str(stmt.sql)
+    sql.push_str(" ON CONFLICT (")
+    for i: u64 in 0..conflict_cols.len() {
+        if !model.has_field(conflict_cols[i]) {
+            return .Err(.UnknownField(conflict_cols[i].clone()))
+        }
+        if i > 0u64 { sql.push_str(", ") }
+        sql.push_str(conflict_cols[i])
+    }
+    sql.push_str(") ")
+    if update_cols.len() == 0u64 {
+        sql.push_str("DO NOTHING")
+    } else {
+        sql.push_str("DO UPDATE SET ")
+        for i: u64 in 0..update_cols.len() {
+            let uc = update_cols[i]
+            if !model.has_field(uc) { return .Err(.UnknownField(uc.clone())) }
+            if i > 0u64 { sql.push_str(", ") }
+            sql.push_str("${uc} = excluded.${uc}")
+        }
+    }
+    push_returning(model, returning, mut sql)?
+    .Ok(Statement { sql: sql.to_str() ?? "", params: move stmt.params })
+}
+
+pub fn build_batch_insert(
+    model: Model,
+    cols: [str],
+    rows: [Vec<Param>],
+    returning: [str],
+    dialect: Dialect,
+) -> Result<Statement, OrmError> {
+    model.validate()?
+    if cols.len() == 0u64 || rows.len() == 0u64 { return .Err(.EmptySet) }
+    if rows.len() > MAX_BATCH_ROWS {
+        return .Err(.LimitExceeded("batch insert exceeds ${MAX_BATCH_ROWS} rows"))
+    }
+    if cols.len() * rows.len() > MAX_BATCH_PARAMS {
+        return .Err(.LimitExceeded("batch insert exceeds ${MAX_BATCH_PARAMS} params"))
+    }
+    let sql = std.bytes.Bytes.new()
+    let params = Vec.new<Param>()
+    sql.push_str("INSERT INTO ")
+    sql.push_str(model.table)
+    sql.push_str(" (")
+    for c: u64 in 0..cols.len() {
+        if !model.has_field(cols[c]) { return .Err(.UnknownField(cols[c].clone())) }
+        if c > 0u64 { sql.push_str(", ") }
+        sql.push_str(cols[c])
+    }
+    sql.push_str(") VALUES ")
+    for r: u64 in 0..rows.len() {
+        let row = rows[r].view_of()
+        if row.len() != cols.len() {
+            return .Err(.InvalidValue("batch row ${r} length mismatch"))
+        }
+        if r > 0u64 { sql.push_str(", ") }
+        sql.push_str("(")
+        for c: u64 in 0..cols.len() {
+            if c > 0u64 { sql.push_str(", ") }
+            let .Some(fdef) = model.find_field(cols[c]) else {
+                return .Err(.UnknownField(cols[c].clone()))
+            }
+            let v = row[c].clone()
+            validate_param_for_field(fdef, v.clone())?
+            params.push(move v)
+            push_placeholder(mut sql, dialect, params.len())
+        }
+        sql.push_str(")")
+    }
+    push_returning(model, returning, mut sql)?
+    .Ok(Statement { sql: sql.to_str() ?? "", params: move params })
+}
+
+/// Builds a batched `IN (...)` query to eager-load child records without N+1 queries.
+pub fn build_load_related_in(
+    target: Model,
+    fk_col: str,
+    move parent_ids: Vec<Param>,
+    select_cols: [str],
+    dialect: Dialect,
+) -> Result<Statement, OrmError> {
+    if parent_ids.len() > MAX_IN_PARAMS {
+        return .Err(.LimitExceeded("relation loader exceeds ${MAX_IN_PARAMS} ids"))
+    }
+    Query.from(target.clone())
+        .with_dialect(dialect)
+        .select(select_cols)
+        .where_in(fk_col, move parent_ids)
+        .to_select_sql()
+}
