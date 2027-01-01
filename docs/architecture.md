@@ -22,7 +22,7 @@ flowchart LR
     G --> L6["transfusion_graphql"]
     G --> P["projects.blood / models.blood / jobs.blood"]
     R --> P
-    P --> O["orm.blood + query_parser.blood + db.blood (bsqlite v5)"]
+    P --> O["orm.blood + query_parser.blood + db.blood (bsqlite v6)"]
 ```
 
 ## Workspace layout
@@ -42,27 +42,27 @@ flowchart LR
 
 | File | Responsibility |
 | --- | --- |
-| [`src/main.blood`](../src/main.blood) | CLI (`serve`, `dev`, `redis-serve`, `new`, `scaffold model`, `config check`, `migrate`, `check`, `fixtures load`, `createsuperuser`, `jobs list\|run`, `routes`, `schema graphql\|openapi\|json\|agent\|asyncapi\|proto`, `sdk ts`, `mcp --stdio`, `doctor`), config warnings, TLS error reporting, and UTF-8 stdio loop (1 MiB cap). |
+| [`src/main.blood`](../src/main.blood) | CLI (`serve`, `dev`, `redis-serve`, `probe`, `new`, `scaffold model`, `config check`, `migrate`, `check`, `fixtures load`, `createsuperuser`, `jobs list\|run`, `webhooks dispatch`, `routes`, `schema graphql\|openapi\|json\|agent\|asyncapi\|proto`, `sdk ts`, `mcp --stdio`, `doctor`), config warnings, TLS error reporting, and UTF-8 stdio loop (1 MiB cap). |
 | [`src/dx.blood`](../src/dx.blood), [`src/dx_tests.blood`](../src/dx_tests.blood) | Starter app scaffolding, model/SQL/test codegen, bounded JSON fixture loading (symlink-safe, 64 KiB cap), offline TypeScript client export, and bounded directory-snapshot `dev` checks. |
 | [`src/config.blood`](../src/config.blood) | Single-read `transfusion.toml` validation (BOM, `\r\n`, multiline arrays, unknown keys), `.env`, and `TRANSFUSION_*` env vars. Rejects invalid ports, booleans, control characters (including on secrets), bad hex keys, and short `JWT_SECRET`. `TransfusionConfig` omits `Show`. |
 | [`src/transfusion_wire.blood`](../src/transfusion_wire.blood) | Integration glue: aligned `Project`/`Item`/`Login` schemas (`trim: false` on password), HKDF subkey (`transfusion.api.crypto.v1`) for `/api/v1/crypto/*`, HS256 JWT issuance (random 16-byte `jti`) and checks against `transfusion_revoked_jtis` and live `transfusion_users`, and CORS headers. |
 | [`src/orm.blood`](../src/orm.blood) | `ModelDef` DDL generator and parameterized `QuerySet` with escaped `LIKE` patterns. |
-| [`src/db.blood`](../src/db.blood) | `bsqlite` open (WAL, `foreign_keys=ON`, random `SipKey`), transactional `v1..v5` migrations and `rollback_migration`, audit log, idempotency store (clears matching outbox `dedup_key` on expiry), session/JTI pruning, tenant-bound `transfusion_outbox`, and single-use `transfusion_approvals` (`is_approval_valid`, `consume_approval`). |
-| [`src/db_drivers.blood`](../src/db_drivers.blood) | URL scheme detection and compile-verified `probe_postgres` / `probe_redis` adapters. |
+| [`src/db.blood`](../src/db.blood) | `bsqlite` open (WAL, `foreign_keys=ON`, random `SipKey`), transactional `v1..v6` migrations (`v6` per-tenant `UNIQUE(tenant_id, slug)` on `projects` with `_item_proj_map` FK preservation), clean `v6 <-> v5` and `v3 -> v2` `rollback_migration`, audit log, idempotency store, session/JTI pruning, tenant-bound `transfusion_outbox`, and single-use `transfusion_approvals`. |
+| [`src/db_drivers.blood`](../src/db_drivers.blood) | URL scheme detection, `redact_url_credentials`, and live-verified `probe_postgres` / `probe_redis` helpers (tested against Render Postgres 16 and Key Value over TLS). |
 | [`src/users.blood`](../src/users.blood) | Argon2id hashing (`19456 KiB` OWASP minimum, 2 iters, 1 lane, 1024-byte cap), dummy hash verification, transactional `set_user_active`, and SHA-256-hashed sessions joined against live `transfusion_users`. |
 | [`src/auth.blood`](../src/auth.blood) | `AuthResult` (`jwt_jti`/`jwt_exp`, `scopes`, `tenant_id`), constant-time master Bearer key check, SHA-256-hashed `tf_` scoped API keys with TTL and revocation, and public route allowlist. |
-| [`src/csrf.blood`](../src/csrf.blood) | CSPRNG hex tokens, cookie parser, form decoder, `Origin`/`Referer` vs lowercase `Host`, `__Host-` + `Secure` cookies, logout clearing. |
+| [`src/csrf.blood`](../src/csrf.blood) | CSPRNG hex tokens, cookie parser, form decoder, `Origin`/`Referer` vs lowercase `Host` (rejecting `@`, `/`, `\`, spaces, and ctl chars), `__Host-` + `Secure` cookies, logout clearing. |
 | [`src/errors.blood`](../src/errors.blood) | Error envelope (`code`, `message`, `hint`, `retryable`, `request_id`), JSON quoting, response writers, and security headers (CSP, `nosniff`, `DENY`, `same-origin`). |
 | [`src/projects.blood`](../src/projects.blood), [`src/models.blood`](../src/models.blood) | Tenant-scoped projects and items CRUD with atomic audit, `2xx`-only `Idempotency-Key` transactions, outbox insert, and atomic approval consumption (`run_resource_tx_with_approval`, `approval_failed` 403 vs DB 500). |
-| [`src/jobs.blood`](../src/jobs.blood) | `schedule.CronSchedule` validation, transactional default seeding, atomic claiming, stale-lease recovery (`recover_stale_jobs`), DLQ replay, outbox status guards, encrypted HTTPS webhook registration, strict SSRF filtering, and HMAC-SHA256 payload signing. |
+| [`src/jobs.blood`](../src/jobs.blood) | `schedule.CronSchedule` validation, transactional default seeding, atomic claiming, stale-lease recovery (`recover_stale_jobs`), DLQ replay, sanitized `fail_outbox_attempt`, encrypted HTTPS webhook registration, strict SSRF filtering, HMAC-SHA256 signing, and `dispatch_outbox_webhooks` (claim-before-POST, TLS-only `http.ClientFetchConfig.default()`). |
 | [`src/admin_ui.blood`](../src/admin_ui.blood) | Escaped HTML pages (`login`, dashboard, `projects`, `items`, `jobs`, `audit`, `users`). |
-| [`src/router_dispatch.blood`](../src/router_dispatch.blood) | Rate limiting before auth and body reads, RBAC, scope/tenant checks, CSRF, CORS splicing, `RequestHookCtx` (`before_request_hook`/`after_request_hook` for W3C `traceparent`), enriched `/ready`, `/api/v1/{api-keys,outbox,webhooks,approvals,jobs/:id/replay}`, JWT revocation, `/api/v1/crypto/seal\|open`, tenant-isolated LRU cache, Admin, and MCP dispatch. |
+| [`src/router_dispatch.blood`](../src/router_dispatch.blood) | Rate limiting before auth and body reads, RBAC, strict ASCII digit ID/limit parsing, `default`-tenant guards on global admin endpoints, `application/json` checks on REST/MCP/jobs mutations, `/graphql` `Idempotency-Key` bounds, CSRF, CORS splicing, `RequestHookCtx` (`before_request_hook`/`after_request_hook`), enriched `/ready`, tenant-isolated LRU cache, Admin, and MCP dispatch. |
 | [`src/http_app.blood`](../src/http_app.blood) | Non-blocking `std.sys.Poll` HTTP/1.1 and opt-in TLS 1.3 reactors with `std.os.peer_addr`, 15s deadlines, 60s idle deadline, listener disarm/re-arm, `EINTR` retries, 5s job ticking, and `std.sys.Signals` graceful `SIGTERM`/`SIGINT` drain (5s deadline). |
-| [`src/mcp_rpc.blood`](../src/mcp_rpc.blood) | Stateless JSON-RPC 2.0 dispatcher (16 tools, 3 resources) with RBAC, scopes, idempotency namespacing, non-oracle approval pre-check, and mutation-only cache invalidation. |
+| [`src/mcp_rpc.blood`](../src/mcp_rpc.blood) | Stateless JSON-RPC 2.0 dispatcher (16 tools, 3 resources) with RBAC, scopes, `default`-tenant guard on global tools/resources, tenant+actor idempotency namespacing, non-oracle approval pre-check, and mutation-only cache invalidation. |
 | [`src/graphql_api.blood`](../src/graphql_api.blood) | Project/item queries, batched `IN (...)` relationships, pagination, privileged `auditEvents`, mutations via `run_resource_tx`, introspection, and RBAC through `check_permissions_with_all_roots`. [Usage and limits](graphql.md). |
 | [`src/manifest.blood`](../src/manifest.blood) | `/.well-known/agent.json`, OpenAPI 3.1, AsyncAPI 3.0 contract, Protobuf contract, and CLI route table. |
 | [`src/query_parser.blood`](../src/query_parser.blood), [`src/query_verify_tests.blood`](../src/query_verify_tests.blood) | Byte-for-byte [bloodanything](https://github.com/medlabib/bloodanything) port of [`ports/query_spec/query_spec.py`](../ports/query_spec/query_spec.py) and finite-state `verify.spec` check. |
-| [`src/transfusion_tests.blood`](../src/transfusion_tests.blood), [`src/wave_b_tests.blood`](../src/wave_b_tests.blood), [`src/fuzz_tests.blood`](../src/fuzz_tests.blood) | Unit and `MemFs` integration tests (migrations `v5`, rollback, scoped keys, tenancy, outbox, SSRF, approvals, `traceparent`, MCP) plus 4 seeded `verify.property` fuzz tests (`120` trials each). |
+| [`src/transfusion_tests.blood`](../src/transfusion_tests.blood), [`src/wave_b_tests.blood`](../src/wave_b_tests.blood), [`src/fuzz_tests.blood`](../src/fuzz_tests.blood) | Unit and `MemFs` integration tests (migrations `v6`, rollbacks, scoped keys, tenancy, outbox, SSRF, approvals, `traceparent`, MCP, security regressions) plus 4 seeded `verify.property` fuzz tests (`120` trials each). |
 
 ## Design notes
 
