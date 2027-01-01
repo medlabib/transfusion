@@ -1,0 +1,151 @@
+/// Unit tests for modular manage commands, strengthened MCP, and upgraded Admin UI pages.
+namespace transfusion
+
+test "manage startproject, startapp, makemigrations, and apps list" {
+    provide { std.sys.Host } {
+        let base = "target/tmp_manage_test"
+        let _ = try std.sys.Fs.remove_tree(base)
+        defer { let _ = try std.sys.Fs.remove_tree(base) }
+
+        assert startproject("..") is .Err
+        assert startproject(base) is .Ok
+        assert startproject(base) is .Err
+        assert startapp("blog", base) is .Ok
+        assert startapp("blog", base) is .Err
+        assert startapp("select", base) is .Err
+        assert make_migration_file("blog", "title:str,published:bool", "posts", base) is .Ok
+        assert make_migration_file("missing", "title:str", "init", base) is .Err
+        assert make_migration_file("blog", "badfield", "x", base) is .Err
+
+        let apps_res = list_installed_apps_json(base)
+        assert apps_res is .Ok(j) && j.contains("\"core\"") && j.contains("\"blog\"") && j.contains("\"migrations\":2")
+    }
+}
+
+test "manage showmigrations, dumpdata round-trip, deploy check, and changepassword" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let db = bsqlite.Database.open_writer("/manage_cli.db", "")?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("PRAGMA foreign_keys=ON;")?
+        let _ = migrate(mut db)?
+
+        let sm = show_migrations_text(mut db)
+        assert sm.contains("[X] 001_core_tables") && sm.contains("[X] 006_tenant_scoped_project_slug")
+
+        let _ = projects_create_for_tenant(mut db, "{\"name\":\"Alpha\",\"slug\":\"alpha\"}", false, "r1", "default")
+        let _ = projects_create_for_tenant(mut db, "{\"name\":\"Beta\",\"slug\":\"alpha\"}", false, "r2", "tenant_b")
+        let _ = items_create_for_tenant(mut db, "{\"title\":\"Task 1\",\"status\":\"open\",\"priority\":2,\"project_id\":1}", false, "r3", "default")
+
+        let dumped = dump_data_json(mut db)
+        assert dumped is .Ok(dj) && dj.contains("\"Alpha\"") && !dj.contains("\"Beta\"") && dj.contains("\"Task 1\"") && dj.contains("\"project_slug\":\"alpha\"")
+
+        let weak_cfg = empty_mcp_cfg(3600i64)
+        weak_cfg.require_auth = false
+        weak_cfg.host = "0.0.0.0"
+        weak_cfg.public_metrics = true
+        let bad_issues = deploy_check_issues(weak_cfg, 5i64)
+        assert bad_issues.len() >= 5u64
+
+        let good_cfg = empty_mcp_cfg(3600i64)
+        good_cfg.api_key = "0123456789abcdef0123456789abcdef"
+        good_cfg.cookie_secure = true
+        good_cfg.host = "0.0.0.0"
+        assert deploy_check_issues(good_cfg, SCHEMA_VERSION).is_empty()
+
+        let .Ok(uid) = create_user(mut db, "operator", "old-pass-123", "admin") else { assert false; return }
+        let .Some((tok, _)) = create_session(mut db, uid, "operator", "admin", 3600i64) else { assert false; return }
+        assert lookup_session(mut db, tok) is .Some(_)
+        assert change_user_password(mut db, "operator", "short") is .Err
+        assert change_user_password(mut db, "operator", "new-pass-456") is .Ok
+        assert lookup_session(mut db, tok) is .None
+        assert authenticate_user(mut db, "operator", "old-pass-123") is .None
+        assert authenticate_user(mut db, "operator", "new-pass-456") is .Some(_)
+    }
+}
+
+test "strengthened MCP tools, annotations, resources, templates, prompts, and RBAC" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let db = bsqlite.Database.open_writer("/manage_mcp.db", "")?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("PRAGMA foreign_keys=ON;")?
+        let _ = migrate(mut db)?
+        let _ = projects_create_for_tenant(mut db, "{\"name\":\"Crimson\",\"slug\":\"crimson\"}", false, "p1", "default")
+        let _ = projects_create_for_tenant(mut db, "{\"name\":\"Other\",\"slug\":\"crimson\"}", false, "p2", "tenant_b")
+        let _ = create_user(mut db, "alice", "alice-pass-99", "user")
+        let _ = create_user(mut db, "boss", "boss-pass-999", "admin")
+
+        let cfg = empty_mcp_cfg(3600i64)
+        cfg.encryption_key = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+
+        let (tl, _) = handle_mcp_jsonrpc_with_cfg(mut db, cfg, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}", "boss", "admin", "*", "default", "r1")
+        assert tl is .Some(s) && s.contains("readOnlyHint") && s.contains("create_api_key") && s.contains("toggle_user") && s.contains("describe_schema")
+
+        let (rt, _) = handle_mcp_jsonrpc_with_cfg(mut db, cfg, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"resources/templates/list\"}", "boss", "admin", "*", "default", "r2")
+        assert rt is .Some(s) && s.contains("transfusion://projects/{id}") && s.contains("transfusion://items/{id}")
+
+        let (r_ok, _) = handle_mcp_jsonrpc_with_cfg(mut db, cfg, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"resources/read\",\"params\":{\"uri\":\"transfusion://projects/1\"}}", "reader", "user", "read", "default", "r3")
+        assert r_ok is .Some(s) && s.contains("Crimson")
+        let (r_iso, _) = handle_mcp_jsonrpc_with_cfg(mut db, cfg, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"resources/read\",\"params\":{\"uri\":\"transfusion://projects/1\"}}", "reader", "user", "read", "tenant_b", "r4")
+        assert r_iso is .Some(s) && s.contains("-32002")
+        let (r_sdl, _) = handle_mcp_jsonrpc_with_cfg(mut db, cfg, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"resources/read\",\"params\":{\"uri\":\"transfusion://graphql/schema\"}}", "reader", "user", "read", "default", "r5")
+        assert r_sdl is .Some(s) && s.contains("text/plain")
+
+        let (pl, _) = handle_mcp_jsonrpc_with_cfg(mut db, cfg, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"prompts/list\"}", "reader", "user", "read", "default", "r6")
+        assert pl is .Some(s) && s.contains("safe_delete_workflow")
+        let (pg_bad, _) = handle_mcp_jsonrpc_with_cfg(mut db, cfg, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"prompts/get\",\"params\":{\"name\":\"triage_items\",\"arguments\":{\"status\":\"evil\"}}}", "reader", "user", "read", "default", "r7")
+        assert pg_bad is .Some(s) && s.contains("-32602")
+        let (pg_ok, _) = handle_mcp_jsonrpc_with_cfg(mut db, cfg, "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"prompts/get\",\"params\":{\"name\":\"safe_delete_workflow\",\"arguments\":{\"resource\":\"item\",\"id\":\"7\"}}}", "reader", "user", "read", "default", "r8")
+        assert pg_ok is .Some(s) && s.contains("request_approval")
+
+        let (sc, _) = handle_mcp_jsonrpc_with_cfg(mut db, cfg, "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"describe_schema\",\"arguments\":{\"format\":\"openapi\"}}}", "reader", "user", "read", "default", "r9")
+        assert sc is .Some(s) && s.contains("structuredContent") && s.contains("3.1.0")
+
+        let (lu_deny, _) = handle_mcp_jsonrpc_with_cfg(mut db, cfg, "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"list_users\",\"arguments\":{}}}", "a", "admin", "*", "tenant_b", "r10")
+        assert lu_deny is .Some(s) && s.contains("-32003")
+        let (lu_ok, _) = handle_mcp_jsonrpc_with_cfg(mut db, cfg, "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"list_users\",\"arguments\":{}}}", "boss", "admin", "*", "default", "r11")
+        assert lu_ok is .Some(s) && s.contains("alice") && !s.contains("argon2id")
+
+        let (self_off, _) = handle_mcp_jsonrpc_with_cfg(mut db, cfg, "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{\"name\":\"toggle_user\",\"arguments\":{\"id\":2,\"active\":false}}}", "boss", "admin", "*", "default", "r12")
+        assert self_off is .Some(s) && s.contains("-32602")
+        let (tog_ok, _) = handle_mcp_jsonrpc_with_cfg(mut db, cfg, "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"tools/call\",\"params\":{\"name\":\"toggle_user\",\"arguments\":{\"id\":1,\"active\":false}}}", "boss", "admin", "*", "default", "r13")
+        assert tog_ok is .Some(s) && s.contains("\"is_active\":false")
+
+        let (ak_c, _) = handle_mcp_jsonrpc_with_cfg(mut db, cfg, "{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"tools/call\",\"params\":{\"name\":\"create_api_key\",\"arguments\":{\"name\":\"mcp-k\",\"role\":\"agent\",\"scopes\":\"read\",\"tenant_id\":\"tenant_z\",\"ttl_s\":300}}}", "boss", "admin", "*", "default", "r14")
+        assert ak_c is .Some(s) && s.contains("tf_")
+        let (ak_r, _) = handle_mcp_jsonrpc_with_cfg(mut db, cfg, "{\"jsonrpc\":\"2.0\",\"id\":15,\"method\":\"tools/call\",\"params\":{\"name\":\"revoke_api_key\",\"arguments\":{\"id\":1}}}", "boss", "admin", "*", "default", "r15")
+        assert ak_r is .Some(s) && s.contains("\"revoked\":true")
+        let (ak_l, _) = handle_mcp_jsonrpc_with_cfg(mut db, cfg, "{\"jsonrpc\":\"2.0\",\"id\":16,\"method\":\"tools/call\",\"params\":{\"name\":\"list_api_keys\",\"arguments\":{}}}", "boss", "admin", "*", "default", "r16")
+        assert ak_l is .Some(s) && s.contains("mcp-k") && !s.contains("key_hash")
+
+        let (ob_l, _) = handle_mcp_jsonrpc_with_cfg(mut db, cfg, "{\"jsonrpc\":\"2.0\",\"id\":17,\"method\":\"tools/call\",\"params\":{\"name\":\"list_outbox\",\"arguments\":{}}}", "boss", "admin", "*", "default", "r17")
+        assert ob_l is .Some(s) && s.contains("\"events\"")
+        let (wh_l, _) = handle_mcp_jsonrpc_with_cfg(mut db, cfg, "{\"jsonrpc\":\"2.0\",\"id\":18,\"method\":\"tools/call\",\"params\":{\"name\":\"list_webhooks\",\"arguments\":{}}}", "boss", "admin", "*", "default", "r18")
+        assert wh_l is .Some(s) && s.contains("\"webhooks\"")
+        let (ap_l, _) = handle_mcp_jsonrpc_with_cfg(mut db, cfg, "{\"jsonrpc\":\"2.0\",\"id\":19,\"method\":\"tools/call\",\"params\":{\"name\":\"list_approvals\",\"arguments\":{}}}", "boss", "admin", "*", "default", "r19")
+        assert ap_l is .Some(s) && s.contains("\"approvals\"")
+    }
+}
+
+test "upgraded blood-themed admin UI pages render safely and escape untrusted text" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let db = bsqlite.Database.open_writer("/manage_ui.db", "")?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("PRAGMA foreign_keys=ON;")?
+        let _ = migrate(mut db)?
+
+        let dash = render_dashboard(mut db, "boss", "csrf1", 3u64)
+        assert dash.contains("color-scheme") && dash.contains("aria-current=\"page\"") && dash.contains("/admin/api-keys") && dash.contains("/admin/outbox") && dash.contains("/admin/webhooks") && dash.contains("/admin/approvals")
+
+        let ob = render_outbox_page(mut db, "boss", "csrf1", "<script>bad</script>")
+        assert ob.contains("&lt;script&gt;bad&lt;/script&gt;") && !ob.contains("<script>bad</script>")
+
+        let wh = render_webhooks_page(mut db, "boss", "csrf1", "", false)
+        assert wh.contains("TRANSFUSION_ENCRYPTION_KEY") && wh.contains("type=\"password\"")
+
+        let ap = render_approvals_page(mut db, "boss", "csrf1", "")
+        assert ap.contains("No approval requests yet.")
+
+        let ak = render_api_keys_page(mut db, "boss", "csrf1", "", "tf_<raw>")
+        assert ak.contains("tf_&lt;raw&gt;") && !ak.contains("tf_<raw>")
+    }
+}

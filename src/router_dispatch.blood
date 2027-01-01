@@ -530,16 +530,16 @@ fn handle_admin_route(
         }
     }
     if m is .Get && path == "/admin/jobs" {
-        if auth.role != "admin" {
-            write_html_response(mut tx, 403u16, "<h1>403 Forbidden</h1><p>Admin role required.</p>", request_id, [], date, close)
+        if auth.role != "admin" || auth.tenant_id != "default" {
+            write_html_response(mut tx, 403u16, "<h1>403 Forbidden</h1><p>Default-tenant admin role required.</p>", request_id, [], date, close)
             return
         }
         write_html_response(mut tx, 200u16, render_jobs_page(mut h.db, auth.actor, auth.csrf_token), request_id, [], date, close)
         return
     }
     if m is .Post && path == "/admin/jobs/run" {
-        if auth.role != "admin" {
-            write_html_response(mut tx, 403u16, "<h1>403 Forbidden</h1><p>Admin role required.</p>", request_id, [], date, close)
+        if auth.role != "admin" || auth.tenant_id != "default" {
+            write_html_response(mut tx, 403u16, "<h1>403 Forbidden</h1><p>Default-tenant admin role required.</p>", request_id, [], date, close)
             return
         }
         let _ = run_due_jobs(mut h.db, h.cfg.idempotency_ttl_s, true)
@@ -547,17 +547,148 @@ fn handle_admin_route(
         write_redirect(mut tx, "/admin/jobs", request_id, [], date, close)
         return
     }
+    if m is .Post {
+        if parse_admin_action_id(path, "/admin/jobs/", "/replay") is .Some(jid) {
+            if auth.role != "admin" || auth.tenant_id != "default" {
+                write_html_response(mut tx, 403u16, "<h1>403 Forbidden</h1><p>Default-tenant admin role required.</p>", request_id, [], date, close)
+                return
+            }
+            let ok = replay_dead_letter_job(mut h.db, jid)
+            let _ = try record_audit(mut h.db, request_id, auth.actor, "admin.replay_job", "transfusion_jobs", "${jid}", false, if ok { 303u16 } else { 404u16 })
+            write_redirect(mut tx, "/admin/jobs", request_id, [], date, close)
+            return
+        }
+    }
+    if m is .Get && path == "/admin/outbox" {
+        if auth.role != "admin" || auth.tenant_id != "default" {
+            write_html_response(mut tx, 403u16, "<h1>403 Forbidden</h1><p>Default-tenant admin role required.</p>", request_id, [], date, close)
+            return
+        }
+        write_html_response(mut tx, 200u16, render_outbox_page(mut h.db, auth.actor, auth.csrf_token, ""), request_id, [], date, close)
+        return
+    }
+    if m is .Post {
+        if parse_admin_action_id(path, "/admin/outbox/", "/replay") is .Some(oid) {
+            if auth.role != "admin" || auth.tenant_id != "default" {
+                write_html_response(mut tx, 403u16, "<h1>403 Forbidden</h1><p>Default-tenant admin role required.</p>", request_id, [], date, close)
+                return
+            }
+            let ok = replay_outbox_event(mut h.db, oid)
+            let _ = try record_audit(mut h.db, request_id, auth.actor, "admin.replay_outbox", "transfusion_outbox", "${oid}", false, if ok { 303u16 } else { 404u16 })
+            if ok {
+                write_redirect(mut tx, "/admin/outbox", request_id, [], date, close)
+            } else {
+                write_html_response(mut tx, 404u16, render_outbox_page(mut h.db, auth.actor, auth.csrf_token, "Dead-letter outbox event not found."), request_id, [], date, close)
+            }
+            return
+        }
+    }
+    if path == "/admin/webhooks" {
+        if auth.role != "admin" || auth.tenant_id != "default" {
+            write_html_response(mut tx, 403u16, "<h1>403 Forbidden</h1><p>Default-tenant admin role required.</p>", request_id, [], date, close)
+            return
+        }
+        let enc_ok = h.cfg.encryption_key.len() == 64u64
+        if m is .Get {
+            write_html_response(mut tx, 200u16, render_webhooks_page(mut h.db, auth.actor, auth.csrf_token, "", enc_ok), request_id, [], date, close)
+            return
+        }
+        if m is .Post {
+            let url = form.lookup("url") ?? ""
+            let secret = form.lookup("secret") ?? ""
+            let events = (form.lookup("events") ?? "*").trim()
+            let ev_val = if events.is_empty() { "*" } else { events }
+            let body = "{\"url\":${json_quote(url)},\"secret\":${json_quote(secret)},\"events\":${json_quote(ev_val)}}"
+            let r = create_webhook(mut h.db, h.cfg, body, request_id)
+            let _ = try record_audit(mut h.db, request_id, auth.actor, "admin.create_webhook", "transfusion_webhooks", r.target_id, false, r.status)
+            if r.status < 300u16 {
+                write_redirect(mut tx, "/admin/webhooks", request_id, [], date, close)
+            } else {
+                write_html_response(mut tx, r.status, render_webhooks_page(mut h.db, auth.actor, auth.csrf_token, "Could not create webhook (check HTTPS :443 URL, 16+ char secret, and TRANSFUSION_ENCRYPTION_KEY).", enc_ok), request_id, [], date, close)
+            }
+            return
+        }
+    }
+    if m is .Get && path == "/admin/approvals" {
+        if auth.role != "admin" || auth.tenant_id != "default" {
+            write_html_response(mut tx, 403u16, "<h1>403 Forbidden</h1><p>Default-tenant admin role required.</p>", request_id, [], date, close)
+            return
+        }
+        write_html_response(mut tx, 200u16, render_approvals_page(mut h.db, auth.actor, auth.csrf_token, ""), request_id, [], date, close)
+        return
+    }
+    if m is .Post {
+        if parse_admin_action_id(path, "/admin/approvals/", "/approve") is .Some(aid) {
+            if auth.role != "admin" || auth.tenant_id != "default" {
+                write_html_response(mut tx, 403u16, "<h1>403 Forbidden</h1><p>Default-tenant admin role required.</p>", request_id, [], date, close)
+                return
+            }
+            let ok = approve_action(mut h.db, aid)
+            let _ = try record_audit(mut h.db, request_id, auth.actor, "admin.approve_action", "transfusion_approvals", "${aid}", false, if ok { 303u16 } else { 404u16 })
+            if ok {
+                write_redirect(mut tx, "/admin/approvals", request_id, [], date, close)
+            } else {
+                write_html_response(mut tx, 404u16, render_approvals_page(mut h.db, auth.actor, auth.csrf_token, "Pending approval not found or expired."), request_id, [], date, close)
+            }
+            return
+        }
+    }
+    if path == "/admin/api-keys" {
+        if auth.role != "admin" || auth.tenant_id != "default" {
+            write_html_response(mut tx, 403u16, "<h1>403 Forbidden</h1><p>Default-tenant admin role required.</p>", request_id, [], date, close)
+            return
+        }
+        if m is .Get {
+            write_html_response(mut tx, 200u16, render_api_keys_page(mut h.db, auth.actor, auth.csrf_token, "", ""), request_id, [], date, close)
+            return
+        }
+        if m is .Post {
+            let name = form.lookup("name") ?? ""
+            let role = form.lookup("role") ?? "agent"
+            let scopes = form.lookup("scopes") ?? "read,write"
+            let tenant = form.lookup("tenant_id") ?? "default"
+            let ttl_s = (form.lookup("ttl_s") ?? "86400").trim()
+            let ttl = if ttl_s.is_empty() { 0i64 } else {
+                std.num.parse_i64(ttl_s) catch {
+                    _ => {
+                        write_html_response(mut tx, 400u16, render_api_keys_page(mut h.db, auth.actor, auth.csrf_token, "TTL must be a non-negative integer.", ""), request_id, [], date, close)
+                        return
+                    },
+                }
+            }
+            match create_api_key(mut h.db, name, role, scopes, tenant, ttl) {
+                .Ok((kid, raw_key)) => {
+                    let _ = try record_audit(mut h.db, request_id, auth.actor, "admin.create_api_key", "transfusion_api_keys", "${kid}", false, 201u16)
+                    write_html_response(mut tx, 201u16, render_api_keys_page(mut h.db, auth.actor, auth.csrf_token, "", raw_key), request_id, [], date, close)
+                },
+                .Err(msg) => write_html_response(mut tx, 400u16, render_api_keys_page(mut h.db, auth.actor, auth.csrf_token, msg, ""), request_id, [], date, close),
+            }
+            return
+        }
+    }
+    if m is .Post {
+        if parse_admin_action_id(path, "/admin/api-keys/", "/revoke") is .Some(kid) {
+            if auth.role != "admin" || auth.tenant_id != "default" {
+                write_html_response(mut tx, 403u16, "<h1>403 Forbidden</h1><p>Default-tenant admin role required.</p>", request_id, [], date, close)
+                return
+            }
+            let ok = revoke_api_key(mut h.db, kid)
+            let _ = try record_audit(mut h.db, request_id, auth.actor, "admin.revoke_api_key", "transfusion_api_keys", "${kid}", false, if ok { 303u16 } else { 404u16 })
+            write_redirect(mut tx, "/admin/api-keys", request_id, [], date, close)
+            return
+        }
+    }
     if m is .Get && path == "/admin/audit" {
-        if auth.role != "admin" {
-            write_html_response(mut tx, 403u16, "<h1>403 Forbidden</h1><p>Admin role required.</p>", request_id, [], date, close)
+        if auth.role != "admin" || auth.tenant_id != "default" {
+            write_html_response(mut tx, 403u16, "<h1>403 Forbidden</h1><p>Default-tenant admin role required.</p>", request_id, [], date, close)
             return
         }
         write_html_response(mut tx, 200u16, render_audit_page(mut h.db, auth.actor, auth.csrf_token), request_id, [], date, close)
         return
     }
     if path == "/admin/users" {
-        if auth.role != "admin" {
-            write_html_response(mut tx, 403u16, "<h1>403 Forbidden</h1><p>Admin role required.</p>", request_id, [], date, close)
+        if auth.role != "admin" || auth.tenant_id != "default" {
+            write_html_response(mut tx, 403u16, "<h1>403 Forbidden</h1><p>Default-tenant admin role required.</p>", request_id, [], date, close)
             return
         }
         if m is .Get {
@@ -580,12 +711,20 @@ fn handle_admin_route(
     }
     if m is .Post {
         if parse_admin_action_id(path, "/admin/users/", "/toggle") is .Some(uid) {
-            if auth.role != "admin" {
-                write_html_response(mut tx, 403u16, "<h1>403 Forbidden</h1><p>Admin role required.</p>", request_id, [], date, close)
+            if auth.role != "admin" || auth.tenant_id != "default" {
+                write_html_response(mut tx, 403u16, "<h1>403 Forbidden</h1><p>Default-tenant admin role required.</p>", request_id, [], date, close)
                 return
             }
             let act_s = (form.lookup("active") ?? "0").trim()
             let want_active = act_s == "1"
+            if !want_active {
+                if lookup_username_by_id(mut h.db, uid) is .Some(uname) {
+                    if uname == auth.actor {
+                        write_html_response(mut tx, 400u16, render_users_page(mut h.db, auth.actor, auth.csrf_token, "Cannot deactivate your own active account."), request_id, [], date, close)
+                        return
+                    }
+                }
+            }
             let ok = set_user_active(mut h.db, uid, want_active)
             let _ = try record_audit(mut h.db, request_id, auth.actor, "admin.toggle_user", "transfusion_users", "${uid}", false, if ok { 303u16 } else { 404u16 })
             write_redirect(mut tx, "/admin/users", request_id, [], date, close)
@@ -1421,7 +1560,7 @@ fn dispatch_request(
             write_json_response(mut tx, 415u16, error_envelope("unsupported_media_type", "Content-Type must be application/json", "Send 'Content-Type: application/json'.", false, request_id), request_id, false, date, close)
             return
         }
-        let (rpc_opt, mutated) = handle_mcp_jsonrpc_scoped(mut h.db, body_str, auth.actor, auth.role, auth.scopes, auth.tenant_id, h.cfg.idempotency_ttl_s, request_id)
+        let (rpc_opt, mutated) = handle_mcp_jsonrpc_with_cfg(mut h.db, h.cfg, body_str, auth.actor, auth.role, auth.scopes, auth.tenant_id, request_id)
         if mutated { h.query_cache.clear() }
         match rpc_opt {
             .Some(rpc_body) => write_json_response(mut tx, 200u16, rpc_body, request_id, false, date, close),

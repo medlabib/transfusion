@@ -1,8 +1,9 @@
-/// Agent-first MCP JSON-RPC 2.0 dispatcher sharing models.blood, projects.blood, jobs.blood, and db.blood.
+/// Agent-first MCP JSON-RPC 2.0 dispatcher sharing models, projects, jobs, auth, users, and db helpers.
 namespace transfusion
 
 const MCP_PROTOCOL_VERSION: str = "2026-07-28"
 const MAX_MCP_QUERY_BYTES: u64 = 4096u64
+const MAX_MCP_ID_BYTES: u64 = 256u64
 
 fn rpc_ok(id_raw: str, result_json: str) -> str {
     "{\"jsonrpc\":\"2.0\",\"id\":${id_raw},\"result\":${result_json}}"
@@ -14,21 +15,93 @@ fn rpc_err(id_raw: str, code: i64, message: str) -> str {
 
 fn mcp_tool_result(reply: ModelReply) -> str {
     let is_err = reply.status >= 400u16
+    let trimmed = reply.body.trim()
+    let has_struct = trimmed.starts_with("{")
     let out = std.bytes.Bytes.new()
     out.push_str("{\"content\":[{\"type\":\"text\",\"text\":")
     push_json_str(mut out, reply.body)
-    out.push_str("}],\"isError\":")
+    out.push_str("}]")
+    if has_struct {
+        out.push_str(",\"structuredContent\":")
+        out.push_str(trimmed)
+    }
+    out.push_str(",\"isError\":")
     out.push_str(if is_err { "true" } else { "false" })
     out.push_str("}")
     out.to_str() ?? "{\"content\":[],\"isError\":true}"
 }
 
+fn push_tool_def(
+    mut out: std.bytes.Bytes,
+    first: bool,
+    name: str,
+    desc: str,
+    schema_json: str,
+    read_only: bool,
+    destructive: bool,
+    idempotent: bool,
+) {
+    if !first { out.push_str(",") }
+    out.push_str("{\"name\":")
+    push_json_str(mut out, name)
+    out.push_str(",\"description\":")
+    push_json_str(mut out, desc)
+    out.push_str(",\"inputSchema\":")
+    out.push_str(schema_json)
+    out.push_str(",\"annotations\":{\"readOnlyHint\":")
+    out.push_str(if read_only { "true" } else { "false" })
+    out.push_str(",\"destructiveHint\":")
+    out.push_str(if destructive { "true" } else { "false" })
+    out.push_str(",\"idempotentHint\":")
+    out.push_str(if idempotent { "true" } else { "false" })
+    out.push_str(",\"openWorldHint\":false}}")
+}
+
 pub fn mcp_tools_list_json() -> str {
-    "{\"tools\":[{\"name\":\"list_projects\",\"description\":\"List projects with query_spec filters.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"dry_run\":{\"type\":\"boolean\"}}}},{\"name\":\"get_project\",\"description\":\"Fetch one project by numeric id.\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"id\"],\"properties\":{\"id\":{\"type\":\"integer\",\"minimum\":1}}}},{\"name\":\"create_project\",\"description\":\"Create a project.\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"name\",\"slug\"],\"properties\":{\"name\":{\"type\":\"string\"},\"slug\":{\"type\":\"string\"},\"description\":{\"type\":\"string\"},\"dry_run\":{\"type\":\"boolean\"},\"idempotency_key\":{\"type\":\"string\"}}}},{\"name\":\"update_project\",\"description\":\"Update fields on an existing project.\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"id\"],\"properties\":{\"id\":{\"type\":\"integer\",\"minimum\":1},\"name\":{\"type\":\"string\"},\"description\":{\"type\":\"string\"},\"dry_run\":{\"type\":\"boolean\"},\"idempotency_key\":{\"type\":\"string\"}}}},{\"name\":\"delete_project\",\"description\":\"Delete a project by id.\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"id\"],\"properties\":{\"id\":{\"type\":\"integer\",\"minimum\":1},\"dry_run\":{\"type\":\"boolean\"},\"idempotency_key\":{\"type\":\"string\"},\"approval_token\":{\"type\":\"string\"},\"require_approval\":{\"type\":\"boolean\"}}}},{\"name\":\"list_items\",\"description\":\"List items with Django-style query filters, sort, limit, offset, and dry_run.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"dry_run\":{\"type\":\"boolean\"}}}},{\"name\":\"get_item\",\"description\":\"Fetch one item by numeric id.\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"id\"],\"properties\":{\"id\":{\"type\":\"integer\",\"minimum\":1}}}},{\"name\":\"create_item\",\"description\":\"Create an item. Supports dry_run preview and project_id FK.\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"title\"],\"properties\":{\"title\":{\"type\":\"string\"},\"status\":{\"type\":\"string\",\"enum\":[\"open\",\"in_progress\",\"done\"]},\"priority\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":5},\"notes\":{\"type\":\"string\"},\"project_id\":{\"type\":\"integer\",\"minimum\":1},\"dry_run\":{\"type\":\"boolean\"},\"idempotency_key\":{\"type\":\"string\"}}}},{\"name\":\"update_item\",\"description\":\"Update fields on an existing item.\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"id\"],\"properties\":{\"id\":{\"type\":\"integer\",\"minimum\":1},\"title\":{\"type\":\"string\"},\"status\":{\"type\":\"string\",\"enum\":[\"open\",\"in_progress\",\"done\"]},\"priority\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":5},\"notes\":{\"type\":\"string\"},\"project_id\":{\"type\":\"integer\",\"minimum\":1},\"dry_run\":{\"type\":\"boolean\"},\"idempotency_key\":{\"type\":\"string\"}}}},{\"name\":\"delete_item\",\"description\":\"Delete an item by id.\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"id\"],\"properties\":{\"id\":{\"type\":\"integer\",\"minimum\":1},\"dry_run\":{\"type\":\"boolean\"},\"idempotency_key\":{\"type\":\"string\"},\"approval_token\":{\"type\":\"string\"},\"require_approval\":{\"type\":\"boolean\"}}}},{\"name\":\"list_jobs\",\"description\":\"List background jobs.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":200}}}},{\"name\":\"enqueue_job\",\"description\":\"Enqueue prune_idempotency, prune_sessions, or noop job.\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"name\"],\"properties\":{\"name\":{\"type\":\"string\"},\"cron_expr\":{\"type\":\"string\"},\"payload\":{\"type\":\"string\"}}}},{\"name\":\"run_jobs\",\"description\":\"Run due or pending jobs immediately.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"force\":{\"type\":\"boolean\"}}}},{\"name\":\"list_audit\",\"description\":\"List recent append-only audit events.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":200}}}},{\"name\":\"request_approval\",\"description\":\"Request a single-use approval token for a sensitive action.\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"action\",\"target_id\"],\"properties\":{\"action\":{\"type\":\"string\"},\"target_id\":{\"type\":\"string\"},\"ttl_s\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":3600}}}},{\"name\":\"approve_action\",\"description\":\"Approve a pending approval request (admin only).\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"approval_id\"],\"properties\":{\"approval_id\":{\"type\":\"integer\",\"minimum\":1}}}}]}"
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"tools\":[")
+    push_tool_def(mut out, true, "list_projects", "List projects with query_spec filters.", "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"maxLength\":4096},\"dry_run\":{\"type\":\"boolean\"}}}", true, false, true)
+    push_tool_def(mut out, false, "get_project", "Fetch one project by numeric id.", "{\"type\":\"object\",\"required\":[\"id\"],\"properties\":{\"id\":{\"type\":\"integer\",\"minimum\":1}}}", true, false, true)
+    push_tool_def(mut out, false, "create_project", "Create a project.", "{\"type\":\"object\",\"required\":[\"name\",\"slug\"],\"properties\":{\"name\":{\"type\":\"string\",\"minLength\":1},\"slug\":{\"type\":\"string\",\"minLength\":1},\"description\":{\"type\":\"string\"},\"dry_run\":{\"type\":\"boolean\"},\"idempotency_key\":{\"type\":\"string\",\"maxLength\":128}}}", false, false, false)
+    push_tool_def(mut out, false, "update_project", "Update fields on an existing project.", "{\"type\":\"object\",\"required\":[\"id\"],\"properties\":{\"id\":{\"type\":\"integer\",\"minimum\":1},\"name\":{\"type\":\"string\"},\"description\":{\"type\":\"string\"},\"dry_run\":{\"type\":\"boolean\"},\"idempotency_key\":{\"type\":\"string\",\"maxLength\":128}}}", false, false, true)
+    push_tool_def(mut out, false, "delete_project", "Delete a project by id.", "{\"type\":\"object\",\"required\":[\"id\"],\"properties\":{\"id\":{\"type\":\"integer\",\"minimum\":1},\"dry_run\":{\"type\":\"boolean\"},\"idempotency_key\":{\"type\":\"string\",\"maxLength\":128},\"approval_token\":{\"type\":\"string\"},\"require_approval\":{\"type\":\"boolean\"}}}", false, true, true)
+    push_tool_def(mut out, false, "list_items", "List items with Django-style query filters, sort, limit, offset, and dry_run.", "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"maxLength\":4096},\"dry_run\":{\"type\":\"boolean\"}}}", true, false, true)
+    push_tool_def(mut out, false, "get_item", "Fetch one item by numeric id.", "{\"type\":\"object\",\"required\":[\"id\"],\"properties\":{\"id\":{\"type\":\"integer\",\"minimum\":1}}}", true, false, true)
+    push_tool_def(mut out, false, "create_item", "Create an item. Supports dry_run preview and project_id FK.", "{\"type\":\"object\",\"required\":[\"title\"],\"properties\":{\"title\":{\"type\":\"string\",\"minLength\":1},\"status\":{\"type\":\"string\",\"enum\":[\"open\",\"in_progress\",\"done\"]},\"priority\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":5},\"notes\":{\"type\":\"string\"},\"project_id\":{\"type\":\"integer\",\"minimum\":1},\"dry_run\":{\"type\":\"boolean\"},\"idempotency_key\":{\"type\":\"string\",\"maxLength\":128}}}", false, false, false)
+    push_tool_def(mut out, false, "update_item", "Update fields on an existing item.", "{\"type\":\"object\",\"required\":[\"id\"],\"properties\":{\"id\":{\"type\":\"integer\",\"minimum\":1},\"title\":{\"type\":\"string\"},\"status\":{\"type\":\"string\",\"enum\":[\"open\",\"in_progress\",\"done\"]},\"priority\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":5},\"notes\":{\"type\":\"string\"},\"project_id\":{\"type\":\"integer\",\"minimum\":1},\"dry_run\":{\"type\":\"boolean\"},\"idempotency_key\":{\"type\":\"string\",\"maxLength\":128}}}", false, false, true)
+    push_tool_def(mut out, false, "delete_item", "Delete an item by id.", "{\"type\":\"object\",\"required\":[\"id\"],\"properties\":{\"id\":{\"type\":\"integer\",\"minimum\":1},\"dry_run\":{\"type\":\"boolean\"},\"idempotency_key\":{\"type\":\"string\",\"maxLength\":128},\"approval_token\":{\"type\":\"string\"},\"require_approval\":{\"type\":\"boolean\"}}}", false, true, true)
+    push_tool_def(mut out, false, "describe_schema", "Inspect Transfusion API/model contracts offline (openapi, graphql, json, agent, asyncapi, proto).", "{\"type\":\"object\",\"properties\":{\"format\":{\"type\":\"string\",\"enum\":[\"openapi\",\"graphql\",\"json\",\"agent\",\"asyncapi\",\"proto\"]}}}", true, false, true)
+    push_tool_def(mut out, false, "list_jobs", "List background jobs (default-tenant admin/agent).", "{\"type\":\"object\",\"properties\":{\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":200}}}", true, false, true)
+    push_tool_def(mut out, false, "enqueue_job", "Enqueue prune_idempotency, prune_sessions, or noop job (default-tenant admin/agent).", "{\"type\":\"object\",\"required\":[\"name\"],\"properties\":{\"name\":{\"type\":\"string\"},\"cron_expr\":{\"type\":\"string\"},\"payload\":{\"type\":\"string\"}}}", false, false, false)
+    push_tool_def(mut out, false, "run_jobs", "Run due or pending jobs immediately (default-tenant admin/agent).", "{\"type\":\"object\",\"properties\":{\"force\":{\"type\":\"boolean\"}}}", false, false, false)
+    push_tool_def(mut out, false, "replay_job", "Replay a dead-letter background job by id (default-tenant admin/agent).", "{\"type\":\"object\",\"required\":[\"id\"],\"properties\":{\"id\":{\"type\":\"integer\",\"minimum\":1}}}", false, false, true)
+    push_tool_def(mut out, false, "list_outbox", "List transactional outbox events (default-tenant admin/agent).", "{\"type\":\"object\",\"properties\":{\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":200}}}", true, false, true)
+    push_tool_def(mut out, false, "replay_outbox", "Replay a dead-letter outbox event by id (default-tenant admin/agent).", "{\"type\":\"object\",\"required\":[\"id\"],\"properties\":{\"id\":{\"type\":\"integer\",\"minimum\":1}}}", false, false, true)
+    push_tool_def(mut out, false, "list_webhooks", "List registered HTTPS webhook subscriptions without secrets (default-tenant admin/agent).", "{\"type\":\"object\",\"properties\":{\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":200}}}", true, false, true)
+    push_tool_def(mut out, false, "create_webhook", "Register an HTTPS :443 webhook with encrypted HMAC-SHA256 signing secret (default-tenant admin/agent).", "{\"type\":\"object\",\"required\":[\"url\",\"secret\"],\"properties\":{\"url\":{\"type\":\"string\"},\"secret\":{\"type\":\"string\",\"minLength\":16},\"events\":{\"type\":\"string\"}}}", false, false, false)
+    push_tool_def(mut out, false, "list_audit", "List recent append-only audit events (default-tenant admin/agent).", "{\"type\":\"object\",\"properties\":{\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":200}}}", true, false, true)
+    push_tool_def(mut out, false, "list_api_keys", "List scoped API key metadata without key hashes (default-tenant admin).", "{\"type\":\"object\",\"properties\":{\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":200}}}", true, false, true)
+    push_tool_def(mut out, false, "create_api_key", "Create a scoped tenant-bound tf_ API key (default-tenant admin; raw key returned once).", "{\"type\":\"object\",\"required\":[\"name\",\"role\",\"scopes\"],\"properties\":{\"name\":{\"type\":\"string\",\"minLength\":1},\"role\":{\"type\":\"string\",\"enum\":[\"admin\",\"user\",\"agent\"]},\"scopes\":{\"type\":\"string\"},\"tenant_id\":{\"type\":\"string\"},\"ttl_s\":{\"type\":\"integer\",\"minimum\":0}}}", false, false, false)
+    push_tool_def(mut out, false, "revoke_api_key", "Revoke a scoped API key by id (default-tenant admin).", "{\"type\":\"object\",\"required\":[\"id\"],\"properties\":{\"id\":{\"type\":\"integer\",\"minimum\":1}}}", false, true, true)
+    push_tool_def(mut out, false, "list_users", "List user accounts without password hashes (default-tenant admin).", "{\"type\":\"object\",\"properties\":{\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":200}}}", true, false, true)
+    push_tool_def(mut out, false, "toggle_user", "Activate or deactivate a user account; deactivating revokes sessions (default-tenant admin).", "{\"type\":\"object\",\"required\":[\"id\",\"active\"],\"properties\":{\"id\":{\"type\":\"integer\",\"minimum\":1},\"active\":{\"type\":\"boolean\"}}}", false, true, true)
+    push_tool_def(mut out, false, "list_approvals", "List approval requests (default-tenant admin/agent).", "{\"type\":\"object\",\"properties\":{\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":200}}}", true, false, true)
+    push_tool_def(mut out, false, "request_approval", "Request a single-use approval token for a sensitive action.", "{\"type\":\"object\",\"required\":[\"action\",\"target_id\"],\"properties\":{\"action\":{\"type\":\"string\"},\"target_id\":{\"type\":\"string\"},\"ttl_s\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":3600}}}", false, false, false)
+    push_tool_def(mut out, false, "approve_action", "Approve a pending approval request (default-tenant admin).", "{\"type\":\"object\",\"required\":[\"approval_id\"],\"properties\":{\"approval_id\":{\"type\":\"integer\",\"minimum\":1}}}", false, false, true)
+    out.push_str("]}")
+    out.to_str() ?? "{\"tools\":[]}"
 }
 
 pub fn mcp_resources_list_json() -> str {
-    "{\"resources\":[{\"uri\":\"transfusion://manifest\",\"name\":\"Agent Manifest\",\"mimeType\":\"application/json\"},{\"uri\":\"transfusion://openapi\",\"name\":\"OpenAPI 3.1 Spec\",\"mimeType\":\"application/json\"},{\"uri\":\"transfusion://audit\",\"name\":\"Audit Log\",\"mimeType\":\"application/json\"}]}"
+    "{\"resources\":[{\"uri\":\"transfusion://manifest\",\"name\":\"Agent Manifest\",\"mimeType\":\"application/json\"},{\"uri\":\"transfusion://openapi\",\"name\":\"OpenAPI 3.1 Spec\",\"mimeType\":\"application/json\"},{\"uri\":\"transfusion://audit\",\"name\":\"Audit Log\",\"mimeType\":\"application/json\"},{\"uri\":\"transfusion://schemas\",\"name\":\"JSON Schema Catalog\",\"mimeType\":\"application/json\"},{\"uri\":\"transfusion://graphql/schema\",\"name\":\"GraphQL SDL\",\"mimeType\":\"text/plain\"},{\"uri\":\"transfusion://asyncapi\",\"name\":\"AsyncAPI 3.0 Spec\",\"mimeType\":\"application/json\"},{\"uri\":\"transfusion://proto\",\"name\":\"Protobuf Contract\",\"mimeType\":\"text/plain\"}]}"
+}
+
+pub fn mcp_resource_templates_json() -> str {
+    "{\"resourceTemplates\":[{\"uriTemplate\":\"transfusion://projects/{id}\",\"name\":\"Project by ID\",\"mimeType\":\"application/json\"},{\"uriTemplate\":\"transfusion://items/{id}\",\"name\":\"Item by ID\",\"mimeType\":\"application/json\"}]}"
+}
+
+pub fn mcp_prompts_list_json() -> str {
+    "{\"prompts\":[{\"name\":\"triage_items\",\"description\":\"Inspect items and propose prioritized updates with dry_run previews first.\",\"arguments\":[{\"name\":\"status\",\"description\":\"Optional status filter (open, in_progress, done).\",\"required\":false}]},{\"name\":\"safe_delete_workflow\",\"description\":\"Request approval, confirm approval, then delete a project or item with require_approval=true.\",\"arguments\":[{\"name\":\"resource\",\"description\":\"project or item\",\"required\":true},{\"name\":\"id\",\"description\":\"Numeric record ID\",\"required\":true}]},{\"name\":\"audit_summary\",\"description\":\"Summarize recent audit events and dead-letter outbox entries (default-tenant admin/agent).\",\"arguments\":[{\"name\":\"limit\",\"description\":\"Number of records (1..200).\",\"required\":false}]}]}"
 }
 
 fn namespaced_mcp_idem_key(tenant_id: str, actor: str, raw_key: str) -> str {
@@ -71,8 +144,6 @@ fn mcp_mutate_resource(
             return .Ok((ModelReply { status: c.status, body: c.body, target_id: "" }, false))
         }
     }
-    // Opt-in per-call approval gate: pre-check without burning (avoids existence oracle on bad/reused tokens),
-    // then consume atomically inside run_resource_tx_with_approval only on 2xx.
     if !dry_run && require_approval && approval_tok.is_empty() {
         return .Err((-32003i64, "approval_token required for ${tool_name}"))
     }
@@ -87,6 +158,33 @@ fn mcp_mutate_resource(
     .Ok((move r, mutated))
 }
 
+fn empty_mcp_cfg(idempotency_ttl_s: i64) -> TransfusionConfig {
+    TransfusionConfig {
+        host: "127.0.0.1",
+        port: 8000u16,
+        db_path: "",
+        database_url: "",
+        redis_url: "",
+        redis_port: 6379u16,
+        redis_password: "",
+        redis_aof_path: "",
+        api_key: "",
+        require_auth: true,
+        session_ttl_s: 86400i64,
+        idempotency_ttl_s: idempotency_ttl_s,
+        rate_limit_rpm: 600u64,
+        rate_limit_burst: 120u64,
+        cookie_secure: false,
+        tls_cert: "",
+        tls_key: "",
+        encryption_key: "",
+        jwt_secret: "",
+        cors_origins: "",
+        public_metrics: false,
+        json_logs: false,
+    }
+}
+
 pub fn handle_mcp_jsonrpc(
     mut db: bsqlite.Database,
     raw_body: str,
@@ -94,8 +192,8 @@ pub fn handle_mcp_jsonrpc(
     role: str,
     idempotency_ttl_s: i64,
     request_id: str,
-) -> (Option<str>, bool) needs { std.sys.Fs, std.sys.Clock } {
-    handle_mcp_jsonrpc_core(mut db, raw_body, actor, role, "*", "default", idempotency_ttl_s, request_id, "")
+) -> (Option<str>, bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    handle_mcp_jsonrpc_core(mut db, empty_mcp_cfg(idempotency_ttl_s), raw_body, actor, role, "*", "default", idempotency_ttl_s, request_id, "")
 }
 
 pub fn handle_mcp_jsonrpc_scoped(
@@ -109,11 +207,44 @@ pub fn handle_mcp_jsonrpc_scoped(
     request_id: str,
 ) -> (Option<str>, bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let tok_hex = random_token_hex(24u64) catch { _ => "" }
-    handle_mcp_jsonrpc_core(mut db, raw_body, actor, role, scopes, tenant_id, idempotency_ttl_s, request_id, tok_hex)
+    handle_mcp_jsonrpc_core(mut db, empty_mcp_cfg(idempotency_ttl_s), raw_body, actor, role, scopes, tenant_id, idempotency_ttl_s, request_id, tok_hex)
+}
+
+pub fn handle_mcp_jsonrpc_with_cfg(
+    mut db: bsqlite.Database,
+    cfg: TransfusionConfig,
+    raw_body: str,
+    actor: str,
+    role: str,
+    scopes: str,
+    tenant_id: str,
+    request_id: str,
+) -> (Option<str>, bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let tok_hex = random_token_hex(24u64) catch { _ => "" }
+    handle_mcp_jsonrpc_core(mut db, cfg, raw_body, actor, role, scopes, tenant_id, cfg.idempotency_ttl_s, request_id, tok_hex)
+}
+
+fn require_limit_arg(ac: std.json.Cursor) -> Result<u64, (i64, str)> {
+    match (try ac.opt_i64("limit")) {
+        .Ok(.Some(n)) if n >= 1i64 && n <= 200i64 => .Ok(n.to_u64()),
+        .Ok(.None) => .Ok(50u64),
+        _ => .Err((-32602i64, "arguments.limit must be 1..200")),
+    }
+}
+
+fn prompt_response(description: str, text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"description\":")
+    push_json_str(mut out, description)
+    out.push_str(",\"messages\":[{\"role\":\"user\",\"content\":{\"type\":\"text\",\"text\":")
+    push_json_str(mut out, text)
+    out.push_str("}}]}")
+    out.to_str() ?? "{\"messages\":[]}"
 }
 
 fn handle_mcp_jsonrpc_core(
     mut db: bsqlite.Database,
+    cfg: TransfusionConfig,
     raw_body: str,
     actor: str,
     role: str,
@@ -122,8 +253,10 @@ fn handle_mcp_jsonrpc_core(
     idempotency_ttl_s: i64,
     request_id: str,
     approval_tok_hex: str,
-) -> (Option<str>, bool) needs { std.sys.Fs, std.sys.Clock } {
+) -> (Option<str>, bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let privileged = role == "admin" || role == "agent"
+    let default_priv = privileged && tenant_id == "default" && scopes_allow(scopes, "admin")
+    let default_admin = role == "admin" && tenant_id == "default" && scopes_allow(scopes, "admin")
     let bytes: [u8] = raw_body
     let cur = std.json.Cursor.new(bytes)
     let root_kind = cur.kind() catch { _ => return (.Some(rpc_err("null", -32700i64, "parse error")), false) }
@@ -135,8 +268,13 @@ fn handle_mcp_jsonrpc_core(
             let k = id_cur.kind() catch { _ => return (.Some(rpc_err("null", -32700i64, "invalid id")), false) }
             match k {
                 .Str | .Number | .Null => match (try id_cur.raw()) {
-                    .Ok(rb) => std.text.from_utf8_slice(rb) catch { _ => return (.Some(rpc_err("null", -32600i64, "invalid id")), false) },
-                    .Err(_) => return (.Some(rpc_err("null", -32600i64, "invalid id")), false),
+                    .Ok(rb) => {
+                        if rb.len() > MAX_MCP_ID_BYTES {
+                            return (.Some(rpc_err("null", -32600i64, "id exceeds limit")), false)
+                        }
+                        std.text.from_utf8_slice(rb) catch { _ => return (.Some(rpc_err("null", -32700i64, "invalid id")), false) }
+                    },
+                    .Err(_) => return (.Some(rpc_err("null", -32700i64, "invalid id")), false),
                 },
                 _ => return (.Some(rpc_err("null", -32600i64, "id must be string, number, or null")), false),
             }
@@ -160,11 +298,78 @@ fn handle_mcp_jsonrpc_core(
     match method {
         "initialize" => (.Some(rpc_ok(
             id_raw,
-            "{\"protocolVersion\":\"${MCP_PROTOCOL_VERSION}\",\"capabilities\":{\"tools\":{},\"resources\":{}},\"serverInfo\":{\"name\":\"transfusion\",\"version\":\"${VERSION}\"}}",
+            "{\"protocolVersion\":\"${MCP_PROTOCOL_VERSION}\",\"capabilities\":{\"tools\":{\"listChanged\":false},\"resources\":{\"listChanged\":false},\"prompts\":{\"listChanged\":false}},\"serverInfo\":{\"name\":\"transfusion\",\"version\":\"${VERSION}\"}}",
         )), false),
         "ping" => (.Some(rpc_ok(id_raw, "{}")), false),
         "tools/list" => (.Some(rpc_ok(id_raw, mcp_tools_list_json())), false),
         "resources/list" => (.Some(rpc_ok(id_raw, mcp_resources_list_json())), false),
+        "resources/templates/list" => (.Some(rpc_ok(id_raw, mcp_resource_templates_json())), false),
+        "prompts/list" => (.Some(rpc_ok(id_raw, mcp_prompts_list_json())), false),
+        "prompts/get" => {
+            let params_cur = match (try cur.get_field("params")) {
+                .Ok(.Some(p)) => p,
+                _ => return (.Some(rpc_err(id_raw, -32602i64, "missing params")), false),
+            }
+            let pname = match (try params_cur.opt_str("name")) {
+                .Ok(.Some(n)) => n,
+                _ => return (.Some(rpc_err(id_raw, -32602i64, "missing params.name")), false),
+            }
+            let res_json = match pname {
+                "triage_items" => {
+                    let st = "open"
+                    if (try params_cur.get_field("arguments")) is .Ok(.Some(ac)) {
+                        if (try ac.opt_str("status")) is .Ok(.Some(sv)) {
+                            if sv != "open" && sv != "in_progress" && sv != "done" {
+                                return (.Some(rpc_err(id_raw, -32602i64, "arguments.status must be open, in_progress, or done")), false)
+                            }
+                            st = move sv
+                        }
+                    }
+                    prompt_response(
+                        "Triage Transfusion items safely with dry_run first.",
+                        "Call list_items with query='status__eq=${st}&sort=-priority&limit=25'. For any status or priority update you recommend, preview first with update_item using dry_run=true and report the diff before mutating.",
+                    )
+                },
+                "safe_delete_workflow" => {
+                    let res = ""
+                    let tid = ""
+                    if (try params_cur.get_field("arguments")) is .Ok(.Some(ac)) {
+                        if (try ac.opt_str("resource")) is .Ok(.Some(rv)) { res = move rv }
+                        if (try ac.opt_str("id")) is .Ok(.Some(iv)) { tid = move iv }
+                    }
+                    if (res != "project" && res != "item") || !is_ascii_digits(tid.trim()) {
+                        return (.Some(rpc_err(id_raw, -32602i64, "arguments.resource (project|item) and numeric arguments.id are required")), false)
+                    }
+                    let clean_id = tid.trim()
+                    prompt_response(
+                        "Approval-gated deletion workflow.",
+                        "To delete ${res} ${clean_id}: 1) inspect via get_${res}; 2) call request_approval with action='delete_${res}' and target_id='${clean_id}'; 3) wait for an admin to call approve_action; 4) call delete_${res} with id=${clean_id}, require_approval=true, and the approved token.",
+                    )
+                },
+                "audit_summary" => {
+                    let lim = "50"
+                    if (try params_cur.get_field("arguments")) is .Ok(.Some(ac)) {
+                        if (try ac.opt_str("limit")) is .Ok(.Some(lv)) {
+                            let lv_t = lv.trim()
+                            if !is_ascii_digits(lv_t) {
+                                return (.Some(rpc_err(id_raw, -32602i64, "arguments.limit must be 1..200")), false)
+                            }
+                            let n = std.num.parse_u64(lv_t) catch { _ => 0u64 }
+                            if n < 1u64 || n > 200u64 {
+                                return (.Some(rpc_err(id_raw, -32602i64, "arguments.limit must be 1..200")), false)
+                            }
+                            lim = move lv_t
+                        }
+                    }
+                    prompt_response(
+                        "Summarize recent audit and dead-letter outbox activity.",
+                        "Call list_audit(limit=${lim}) and list_outbox(limit=${lim}), then summarize failed actions, auth denials, and any dead_letter outbox events that need replay_outbox.",
+                    )
+                },
+                _ => return (.Some(rpc_err(id_raw, -32602i64, "unknown prompt: ${pname}")), false),
+            }
+            (.Some(rpc_ok(id_raw, res_json)), false)
+        },
         "resources/read" => {
             let params_cur = match (try cur.get_field("params")) {
                 .Ok(.Some(p)) => p,
@@ -174,30 +379,69 @@ fn handle_mcp_jsonrpc_core(
                 .Ok(.Some(u)) => u,
                 _ => return (.Some(rpc_err(id_raw, -32602i64, "missing params.uri")), false),
             }
+            let mime = "application/json"
             let text = match uri {
                 "transfusion://manifest" => agent_manifest_json(),
                 "transfusion://openapi" => openapi_json(),
+                "transfusion://schemas" => schemas_catalog_json(),
+                "transfusion://asyncapi" => asyncapi_json(),
+                "transfusion://graphql/schema" => {
+                    mime = "text/plain"
+                    graphql_schema()
+                },
+                "transfusion://proto" => {
+                    mime = "text/plain"
+                    proto_schema()
+                },
                 "transfusion://audit" => {
-                    if !privileged || tenant_id != "default" || !scopes_allow(scopes, "admin") {
+                    if !default_priv {
                         return (.Some(rpc_err(id_raw, -32003i64, "forbidden: default-tenant admin or agent role with admin scope required")), false)
                     }
                     list_audit_json(mut db, 50u64) catch {
                         _ => return (.Some(rpc_err(id_raw, -32603i64, "audit query failed")), false),
                     }
                 },
-                _ => return (.Some(rpc_err(id_raw, -32002i64, "resource not found: ${uri}")), false),
+                _ => {
+                    if parse_resource_id(uri, "transfusion://projects/") is .Some(pid) {
+                        if !scopes_allow(scopes, "read") {
+                            return (.Some(rpc_err(id_raw, -32003i64, "forbidden: read scope required")), false)
+                        }
+                        let r = projects_get_for_tenant(mut db, pid, request_id, tenant_id)
+                        if r.status >= 400u16 {
+                            return (.Some(rpc_err(id_raw, -32002i64, "project not found: ${pid}")), false)
+                        }
+                        r.body
+                    } else if parse_resource_id(uri, "transfusion://items/") is .Some(iid) {
+                        if !scopes_allow(scopes, "read") {
+                            return (.Some(rpc_err(id_raw, -32003i64, "forbidden: read scope required")), false)
+                        }
+                        let r = items_get_for_tenant(mut db, iid, request_id, tenant_id)
+                        if r.status >= 400u16 {
+                            return (.Some(rpc_err(id_raw, -32002i64, "item not found: ${iid}")), false)
+                        }
+                        r.body
+                    } else {
+                        return (.Some(rpc_err(id_raw, -32002i64, "resource not found: ${uri}")), false)
+                    }
+                },
             }
             let out = std.bytes.Bytes.new()
             out.push_str("{\"contents\":[{\"uri\":")
             push_json_str(mut out, uri)
-            out.push_str(",\"mimeType\":\"application/json\",\"text\":")
+            out.push_str(",\"mimeType\":")
+            push_json_str(mut out, mime)
+            out.push_str(",\"text\":")
             push_json_str(mut out, text)
             out.push_str("}]}")
             (.Some(rpc_ok(id_raw, out.to_str() ?? "{\"contents\":[]}")), false)
         },
         "tools/call" => {
             let params_cur = match (try cur.get_field("params")) {
-                .Ok(.Some(p)) => p,
+                .Ok(.Some(p)) => {
+                    let pk = p.kind() catch { _ => return (.Some(rpc_err(id_raw, -32602i64, "invalid params")), false) }
+                    if !(pk is .Object) { return (.Some(rpc_err(id_raw, -32602i64, "params must be an object")), false) }
+                    p
+                },
                 _ => return (.Some(rpc_err(id_raw, -32602i64, "missing params")), false),
             }
             let tool_name = match (try params_cur.opt_str("name")) {
@@ -350,23 +594,37 @@ fn handle_mcp_jsonrpc_core(
                         _ => return (.Some(rpc_err(id_raw, -32602i64, "arguments.id must be a positive integer")), false),
                     }
                 },
-                "list_jobs" => {
-                    if !privileged || tenant_id != "default" || !scopes_allow(scopes, "admin") { return (.Some(rpc_err(id_raw, -32003i64, "forbidden: default-tenant admin or agent role with admin scope required")), false) }
-                    let lim = match (try ac.opt_i64("limit")) {
-                        .Ok(.Some(n)) if n >= 1i64 && n <= 200i64 => n.to_u64(),
-                        .Ok(.None) => 50u64,
-                        _ => return (.Some(rpc_err(id_raw, -32602i64, "arguments.limit must be 1..200")), false),
+                "describe_schema" => {
+                    if !scopes_allow(scopes, "read") { return (.Some(rpc_err(id_raw, -32003i64, "forbidden: read scope required")), false) }
+                    let fmt = match (try ac.opt_str("format")) {
+                        .Ok(.Some(f)) => f,
+                        .Ok(.None) => "json",
+                        .Err(_) => return (.Some(rpc_err(id_raw, -32602i64, "arguments.format must be a string")), false),
                     }
+                    let body = match fmt {
+                        "openapi" => openapi_json(),
+                        "graphql" => graphql_schema(),
+                        "json" => schemas_catalog_json(),
+                        "agent" => agent_manifest_json(),
+                        "asyncapi" => asyncapi_json(),
+                        "proto" => proto_schema(),
+                        _ => return (.Some(rpc_err(id_raw, -32602i64, "format must be openapi, graphql, json, agent, asyncapi, or proto")), false),
+                    }
+                    ModelReply { status: 200u16, body: move body, target_id: fmt }
+                },
+                "list_jobs" => {
+                    if !default_priv { return (.Some(rpc_err(id_raw, -32003i64, "forbidden: default-tenant admin or agent role with admin scope required")), false) }
+                    let lim = match require_limit_arg(ac) { .Ok(n) => n, .Err((c, m)) => return (.Some(rpc_err(id_raw, c, m)), false) }
                     list_jobs_json(mut db, lim, request_id)
                 },
                 "enqueue_job" => {
-                    if !privileged || tenant_id != "default" || !scopes_allow(scopes, "admin") { return (.Some(rpc_err(id_raw, -32003i64, "forbidden: default-tenant admin or agent role with admin scope required")), false) }
+                    if !default_priv { return (.Some(rpc_err(id_raw, -32003i64, "forbidden: default-tenant admin or agent role with admin scope required")), false) }
                     let r = enqueue_job(mut db, args_json, request_id)
                     let _ = try record_audit(mut db, request_id, actor, "mcp.enqueue_job", "transfusion_jobs", r.target_id, false, r.status)
                     r
                 },
                 "run_jobs" => {
-                    if !privileged || tenant_id != "default" || !scopes_allow(scopes, "admin") { return (.Some(rpc_err(id_raw, -32003i64, "forbidden: default-tenant admin or agent role with admin scope required")), false) }
+                    if !default_priv { return (.Some(rpc_err(id_raw, -32003i64, "forbidden: default-tenant admin or agent role with admin scope required")), false) }
                     let force = match (try ac.opt_bool("force")) {
                         .Ok(.Some(b)) => b,
                         .Ok(.None) => false,
@@ -376,16 +634,144 @@ fn handle_mcp_jsonrpc_core(
                     let _ = try record_audit(mut db, request_id, actor, "mcp.run_jobs", "transfusion_jobs", "", false, 200u16)
                     ModelReply { status: 200u16, body: job_summary_json(sum), target_id: "" }
                 },
-                "list_audit" => {
-                    if !privileged || tenant_id != "default" || !scopes_allow(scopes, "admin") { return (.Some(rpc_err(id_raw, -32003i64, "forbidden: default-tenant admin or agent role with admin scope required")), false) }
-                    let lim = match (try ac.opt_i64("limit")) {
-                        .Ok(.Some(n)) if n >= 1i64 && n <= 200i64 => n.to_u64(),
-                        .Ok(.None) => 50u64,
-                        _ => return (.Some(rpc_err(id_raw, -32602i64, "arguments.limit must be 1..200")), false),
+                "replay_job" => {
+                    if !default_priv { return (.Some(rpc_err(id_raw, -32003i64, "forbidden: default-tenant admin or agent role with admin scope required")), false) }
+                    let jid = match (try ac.opt_i64("id")) {
+                        .Ok(.Some(n)) if n > 0i64 => n,
+                        _ => return (.Some(rpc_err(id_raw, -32602i64, "arguments.id must be a positive integer")), false),
                     }
+                    let ok = replay_dead_letter_job(mut db, jid)
+                    let st = if ok { 200u16 } else { 404u16 }
+                    let _ = try record_audit(mut db, request_id, actor, "mcp.replay_job", "transfusion_jobs", "${jid}", false, st)
+                    if ok {
+                        ModelReply { status: 200u16, body: "{\"replayed\":true,\"id\":${jid}}", target_id: "${jid}" }
+                    } else {
+                        ModelReply { status: 404u16, body: error_envelope("not_found", "dead-letter job ${jid} not found", "Check list_jobs.", false, request_id), target_id: "${jid}" }
+                    }
+                },
+                "list_outbox" => {
+                    if !default_priv { return (.Some(rpc_err(id_raw, -32003i64, "forbidden: default-tenant admin or agent role with admin scope required")), false) }
+                    let lim = match require_limit_arg(ac) { .Ok(n) => n, .Err((c, m)) => return (.Some(rpc_err(id_raw, c, m)), false) }
+                    match (try list_outbox_json(mut db, lim)) {
+                        .Ok(body) => ModelReply { status: 200u16, body: move body, target_id: "" },
+                        .Err(_) => return (.Some(rpc_err(id_raw, -32603i64, "outbox query failed")), false),
+                    }
+                },
+                "replay_outbox" => {
+                    if !default_priv { return (.Some(rpc_err(id_raw, -32003i64, "forbidden: default-tenant admin or agent role with admin scope required")), false) }
+                    let oid = match (try ac.opt_i64("id")) {
+                        .Ok(.Some(n)) if n > 0i64 => n,
+                        _ => return (.Some(rpc_err(id_raw, -32602i64, "arguments.id must be a positive integer")), false),
+                    }
+                    let ok = replay_outbox_event(mut db, oid)
+                    let st = if ok { 200u16 } else { 404u16 }
+                    let _ = try record_audit(mut db, request_id, actor, "mcp.replay_outbox", "transfusion_outbox", "${oid}", false, st)
+                    if ok {
+                        ModelReply { status: 200u16, body: "{\"replayed\":true,\"id\":${oid}}", target_id: "${oid}" }
+                    } else {
+                        ModelReply { status: 404u16, body: error_envelope("not_found", "dead-letter outbox event ${oid} not found", "Check list_outbox.", false, request_id), target_id: "${oid}" }
+                    }
+                },
+                "list_webhooks" => {
+                    if !default_priv { return (.Some(rpc_err(id_raw, -32003i64, "forbidden: default-tenant admin or agent role with admin scope required")), false) }
+                    let lim = match require_limit_arg(ac) { .Ok(n) => n, .Err((c, m)) => return (.Some(rpc_err(id_raw, c, m)), false) }
+                    match (try list_webhooks_json(mut db, lim)) {
+                        .Ok(body) => ModelReply { status: 200u16, body: move body, target_id: "" },
+                        .Err(_) => return (.Some(rpc_err(id_raw, -32603i64, "webhook query failed")), false),
+                    }
+                },
+                "create_webhook" => {
+                    if !default_priv { return (.Some(rpc_err(id_raw, -32003i64, "forbidden: default-tenant admin or agent role with admin scope required")), false) }
+                    let r = create_webhook(mut db, cfg, args_json, request_id)
+                    let _ = try record_audit(mut db, request_id, actor, "mcp.create_webhook", "transfusion_webhooks", r.target_id, false, r.status)
+                    r
+                },
+                "list_audit" => {
+                    if !default_priv { return (.Some(rpc_err(id_raw, -32003i64, "forbidden: default-tenant admin or agent role with admin scope required")), false) }
+                    let lim = match require_limit_arg(ac) { .Ok(n) => n, .Err((c, m)) => return (.Some(rpc_err(id_raw, c, m)), false) }
                     match (try list_audit_json(mut db, lim)) {
                         .Ok(body) => ModelReply { status: 200u16, body: move body, target_id: "" },
                         .Err(_) => return (.Some(rpc_err(id_raw, -32603i64, "audit query failed")), false),
+                    }
+                },
+                "list_api_keys" => {
+                    if !default_admin { return (.Some(rpc_err(id_raw, -32003i64, "forbidden: default-tenant admin role with admin scope required")), false) }
+                    let lim = match require_limit_arg(ac) { .Ok(n) => n, .Err((c, m)) => return (.Some(rpc_err(id_raw, c, m)), false) }
+                    match (try list_api_keys_json(mut db, lim)) {
+                        .Ok(body) => ModelReply { status: 200u16, body: move body, target_id: "" },
+                        .Err(_) => return (.Some(rpc_err(id_raw, -32603i64, "api key query failed")), false),
+                    }
+                },
+                "create_api_key" => {
+                    if !default_admin { return (.Some(rpc_err(id_raw, -32003i64, "forbidden: default-tenant admin role with admin scope required")), false) }
+                    let name = match (try ac.opt_str("name")) { .Ok(.Some(s)) => s, _ => return (.Some(rpc_err(id_raw, -32602i64, "arguments.name must be a string")), false) }
+                    let krole = match (try ac.opt_str("role")) { .Ok(.Some(s)) => s, _ => return (.Some(rpc_err(id_raw, -32602i64, "arguments.role must be a string")), false) }
+                    let kscopes = match (try ac.opt_str("scopes")) { .Ok(.Some(s)) => s, _ => return (.Some(rpc_err(id_raw, -32602i64, "arguments.scopes must be a string")), false) }
+                    let ktenant = match (try ac.opt_str("tenant_id")) { .Ok(.Some(s)) => s, .Ok(.None) => "default", _ => return (.Some(rpc_err(id_raw, -32602i64, "arguments.tenant_id must be a string")), false) }
+                    let ttl = match (try ac.opt_i64("ttl_s")) { .Ok(.Some(n)) => n, .Ok(.None) => 86400i64, _ => return (.Some(rpc_err(id_raw, -32602i64, "arguments.ttl_s must be an integer")), false) }
+                    match create_api_key(mut db, name, krole, kscopes, ktenant, ttl) {
+                        .Ok((kid, raw_key)) => {
+                            let _ = try record_audit(mut db, request_id, actor, "mcp.create_api_key", "transfusion_api_keys", "${kid}", false, 201u16)
+                            ModelReply { status: 201u16, body: "{\"id\":${kid},\"api_key\":${json_quote(raw_key)},\"name\":${json_quote(name.trim())},\"role\":${json_quote(krole)},\"scopes\":${json_quote(kscopes.trim())},\"tenant_id\":${json_quote(ktenant.trim())}}", target_id: "${kid}" }
+                        },
+                        .Err(msg) => ModelReply { status: 400u16, body: error_envelope("validation_error", msg, "Check name, role, scopes, tenant_id, and ttl_s.", false, request_id), target_id: "" },
+                    }
+                },
+                "revoke_api_key" => {
+                    if !default_admin { return (.Some(rpc_err(id_raw, -32003i64, "forbidden: default-tenant admin role with admin scope required")), false) }
+                    let kid = match (try ac.opt_i64("id")) {
+                        .Ok(.Some(n)) if n > 0i64 => n,
+                        _ => return (.Some(rpc_err(id_raw, -32602i64, "arguments.id must be a positive integer")), false),
+                    }
+                    let ok = revoke_api_key(mut db, kid)
+                    let st = if ok { 200u16 } else { 404u16 }
+                    let _ = try record_audit(mut db, request_id, actor, "mcp.revoke_api_key", "transfusion_api_keys", "${kid}", false, st)
+                    if ok {
+                        ModelReply { status: 200u16, body: "{\"revoked\":true,\"id\":${kid}}", target_id: "${kid}" }
+                    } else {
+                        ModelReply { status: 404u16, body: error_envelope("not_found", "active api key ${kid} not found", "Check list_api_keys.", false, request_id), target_id: "${kid}" }
+                    }
+                },
+                "list_users" => {
+                    if !default_admin { return (.Some(rpc_err(id_raw, -32003i64, "forbidden: default-tenant admin role with admin scope required")), false) }
+                    let lim = match require_limit_arg(ac) { .Ok(n) => n, .Err((c, m)) => return (.Some(rpc_err(id_raw, c, m)), false) }
+                    match (try list_users_json(mut db, lim)) {
+                        .Ok(body) => ModelReply { status: 200u16, body: move body, target_id: "" },
+                        .Err(_) => return (.Some(rpc_err(id_raw, -32603i64, "user query failed")), false),
+                    }
+                },
+                "toggle_user" => {
+                    if !default_admin { return (.Some(rpc_err(id_raw, -32003i64, "forbidden: default-tenant admin role with admin scope required")), false) }
+                    let uid = match (try ac.opt_i64("id")) {
+                        .Ok(.Some(n)) if n > 0i64 => n,
+                        _ => return (.Some(rpc_err(id_raw, -32602i64, "arguments.id must be a positive integer")), false),
+                    }
+                    let active = match (try ac.opt_bool("active")) {
+                        .Ok(.Some(b)) => b,
+                        _ => return (.Some(rpc_err(id_raw, -32602i64, "arguments.active must be a boolean")), false),
+                    }
+                    if !active {
+                        if lookup_username_by_id(mut db, uid) is .Some(uname) {
+                            if uname == actor {
+                                return (.Some(rpc_err(id_raw, -32602i64, "cannot deactivate the currently authenticated actor")), false)
+                            }
+                        }
+                    }
+                    let ok = set_user_active(mut db, uid, active)
+                    let st = if ok { 200u16 } else { 404u16 }
+                    let _ = try record_audit(mut db, request_id, actor, "mcp.toggle_user", "transfusion_users", "${uid}", false, st)
+                    if ok {
+                        ModelReply { status: 200u16, body: "{\"updated\":true,\"id\":${uid},\"is_active\":${if active { "true" } else { "false" }}}", target_id: "${uid}" }
+                    } else {
+                        ModelReply { status: 404u16, body: error_envelope("not_found", "user ${uid} not found", "Check list_users.", false, request_id), target_id: "${uid}" }
+                    }
+                },
+                "list_approvals" => {
+                    if !default_priv { return (.Some(rpc_err(id_raw, -32003i64, "forbidden: default-tenant admin or agent role with admin scope required")), false) }
+                    let lim = match require_limit_arg(ac) { .Ok(n) => n, .Err((c, m)) => return (.Some(rpc_err(id_raw, c, m)), false) }
+                    match (try list_approvals_json(mut db, lim)) {
+                        .Ok(body) => ModelReply { status: 200u16, body: move body, target_id: "" },
+                        .Err(_) => return (.Some(rpc_err(id_raw, -32603i64, "approval query failed")), false),
                     }
                 },
                 "request_approval" => {
@@ -414,7 +800,7 @@ fn handle_mcp_jsonrpc_core(
                     }
                 },
                 "approve_action" => {
-                    if role != "admin" || tenant_id != "default" || !scopes_allow(scopes, "admin") {
+                    if !default_admin {
                         return (.Some(rpc_err(id_raw, -32003i64, "forbidden: default-tenant admin role with admin scope required")), false)
                     }
                     let aid = match (try ac.opt_i64("approval_id")) {

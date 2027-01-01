@@ -125,7 +125,7 @@ def test_cli_exit_codes_config_precedence_users_and_jobs():
         assert "/graphql" in openapi_doc["paths"] and "/api/v1/api-keys" in openapi_doc["paths"] and "/api/v1/outbox" in openapi_doc["paths"]
         assert "Project" in json.loads(exports["json"])["schemas"]
         agent_doc = json.loads(exports["agent"])
-        assert agent_doc["protocols"]["graphql"] == "/graphql" and len(agent_doc["tools"]) == 16
+        assert agent_doc["protocols"]["graphql"] == "/graphql" and len(agent_doc["tools"]) == 28
         assert json.loads(exports["asyncapi"])["asyncapi"] == "3.0.0"
         assert "service TransfusionService" in exports["proto"]
         assert not list(Path(tmp).iterdir())
@@ -203,7 +203,7 @@ def test_live_http_full_batteries_admin_csrf_rbac_and_poll_concurrency():
             st, b_hdrs, _ = jreq(base, "GET", "/ready", headers={"traceparent": "00-INVALID"})
             assert st == 200 and "traceparent" not in b_hdrs
             st, _, body = jreq(base, "GET", "/.well-known/agent.json")
-            assert st == 200 and "list_projects" in body["tools"] and "request_approval" in body["tools"] and len(body["tools"]) == 16
+            assert st == 200 and "list_projects" in body["tools"] and "request_approval" in body["tools"] and len(body["tools"]) == 28
             st, _, body = jreq(base, "GET", "/openapi.json")
             assert st == 200 and "sessionCookie" in body["components"]["securitySchemes"] and "/api/v1/approvals" in body["paths"]
 
@@ -298,6 +298,16 @@ def test_live_http_full_batteries_admin_csrf_rbac_and_poll_concurrency():
             assert req(base, "GET", "/admin/users", opener=opener_u)[0] == 403
             assert req(base, "GET", "/admin/audit", opener=opener_u)[0] == 403
             assert req(base, "GET", "/admin/jobs", opener=opener_u)[0] == 403
+            assert req(base, "GET", "/admin/outbox", opener=opener_u)[0] == 403
+            assert req(base, "GET", "/admin/webhooks", opener=opener_u)[0] == 403
+            assert req(base, "GET", "/admin/approvals", opener=opener_u)[0] == 403
+            assert req(base, "GET", "/admin/api-keys", opener=opener_u)[0] == 403
+            for apath in ("/admin/outbox", "/admin/webhooks", "/admin/approvals", "/admin/api-keys"):
+                st_ap, _, ap_html = req(base, "GET", apath, opener=opener)
+                assert st_ap == 200 and 'aria-current="page"' in ap_html and "color-scheme" in ap_html
+            # Admin self-deactivation is blocked.
+            tog_self = urllib.parse.urlencode({"active": "0", "csrf_token": csrf_tok}).encode()
+            assert req(base, "POST", "/admin/users/1/toggle", tog_self, {"Content-Type": "application/x-www-form-urlencoded"}, opener=opener)[0] == 400
             # Admin deactivates alice via /admin/users/2/toggle -> alice's session immediately invalidated.
             tog = urllib.parse.urlencode({"active": "0", "csrf_token": csrf_tok}).encode()
             st_tg, _, _ = req(base, "POST", "/admin/users/2/toggle", tog, {"Content-Type": "application/x-www-form-urlencoded"}, opener=opener)
@@ -314,13 +324,21 @@ def test_live_http_full_batteries_admin_csrf_rbac_and_poll_concurrency():
             assert raw_http(port, b"POST /api/v1/items HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer " + API_KEY.encode() + b"\r\nContent-Length: 2000000\r\nConnection: close\r\n\r\n").startswith(b"HTTP/1.1 413")
             assert raw_http(port, b"GET /health HTTP/1.1\r\nHost: x\r\nX-Pad: " + (b"a" * 17000) + b"\r\nConnection: close\r\n\r\n").startswith(b"HTTP/1.1 431")
 
-            # MCP HTTP notification -> 202 without Content-Type + 16 tools.
+            # MCP HTTP notification -> 202 without Content-Type + 28 annotated tools, templates, and prompts.
             st_n, h_n, _ = req(base, "POST", "/mcp", {"jsonrpc": "2.0", "method": "notifications/initialized"}, auth)
             assert st_n == 202 and "content-type" not in h_n
             st, _, tools = jreq(base, "POST", "/mcp", {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, auth)
-            tool_names = [t["name"] for t in tools["result"]["tools"]]
-            assert st == 200 and len(tool_names) == 16
-            assert {"create_project", "get_project", "update_project", "delete_project", "request_approval", "approve_action"}.issubset(tool_names)
+            tool_objs = tools["result"]["tools"]
+            tool_names = [t["name"] for t in tool_objs]
+            assert st == 200 and len(tool_names) == 28
+            assert all("annotations" in t and "readOnlyHint" in t["annotations"] for t in tool_objs)
+            assert {"create_project", "get_project", "update_project", "delete_project", "request_approval", "approve_action", "describe_schema", "list_outbox", "replay_outbox", "list_webhooks", "create_webhook", "list_api_keys", "create_api_key", "revoke_api_key", "list_users", "toggle_user"}.issubset(tool_names)
+            st_rt, _, rt = jreq(base, "POST", "/mcp", {"jsonrpc": "2.0", "id": 2, "method": "resources/templates/list"}, auth)
+            assert st_rt == 200 and len(rt["result"]["resourceTemplates"]) == 2
+            st_pl, _, pl = jreq(base, "POST", "/mcp", {"jsonrpc": "2.0", "id": 3, "method": "prompts/list"}, auth)
+            assert st_pl == 200 and len(pl["result"]["prompts"]) == 3
+            st_ds, _, ds = jreq(base, "POST", "/mcp", {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "describe_schema", "arguments": {"format": "openapi"}}}, auth)
+            assert st_ds == 200 and ds["result"]["structuredContent"]["openapi"] == "3.1.0"
 
             # Outbox events, scoped tenant API key lifecycle, negative security gates, and revocation over live HTTP.
             st_ob, _, ob = jreq(base, "GET", "/api/v1/outbox?limit=10", headers=auth)
@@ -1201,3 +1219,70 @@ def test_graphql_mutations_rbac_idempotency_and_cache():
         finally:
             proc.terminate()
             proc.wait(timeout=5)
+
+
+def test_manage_cli_and_admin_bootstrap():
+    with tempfile.TemporaryDirectory() as tmp:
+        proj_dir = os.path.join(tmp, "myproj")
+        db_path = os.path.join(tmp, "manage.db")
+        r = subprocess.run([BIN, "startproject", proj_dir], capture_output=True, text=True, check=True)
+        assert "manage.sh" in r.stdout and os.path.isfile(os.path.join(proj_dir, "config", "settings.toml"))
+        assert os.path.isfile(os.path.join(proj_dir, "apps", "core", "app.toml"))
+
+        subprocess.run([BIN, "manage", "startapp", "blog", "--out", proj_dir], capture_output=True, text=True, check=True)
+        subprocess.run([BIN, "manage", "makemigrations", "blog", "--fields", "title:str,published:bool", "--name", "posts", "--out", proj_dir], capture_output=True, text=True, check=True)
+        apps_out = subprocess.run([BIN, "manage", "apps", "list", "--dir", proj_dir], capture_output=True, text=True, check=True)
+        apps_data = json.loads(apps_out.stdout)
+        assert apps_data["count"] == 2
+        assert {a["name"] for a in apps_data["apps"]} == {"core", "blog"}
+
+        # config check passes inside startproject dir.
+        subprocess.run([BIN, "config", "check"], cwd=proj_dir, env={**os.environ, "TRANSFUSION_API_KEY": API_KEY}, capture_output=True, text=True, check=True)
+
+        # migrate, showmigrations, loaddata, dumpdata round-trip, showurls, check --deploy.
+        env_base = {**os.environ, "TRANSFUSION_API_KEY": API_KEY, "TRANSFUSION_DB_PATH": db_path, "TRANSFUSION_COOKIE_SECURE": "true"}
+        subprocess.run([BIN, "manage", "migrate", "--db", db_path], env=env_base, capture_output=True, text=True, check=True)
+        sm = subprocess.run([BIN, "manage", "showmigrations", "--db", db_path], env=env_base, capture_output=True, text=True, check=True)
+        assert "[X] 006_tenant_scoped_project_slug" in sm.stdout
+        subprocess.run([BIN, "manage", "loaddata", "--db", db_path], env=env_base, capture_output=True, text=True, check=True)
+        dump = subprocess.run([BIN, "manage", "dumpdata", "--db", db_path], env=env_base, capture_output=True, text=True, check=True)
+        dump_data = json.loads(dump.stdout)
+        assert len(dump_data["projects"]) >= 2 and len(dump_data["items"]) >= 3
+        dump_file = os.path.join(tmp, "dump.json")
+        with open(dump_file, "w") as f:
+            f.write(dump.stdout)
+        db2 = os.path.join(tmp, "manage2.db")
+        subprocess.run([BIN, "manage", "migrate", "--db", db2], env=env_base, capture_output=True, text=True, check=True)
+        load2 = subprocess.run([BIN, "manage", "loaddata", "--db", db2, "--file", dump_file], env=env_base, capture_output=True, text=True, check=True)
+        assert json.loads(load2.stdout)["created_projects"] == len(dump_data["projects"])
+
+        urls = subprocess.run([BIN, "manage", "showurls"], env=env_base, capture_output=True, text=True, check=True)
+        assert "/admin/api-keys" in urls.stdout and "/admin/outbox" in urls.stdout and "28 tools" in urls.stdout
+
+        bad_dep = subprocess.run([BIN, "manage", "check", "--deploy", "--db", db_path], env={**os.environ, "TRANSFUSION_REQUIRE_AUTH": "false", "TRANSFUSION_API_KEY": "short"}, capture_output=True, text=True)
+        assert bad_dep.returncode == 1 and "issue:" in bad_dep.stderr
+        ok_dep = subprocess.run([BIN, "manage", "check", "--deploy", "--db", db_path], env={**env_base, "TRANSFUSION_HOST": "0.0.0.0"}, capture_output=True, text=True, check=True)
+        assert "check --deploy: ok" in ok_dep.stdout
+
+        # Env-var admin bootstrap + changepassword + live login verification.
+        boot_env = clean_env(TRANSFUSION_API_KEY=API_KEY, TRANSFUSION_DB_PATH=db_path, TRANSFUSION_COOKIE_SECURE="true", TRANSFUSION_ADMIN_USERNAME="bootadmin", TRANSFUSION_ADMIN_PASSWORD="boot-password-1")
+        proc = subprocess.Popen([str(BIN), "serve", "--host", "127.0.0.1", "--port", "0", "--db", db_path], env=boot_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            port = wait_port(proc, "http")
+            base = f"http://127.0.0.1:{port}"
+            st, _, _ = jreq(base, "POST", "/api/v1/auth/login", {"username": "bootadmin", "password": "boot-password-1"})
+            assert st == 200
+        finally:
+            proc.terminate()
+            proc.wait(timeout=5)
+        cp = subprocess.run([str(BIN), "manage", "changepassword", "--username", "bootadmin", "--password", "rotated-pass-2", "--db", db_path], env=env_base, capture_output=True, text=True, check=True)
+        assert "revoked sessions" in cp.stdout
+        proc2 = subprocess.Popen([str(BIN), "serve", "--host", "127.0.0.1", "--port", "0", "--db", db_path], env=env_base, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            port2 = wait_port(proc2, "http")
+            base2 = f"http://127.0.0.1:{port2}"
+            assert jreq(base2, "POST", "/api/v1/auth/login", {"username": "bootadmin", "password": "boot-password-1"})[0] == 401
+            assert jreq(base2, "POST", "/api/v1/auth/login", {"username": "bootadmin", "password": "rotated-pass-2"})[0] == 200
+        finally:
+            proc2.terminate()
+            proc2.wait(timeout=5)

@@ -8,12 +8,14 @@ struct CliFlags {
     pub port_set: bool
     pub to_stdout: bool
     pub check_once: bool
+    pub deploy: bool
     pub username: str
     pub password: str
     pub role: str
     pub subcmd: str
     pub arg2: str
     pub fields: str
+    pub label: str
     pub out_dir: str
     pub file: str
     pub watch_path: str
@@ -48,12 +50,14 @@ fn apply_cli_overrides(mut cfg: TransfusionConfig, args: [str]) -> Result<CliFla
         port_set: false,
         to_stdout: false,
         check_once: false,
+        deploy: false,
         username: "",
         password: "",
         role: "admin",
         subcmd: "",
         arg2: "",
         fields: "",
+        label: "",
         out_dir: ".",
         file: "",
         watch_path: ".",
@@ -74,6 +78,9 @@ fn apply_cli_overrides(mut cfg: TransfusionConfig, args: [str]) -> Result<CliFla
             i += 1u64
         } else if a == "--check-once" {
             flags.check_once = true
+            i += 1u64
+        } else if a == "--deploy" {
+            flags.deploy = true
             i += 1u64
         } else if a == "--host" {
             if i + 1u64 >= args.len() { return .Err("--host requires a value") }
@@ -135,8 +142,12 @@ fn apply_cli_overrides(mut cfg: TransfusionConfig, args: [str]) -> Result<CliFla
             if i + 1u64 >= args.len() { return .Err("--fields requires a value") }
             flags.fields = args[i + 1u64].clone()
             i += 2u64
-        } else if a == "--out" {
-            if i + 1u64 >= args.len() { return .Err("--out requires a value") }
+        } else if a == "--name" {
+            if i + 1u64 >= args.len() { return .Err("--name requires a value") }
+            flags.label = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--out" || a == "--dir" {
+            if i + 1u64 >= args.len() { return .Err("${a} requires a value") }
             flags.out_dir = args[i + 1u64].clone()
             i += 2u64
         } else if a == "--file" {
@@ -177,7 +188,7 @@ pub fn find_byte(bs: [u8], target: u8) -> Option<u64> {
     .None
 }
 
-fn handle_stdio_line(mut db: bsqlite.Database, raw: [u8], mut seq: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+fn handle_stdio_line(mut db: bsqlite.Database, cfg: TransfusionConfig, raw: [u8], mut seq: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     if raw.len() > MAX_STDIO_LINE_BYTES {
         println_out("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"line exceeds 1 MiB limit\"}}")
         return
@@ -192,13 +203,13 @@ fn handle_stdio_line(mut db: bsqlite.Database, raw: [u8], mut seq: u64) needs { 
     if trimmed.is_empty() { return }
     seq += 1u64
     let req_id = make_request_id(seq)
-    let (rpc_opt, _) = handle_mcp_jsonrpc(mut db, trimmed, "stdio", "admin", 86400i64, req_id)
+    let (rpc_opt, _) = handle_mcp_jsonrpc_with_cfg(mut db, cfg, trimmed, "stdio", "admin", "*", "default", req_id)
     if rpc_opt is .Some(reply) {
         println_out(reply)
     }
 }
 
-fn run_mcp_stdio(mut db: bsqlite.Database) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+fn run_mcp_stdio(mut db: bsqlite.Database, cfg: TransfusionConfig) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     let chunk = std.bytes.Bytes.new()
     let pending = std.bytes.Bytes.new()
     let seq: u64 = 0u64
@@ -217,7 +228,7 @@ fn run_mcp_stdio(mut db: bsqlite.Database) needs { std.sys.Fs, std.sys.Clock, st
                 dropping_long = false
                 println_out("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"line exceeds 1 MiB limit\"}}")
             } else {
-                handle_stdio_line(mut db, line.view_of(), mut seq)
+                handle_stdio_line(mut db, cfg, line.view_of(), mut seq)
             }
         }
         if pending.len() > MAX_STDIO_LINE_BYTES {
@@ -228,12 +239,12 @@ fn run_mcp_stdio(mut db: bsqlite.Database) needs { std.sys.Fs, std.sys.Clock, st
     if dropping_long {
         println_out("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"line exceeds 1 MiB limit\"}}")
     } else if !pending.is_empty() {
-        handle_stdio_line(mut db, pending.view_of(), mut seq)
+        handle_stdio_line(mut db, cfg, pending.view_of(), mut seq)
     }
 }
 
 fn usage() -> str {
-    "transfusion ${VERSION} - agent-first batteries-included backend in Blood\n\nCommands:\n  serve [--host H] [--port P] [--db PATH] [--dev] [--tls-cert CERT --tls-key KEY]\n  dev [--host H] [--port P] [--db PATH] [--watch PATH] [--check-once]\n  redis-serve [--host H] [--port P] [--aof PATH]\n  probe [--db-url URL] [--redis-url URL]\n  new <dir>\n  scaffold model <name> [--fields f1:type,f2:type] [--out DIR] [--stdout]\n  config check\n  migrate [--db PATH]\n  check [--db PATH]\n  fixtures load [--db PATH] [--file PATH]\n  createsuperuser --username U [--password P] [--role admin|user|agent] [--db PATH]\n  jobs list|run [--db PATH]\n  webhooks dispatch [--db PATH]\n  routes\n  schema graphql|openapi|json|agent|asyncapi|proto\n  sdk ts\n  mcp --stdio [--db PATH]\n  doctor\n"
+    "transfusion ${VERSION} - agent-first batteries-included backend in Blood\n\nCommands:\n  serve [--host H] [--port P] [--db PATH] [--dev] [--tls-cert CERT --tls-key KEY]\n  dev [--host H] [--port P] [--db PATH] [--watch PATH] [--check-once]\n  redis-serve [--host H] [--port P] [--aof PATH]\n  probe [--db-url URL] [--redis-url URL]\n  startproject <dir>\n  startapp <name> [--out DIR]\n  apps list [--dir DIR]\n  makemigrations <app> [--fields f1:type,f2:type] [--name LABEL] [--out DIR]\n  showmigrations [--db PATH]\n  new <dir>\n  scaffold model <name> [--fields f1:type,f2:type] [--out DIR] [--stdout]\n  config check\n  migrate [--db PATH]\n  check [--deploy] [--db PATH]\n  dumpdata [--db PATH]\n  loaddata [--db PATH] [--file PATH]\n  fixtures load [--db PATH] [--file PATH]\n  createsuperuser --username U [--password P] [--role admin|user|agent] [--db PATH]\n  changepassword --username U [--password P] [--db PATH]\n  jobs list|run [--db PATH]\n  webhooks dispatch [--db PATH]\n  routes | showurls\n  schema graphql|openapi|json|agent|asyncapi|proto\n  sdk ts\n  mcp --stdio [--db PATH]\n  manage <command> [args...]\n  doctor\n"
 }
 
 fn fail_exit(msg: str) needs { std.sys.Stdio, std.sys.Process } {
@@ -241,7 +252,7 @@ fn fail_exit(msg: str) needs { std.sys.Stdio, std.sys.Process } {
     std.sys.Process.exit(1u8)
 }
 
-fn run_serve(move cfg: TransfusionConfig) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process, std.os.Libc } {
+fn run_serve(move cfg: TransfusionConfig) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process, std.sys.Env, std.os.Libc } {
     if cfg.require_auth && cfg.api_key.is_empty() {
         fail_exit("TRANSFUSION_API_KEY is required when require_auth=true (pass --dev for local unauthenticated mode)")
     }
@@ -275,6 +286,7 @@ fn run_serve(move cfg: TransfusionConfig) needs { std.sys.Net, std.sys.Poll, std
                 return
             }
             ensure_default_jobs(mut db)
+            bootstrap_admin_from_env(mut db)
             let listener = match (try http.listen_on(addr, cfg.port)) {
                 .Ok(fd) => fd,
                 .Err(_) => {
@@ -323,6 +335,13 @@ fn run_serve(move cfg: TransfusionConfig) needs { std.sys.Net, std.sys.Poll, std
 pub fn main() {
     provide { std.sys.Host, std.os.Libc } {
         let args = collect_args()
+        if args.len() > 0u64 && args[0] == "manage" {
+            let shifted = Vec.new<str>()
+            for k: u64 in 1..args.len() {
+                shifted.push(args[k].clone())
+            }
+            args = move shifted
+        }
         if args.len() == 0u64 {
             let _ = try std.sys.Stdio.write_out(usage())
             return
@@ -367,6 +386,111 @@ pub fn main() {
                 return
             }
             match new_app(args[1]) {
+                .Ok(msg) => println_out(msg),
+                .Err(msg) => fail_exit(msg),
+            }
+            return
+        }
+        if cmd == "startproject" {
+            if args.len() != 2u64 || args[1].starts_with("-") {
+                fail_exit("use: transfusion startproject <dir>")
+                return
+            }
+            match startproject(args[1]) {
+                .Ok(msg) => println_out(msg),
+                .Err(msg) => fail_exit(msg),
+            }
+            return
+        }
+        if cmd == "startapp" {
+            let a_name = ""
+            let a_out = "."
+            let i: u64 = 1u64
+            while i < args.len() {
+                let a = args[i]
+                if a == "--out" || a == "--dir" {
+                    if i + 1u64 >= args.len() { fail_exit("${a} requires a value"); return }
+                    a_out = args[i + 1u64].clone()
+                    i += 2u64
+                } else if !a.starts_with("-") && a_name.is_empty() {
+                    a_name = a.clone()
+                    i += 1u64
+                } else {
+                    fail_exit("unexpected argument for startapp: ${a}")
+                    return
+                }
+            }
+            if a_name.is_empty() {
+                fail_exit("use: transfusion startapp <name> [--out DIR]")
+                return
+            }
+            match startapp(a_name, a_out) {
+                .Ok(msg) => println_out(msg),
+                .Err(msg) => fail_exit(msg),
+            }
+            return
+        }
+        if cmd == "apps" {
+            let sub = ""
+            let a_dir = "."
+            let i: u64 = 1u64
+            while i < args.len() {
+                let a = args[i]
+                if a == "--dir" || a == "--out" {
+                    if i + 1u64 >= args.len() { fail_exit("${a} requires a value"); return }
+                    a_dir = args[i + 1u64].clone()
+                    i += 2u64
+                } else if !a.starts_with("-") && sub.is_empty() {
+                    sub = a.clone()
+                    i += 1u64
+                } else {
+                    fail_exit("unexpected argument for apps: ${a}")
+                    return
+                }
+            }
+            if !sub.is_empty() && sub != "list" {
+                fail_exit("use: transfusion apps list [--dir DIR]")
+                return
+            }
+            match list_installed_apps_json(a_dir) {
+                .Ok(json) => println_out(json),
+                .Err(msg) => fail_exit(msg),
+            }
+            return
+        }
+        if cmd == "makemigrations" {
+            let m_app = ""
+            let m_fields = ""
+            let m_label = ""
+            let m_out = "."
+            let i: u64 = 1u64
+            while i < args.len() {
+                let a = args[i]
+                if a == "--fields" {
+                    if i + 1u64 >= args.len() { fail_exit("--fields requires a value"); return }
+                    m_fields = args[i + 1u64].clone()
+                    i += 2u64
+                } else if a == "--name" {
+                    if i + 1u64 >= args.len() { fail_exit("--name requires a value"); return }
+                    m_label = args[i + 1u64].clone()
+                    i += 2u64
+                } else if a == "--out" || a == "--dir" {
+                    if i + 1u64 >= args.len() { fail_exit("${a} requires a value"); return }
+                    m_out = args[i + 1u64].clone()
+                    i += 2u64
+                } else if !a.starts_with("-") && m_app.is_empty() {
+                    m_app = a.clone()
+                    i += 1u64
+                } else {
+                    fail_exit("unexpected argument for makemigrations: ${a}")
+                    return
+                }
+            }
+            if m_app.is_empty() {
+                fail_exit("use: transfusion makemigrations <app> [--fields f1:type,f2:type] [--name LABEL] [--out DIR]")
+                return
+            }
+            match make_migration_file(m_app, m_fields, m_label, m_out) {
                 .Ok(msg) => println_out(msg),
                 .Err(msg) => fail_exit(msg),
             }
@@ -430,7 +554,7 @@ pub fn main() {
                 return
             },
         }
-        let takes_one_sub = cmd == "config" || cmd == "fixtures" || cmd == "jobs"
+        let takes_one_sub = cmd == "config" || cmd == "fixtures" || cmd == "jobs" || cmd == "webhooks"
         if takes_one_sub {
             if !flags.arg2.is_empty() {
                 fail_exit("unexpected argument for ${cmd}: ${flags.arg2}")
@@ -486,7 +610,7 @@ pub fn main() {
                 }
                 println_out("config: ok (host=${cfg.host}:${cfg.port}, db=${cfg.db_path}, auth=${if cfg.require_auth { "on" } else { "off" }})")
             },
-            "routes" => {
+            "routes" | "showurls" => {
                 let _ = try std.sys.Stdio.write_out(routes_table())
             },
             "redis-serve" => {
@@ -639,10 +763,61 @@ pub fn main() {
                     .Ok(db) => {
                         let ver = current_schema_version(mut db) catch { _ => -1i64 }
                         bsqlite.Database.close(move db)
-                        if ver >= SCHEMA_VERSION {
+                        if flags.deploy {
+                            let issues = deploy_check_issues(cfg, ver)
+                            if issues.is_empty() {
+                                println_out("check --deploy: ok (db=${cfg.db_path}, schema_version=${ver})")
+                            } else {
+                                for k: u64 in 0..issues.len() {
+                                    std.sys.Stdio.eprintln("issue: ${issues[k]}")
+                                }
+                                fail_exit("deploy check found ${issues.len()} issue(s)")
+                            }
+                        } else if ver >= SCHEMA_VERSION {
                             println_out("check: ok (db=${cfg.db_path}, schema_version=${ver})")
                         } else {
                             fail_exit("schema_version=${ver}, expected >= ${SCHEMA_VERSION} (run 'transfusion migrate')")
+                        }
+                    },
+                    .Err(_) => fail_exit("could not open database ${cfg.db_path}"),
+                }
+            },
+            "showmigrations" => {
+                match (try open_db(cfg.db_path)) {
+                    .Ok(db) => {
+                        let _ = try std.sys.Stdio.write_out(show_migrations_text(mut db))
+                        bsqlite.Database.close(move db)
+                    },
+                    .Err(_) => fail_exit("could not open database ${cfg.db_path}"),
+                }
+            },
+            "dumpdata" => {
+                match (try open_db(cfg.db_path)) {
+                    .Ok(db) => {
+                        let res = dump_data_json(mut db)
+                        bsqlite.Database.close(move db)
+                        match res {
+                            .Ok(json) => println_out(json),
+                            .Err(msg) => fail_exit(msg),
+                        }
+                    },
+                    .Err(_) => fail_exit("could not open database ${cfg.db_path}"),
+                }
+            },
+            "loaddata" => {
+                match (try open_db(cfg.db_path)) {
+                    .Ok(db) => {
+                        if (try migrate(mut db)) is .Err(_) {
+                            bsqlite.Database.close(move db)
+                            fail_exit("migration failed")
+                            return
+                        }
+                        ensure_default_jobs(mut db)
+                        let res = load_fixtures_from_path(mut db, flags.file)
+                        bsqlite.Database.close(move db)
+                        match res {
+                            .Ok(sum) => println_out(fixture_summary_json(sum)),
+                            .Err(msg) => fail_exit(msg),
                         }
                     },
                     .Err(_) => fail_exit("could not open database ${cfg.db_path}"),
@@ -669,6 +844,33 @@ pub fn main() {
                         bsqlite.Database.close(move db)
                         match res {
                             .Ok(uid) => println_out("created user id=${uid} username=${flags.username} role=${flags.role}"),
+                            .Err(msg) => fail_exit(msg),
+                        }
+                    },
+                    .Err(_) => fail_exit("could not open database ${cfg.db_path}"),
+                }
+            },
+            "changepassword" => {
+                let pw = if !flags.password.is_empty() {
+                    flags.password
+                } else {
+                    std.sys.Env.var("TRANSFUSION_ADMIN_PASSWORD") ?? ""
+                }
+                if flags.username.is_empty() || pw.is_empty() {
+                    fail_exit("provide --username and --password (or TRANSFUSION_ADMIN_PASSWORD)")
+                    return
+                }
+                match (try open_db(cfg.db_path)) {
+                    .Ok(db) => {
+                        if (try migrate(mut db)) is .Err(_) {
+                            bsqlite.Database.close(move db)
+                            fail_exit("migration failed")
+                            return
+                        }
+                        let res = change_user_password(mut db, flags.username, pw)
+                        bsqlite.Database.close(move db)
+                        match res {
+                            .Ok(uid) => println_out("updated password and revoked sessions for user id=${uid} username=${flags.username}"),
                             .Err(msg) => fail_exit(msg),
                         }
                     },
@@ -712,7 +914,7 @@ pub fn main() {
                             return
                         }
                         ensure_default_jobs(mut db)
-                        run_mcp_stdio(mut db)
+                        run_mcp_stdio(mut db, cfg)
                         bsqlite.Database.close(move db)
                     },
                     .Err(_) => fail_exit("could not open database ${cfg.db_path}"),

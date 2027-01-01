@@ -105,20 +105,29 @@ CLI commands:
 transfusion serve [--host H] [--port P] [--db PATH] [--dev] [--tls-cert CERT --tls-key KEY]
 transfusion dev [--host H] [--port P] [--db PATH] [--watch PATH] [--check-once]
 transfusion redis-serve [--host H] [--port P] [--aof PATH]
+transfusion startproject <dir>
+transfusion startapp <name> [--out DIR]
+transfusion apps list [--dir DIR]
+transfusion makemigrations <app> [--fields f1:type,f2:type] [--name LABEL] [--out DIR]
+transfusion showmigrations [--db PATH]
 transfusion new <dir>
 transfusion scaffold model <name> [--fields f1:type,f2:type] [--out DIR] [--stdout]
 transfusion config check
 transfusion migrate [--db PATH]
-transfusion check [--db PATH]
+transfusion check [--deploy] [--db PATH]
+transfusion dumpdata [--db PATH]
+transfusion loaddata [--db PATH] [--file PATH]
 transfusion fixtures load [--db PATH] [--file PATH]
 transfusion createsuperuser --username U [--password P] [--role admin|user|agent] [--db PATH]
+transfusion changepassword --username U [--password P] [--db PATH]
 transfusion jobs list|run [--db PATH]
 transfusion webhooks dispatch [--db PATH]
 transfusion probe [--db-url URL] [--redis-url URL]
-transfusion routes
+transfusion routes | showurls
 transfusion schema graphql|openapi|json|agent|asyncapi|proto
 transfusion sdk ts
 transfusion mcp --stdio [--db PATH]
+transfusion manage <command> [args...]
 transfusion doctor
 ```
 
@@ -172,14 +181,14 @@ curl -s -X POST http://127.0.0.1:8000/api/v1/items \
   -H "Content-Type: application/json" \
   -d '{"title":"Check backups","status":"open","priority":4,"project_id":1}' | jq .
 
-# MCP over HTTP (16 tools)
+# MCP over HTTP (28 annotated tools, 7 resources, 2 URI templates, 3 prompts)
 curl -s -X POST http://127.0.0.1:8000/mcp \
   -H "Authorization: Bearer $TRANSFUSION_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | jq .
 ```
 
-The HTML admin UI is at `http://127.0.0.1:8000/admin/login`.
+The blood-themed HTML admin UI is at `http://127.0.0.1:8000/admin/login` (Dashboard, Projects, Items, Jobs, Outbox, Webhooks, Approvals, Audit log, API keys, and Users).
 
 ## Environment variables
 
@@ -191,6 +200,7 @@ The HTML admin UI is at `http://127.0.0.1:8000/admin/login`.
 | `TRANSFUSION_DB_PATH` / `TRANSFUSION_DATABASE_URL` | `transfusion.db` / `""` | SQLite path (PostgreSQL URLs warn and fall back to SQLite). |
 | `TRANSFUSION_REDIS_URL` / `TRANSFUSION_REDIS_PASSWORD` | `""` / `""` | External Redis URL (probed via `transfusion probe`) and `redis-serve` `AUTH` password. |
 | `TRANSFUSION_API_KEY` | `""` | Required when `require_auth=true`; grants `agent` role via Bearer token. |
+| `TRANSFUSION_ADMIN_USERNAME` / `TRANSFUSION_ADMIN_PASSWORD` | `""` / `""` | Optional idempotent initial admin account bootstrap on `serve`. |
 | `TRANSFUSION_JWT_SECRET` | `""` | Optional `>= 32` byte secret for HS256 JWTs. |
 | `TRANSFUSION_ENCRYPTION_KEY` | `""` | Optional 64-hex-char (32-byte) key for `/api/v1/crypto/seal\|open`. |
 | `TRANSFUSION_CORS_ORIGINS` | `""` | Comma-separated allowed origins (credentials enabled for exact matches). |
@@ -227,7 +237,7 @@ blood test
 python3 -m pytest -q ports/query_spec/test_query_spec.py tests/test_e2e.py
 ```
 
-Latest workspace run on Linux `x86_64` with Blood `0.0.28`: `blood pkg fetch`/`lock` verified 14 dependencies, `blood check --all-errors` returned `ok: check`, `blood test` passed `64/64` (0 failed, 0 skipped, 0 refused, including 4 seeded `verify.property` fuzz tests), the native release build succeeded, and `pytest` passed `15` tests in `5.74s`. Live HTTPS testing on Render (`free` plan, commit `d369903`) passed `52/52` smoke and negative security checks, confirmed graceful `SIGTERM` draining in deploy logs, and passed `transfusion probe` over TLS against temporary Render Postgres 16 (`pg SELECT 1`) and Key Value (`PONG`) instances. End-to-end tests cover live `transfusion redis-serve` with `.env` `AUTH`, 3-strike disconnects, `--aof` replay across restart, CRLF injection, `WRONGTYPE`, overflow guards, JWT `alg:none` rejection and revocation, HKDF `/api/v1/crypto/*`, CORS, `/metrics`, `/ready` with `traceparent`, `/api/v1/outbox`, scoped `/api/v1/api-keys` tenant isolation and revocation, graceful `SIGTERM` exit `0`, TLS 1.3, Admin UI, CSRF, RBAC, rate limits, MCP stdio/HTTP (16 tools), GraphQL queries/mutations/introspection/batching/pagination compared against `graphql-core`, and offline schema export (`graphql`, `openapi`, `json`, `agent`, `asyncapi`, `proto`).
+Latest workspace run on Linux `x86_64` with Blood `0.0.28`: `blood pkg fetch`/`lock` verified 14 dependencies, `blood check --all-errors` returned `ok: check`, `blood test` passed `68/68` (0 failed, 0 skipped, 0 refused, including 4 seeded `verify.property` fuzz tests and `manage_tests.blood`), the native release build succeeded, and `pytest` passed `16` tests in `10.91s`. Live HTTPS testing on Render (`free` plan, commit `d369903`) passed `52/52` smoke and negative security checks, confirmed graceful `SIGTERM` draining in deploy logs, and passed `transfusion probe` over TLS against temporary Render Postgres 16 (`pg SELECT 1`) and Key Value (`PONG`) instances. End-to-end tests cover live `transfusion redis-serve` with `.env` `AUTH`, 3-strike disconnects, `--aof` replay across restart, CRLF injection, `WRONGTYPE`, overflow guards, JWT `alg:none` rejection and revocation, HKDF `/api/v1/crypto/*`, CORS, `/metrics`, `/ready` with `traceparent`, `/api/v1/outbox`, scoped `/api/v1/api-keys` tenant isolation and revocation, graceful `SIGTERM` exit `0`, TLS 1.3, Admin UI (all 10 pages, CSRF, RBAC, self-lockout guard), `transfusion manage` (`startproject`, `startapp`, `makemigrations`, `apps list`, `showmigrations`, `dumpdata`/`loaddata` round-trip, `check --deploy`, `showurls`, `changepassword`), env-var admin bootstrap, rate limits, MCP stdio/HTTP (28 annotated tools, 7 resources, 2 templates, 3 prompts), GraphQL queries/mutations/introspection/batching/pagination compared against `graphql-core`, and offline schema export (`graphql`, `openapi`, `json`, `agent`, `asyncapi`, `proto`).
 
 Loopback benchmarks ran on the unstripped `0.3.0-alpha` release binary with the rate limit raised (200 keep-alive requests for `/health` and cached `HIT`, 100 for uncached `dry_run=1` `MISS`, 15 cold runs for `transfusion routes`). Latency and RSS were recorded prior to the `19456 KiB` Argon2id, `--aof`, and rename patches.
 

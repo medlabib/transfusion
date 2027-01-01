@@ -182,3 +182,103 @@ pub fn lookup_session(mut db: bsqlite.Database, raw_token: str) -> Option<Sessio
 pub fn delete_session(mut db: bsqlite.Database, token_hash: str) needs { std.sys.Fs } {
     let _ = try db.exec_params("DELETE FROM transfusion_sessions WHERE token_hash = ?", [.Text(std.bytes.of_str(token_hash))])
 }
+
+pub fn user_exists(mut db: bsqlite.Database, username: str) -> bool needs { std.sys.Fs } {
+    let u = username.trim()
+    if u.is_empty() { return false }
+    let rs = db.query_params(
+        "SELECT 1 FROM transfusion_users WHERE username = ? LIMIT 1",
+        [.Text(std.bytes.of_str(u))],
+    ) catch { _ => return false }
+    !rs.is_empty()
+}
+
+pub fn lookup_username_by_id(mut db: bsqlite.Database, user_id: i64) -> Option<str> needs { std.sys.Fs } {
+    if user_id <= 0i64 { return .None }
+    let rs = db.query_params(
+        "SELECT username FROM transfusion_users WHERE id = ? LIMIT 1",
+        [.Int(user_id)],
+    ) catch { _ => return .None }
+    if rs.get(0u64) is .Some(row) {
+        .Some(cell_str(row, 0u64))
+    } else {
+        .None
+    }
+}
+
+/// Replaces a user's password with a fresh Argon2id hash and revokes all active sessions.
+pub fn change_user_password(
+    mut db: bsqlite.Database,
+    username: str,
+    new_password: str,
+) -> Result<i64, str> needs { std.sys.Fs, std.sys.Random } {
+    let u = username.trim()
+    if !is_valid_username(u) { return .Err("username must be 2..64 chars [a-zA-Z0-9_.-]") }
+    if new_password.len() < 8u64 || new_password.len() > MAX_PASSWORD_BYTES {
+        return .Err("password must be 8..1024 bytes")
+    }
+    let pw_hash = hash_password(new_password) catch { _ => return .Err("password hashing failed") }
+    let err_msg = ""
+    let ok = true
+    let uid = db.transaction_immediate() { tx =>
+        let rs = tx.query_params(
+            "SELECT id FROM transfusion_users WHERE username = ? LIMIT 1",
+            [.Text(std.bytes.of_str(u))],
+        )?
+        let .Some(row) = rs.get(0u64) else {
+            err_msg = "user not found"
+            fail bsqlite.Error.Constraint
+        }
+        let id = cell_i64(row, 0u64)
+        let _ = tx.exec_params(
+            "UPDATE transfusion_users SET password_hash = ? WHERE id = ?",
+            [.Text(std.bytes.of_str(pw_hash)), .Int(id)],
+        )?
+        let _ = tx.exec_params(
+            "DELETE FROM transfusion_sessions WHERE user_id = ?",
+            [.Int(id)],
+        )?
+        id
+    } catch {
+        _ => {
+            ok = false
+            0i64
+        },
+    }
+    if ok {
+        .Ok(uid)
+    } else {
+        .Err(if err_msg.is_empty() { "database error updating password" } else { move err_msg })
+    }
+}
+
+/// Lists user metadata without password hashes.
+pub fn list_users_json(mut db: bsqlite.Database, limit: u64) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let capped: i64 = if limit == 0u64 { 50i64 } else if limit > 200u64 { 200i64 } else { limit.to_i64() }
+    let rs = db.query_params(
+        "SELECT id, username, role, is_active, created_at FROM transfusion_users ORDER BY id ASC LIMIT ?",
+        [.Int(capped)],
+    )?
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"users\":[")
+    for i: u64 in 0..rs.len() {
+        if i > 0u64 { out.push_str(",") }
+        if rs.get(i) is .Some(row) {
+            out.push_str("{\"id\":")
+            out.push_i64(cell_i64(row, 0u64))
+            out.push_str(",\"username\":")
+            push_json_str(mut out, cell_str(row, 1u64))
+            out.push_str(",\"role\":")
+            push_json_str(mut out, cell_str(row, 2u64))
+            out.push_str(",\"is_active\":")
+            out.push_str(if cell_i64(row, 3u64) != 0i64 { "true" } else { "false" })
+            out.push_str(",\"created_at\":")
+            out.push_i64(cell_i64(row, 4u64))
+            out.push_str("}")
+        }
+    }
+    out.push_str("],\"count\":")
+    out.push_u64(rs.len())
+    out.push_str("}")
+    out.to_str() ?? "{\"users\":[],\"count\":0}"
+}
