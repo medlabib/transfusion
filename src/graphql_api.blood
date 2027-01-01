@@ -1021,8 +1021,7 @@ pub fn execute_graphql_with_stats(
         .Ok(v) => move v,
         .Err(e) => return (gql_error(400u16, e), false, 0u64),
     }
-    let active_root = if q.operation_type == "mutation" { "Mutation" } else { "Query" }
-    if transfusion_graphql.check_permissions_with_scalars(q, rules, active_root, role, ["Long"], inputs, abstracts) is .Some(e) {
+    if transfusion_graphql.check_permissions_with_all_roots(q, rules, "Query", "Mutation", "", ["Long"], role, inputs, abstracts) is .Some(e) {
         return (gql_error(403u16, e), false, 0u64)
     }
     let roots = 0u64

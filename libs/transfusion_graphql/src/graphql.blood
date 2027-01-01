@@ -128,7 +128,7 @@ pub struct Query {
     /// Unselected operations are validated against the schema without binding
     /// request values. They are never executed.
     pub other_operations: Vec<Vec<Field>> = []
-    /// Operation types parallel to other_operations ("query" or "mutation").
+    /// Operation types parallel to other_operations ("query", "mutation", or "subscription").
     pub other_operation_types: Vec<str> = []
 }
 
@@ -1211,8 +1211,21 @@ pub fn parse_operation_with_inputs(input: str, operation_name: str, supplied: Ve
     parse_operation_with_mode(input, operation_name, supplied, inputs, false)
 }
 
+fn has_single_root_field(fields: Vec<Field>) -> bool {
+    let root_keys = Vec.new<str>()
+    for i: u64 in 0..fields.len() {
+        if fields[i].parent == 0u64 { add_condition(mut root_keys, fields[i].response_key) }
+    }
+    root_keys.len() == 1u64
+}
+
 /// Parse an operation document with opt-in mutation support. Subscriptions remain rejected.
 pub fn parse_operation_with_mode(input: str, operation_name: str, supplied: Vec<VariableInput>, inputs: InputSchema, allow_mutation: bool) -> Result<Query, str> {
+    parse_operation_with_modes(input, operation_name, supplied, inputs, allow_mutation, false)
+}
+
+/// Parse an operation document with opt-in mutation and subscription support.
+pub fn parse_operation_with_modes(input: str, operation_name: str, supplied: Vec<VariableInput>, inputs: InputSchema, allow_mutation: bool, allow_subscription: bool) -> Result<Query, str> {
     if input.len() > MAX_QUERY_BYTES { return .Err("query byte limit exceeded") }
     if supplied.len() > MAX_VARIABLES { return .Err("variable budget exceeded") }
     if validate_input_schema(inputs) is .Some(e) { return .Err(move e) }
@@ -1251,8 +1264,13 @@ pub fn parse_operation_with_mode(input: str, operation_name: str, supplied: Vec<
             }
             if kind == "mutation" && allow_mutation {
                 op_type = "mutation"
+            } else if kind == "subscription" && allow_subscription {
+                op_type = "subscription"
             } else if kind != "query" {
-                return .Err(if allow_mutation { "only query and mutation operations are supported" } else { "only query operations are supported" })
+                if allow_mutation && allow_subscription {
+                    return .Err("only query, mutation, and subscription operations are supported")
+                }
+                return .Err(if allow_mutation { "only query and mutation operations are supported" } else if allow_subscription { "only query and subscription operations are supported" } else { "only query operations are supported" })
             }
         }
         if operations.len() >= MAX_OPERATIONS { return .Err("operation budget exceeded") }
@@ -1287,6 +1305,9 @@ pub fn parse_operation_with_mode(input: str, operation_name: str, supplied: Vec<
         let fields = Vec.new<Field>()
         let budget = MAX_EXPANSION_STEPS
         if expand_set(operations[i].selections, 0u64, 0u64, fragments, mut fields, [], [], [], mut used_fragments, 1u64, mut budget) is .Some(e) { return .Err(move e) }
+        if operations[i].op_type == "subscription" && !has_single_root_field(fields) {
+            return .Err("subscription must select exactly one root field")
+        }
         if check_variable_references(fields, operations[i].definitions) is .Some(e) { return .Err(move e) }
         if i == index {
             selected_fields = move fields
@@ -1959,6 +1980,10 @@ fn validate_schema_types(rules: Vec<FieldRule>, root_type: str, custom_scalars: 
 }
 
 fn validate_schema_types_roots(rules: Vec<FieldRule>, root_type: str, mutation_root: str, custom_scalars: Vec<str>, inputs: InputSchema, abstracts: AbstractSchema, strict_sdl: bool) -> Result<Vec<str>, str> {
+    validate_schema_types_all_roots(rules, root_type, mutation_root, "", custom_scalars, inputs, abstracts, strict_sdl)
+}
+
+fn validate_schema_types_all_roots(rules: Vec<FieldRule>, root_type: str, mutation_root: str, subscription_root: str, custom_scalars: Vec<str>, inputs: InputSchema, abstracts: AbstractSchema, strict_sdl: bool) -> Result<Vec<str>, str> {
     if validate_input_schema(inputs) is .Some(e) { return .Err(move e) }
     if abstracts.interfaces.len() + abstracts.unions.len() > MAX_ABSTRACT_TYPES {
         return .Err("abstract schema type budget exceeded")
@@ -1997,6 +2022,12 @@ fn validate_schema_types_roots(rules: Vec<FieldRule>, root_type: str, mutation_r
         if !sdl_name(mutation_root) || mutation_root == root_type { return .Err("invalid mutation root type") }
         if strict_sdl && !contains_str(parents, mutation_root) { return .Err("missing mutation root type") }
     }
+    if !subscription_root.is_empty() {
+        if !sdl_name(subscription_root) || subscription_root == root_type || subscription_root == mutation_root {
+            return .Err("invalid subscription root type")
+        }
+        if strict_sdl && !contains_str(parents, subscription_root) { return .Err("missing subscription root type") }
+    }
     for i: u64 in 0..abstracts.interfaces.len() {
         let iface = abstracts.interfaces[i]
         if !sdl_name(iface.name) || builtin_scalar(iface.name) || contains_str(seen, iface.name) {
@@ -2021,6 +2052,9 @@ fn validate_schema_types_roots(rules: Vec<FieldRule>, root_type: str, mutation_r
     }
     if !mutation_root.is_empty() && (is_abstract_type(abstracts, mutation_root) || input_type_name(inputs, mutation_root) || contains_str(custom_scalars, mutation_root)) {
         return .Err("mutation root type must be a concrete object")
+    }
+    if !subscription_root.is_empty() && (is_abstract_type(abstracts, subscription_root) || input_type_name(inputs, subscription_root) || contains_str(custom_scalars, subscription_root)) {
+        return .Err("subscription root type must be a concrete object")
     }
     if strict_sdl {
         for i: u64 in 0..rules.len() {
@@ -2134,29 +2168,44 @@ pub fn validated_types_with_schema(query: Query, rules: Vec<FieldRule>, root_typ
     validated_types_with_schema_roots(query, rules, root_type, "", custom_scalars, inputs, abstracts)
 }
 
+fn operation_root(op_type: str, query_root: str, mutation_root: str, subscription_root: str) -> Result<str, str> {
+    if op_type == "query" { return .Ok(query_root.clone()) }
+    if op_type == "mutation" {
+        if mutation_root.is_empty() { return .Err("mutations are not supported") }
+        return .Ok(mutation_root.clone())
+    }
+    if op_type == "subscription" {
+        if subscription_root.is_empty() { return .Err("subscriptions are not supported") }
+        return .Ok(subscription_root.clone())
+    }
+    .Err("unsupported operation type: ${op_type}")
+}
+
 /// Validate all operations in query against their respective root types.
 pub fn validated_types_with_schema_roots(query: Query, rules: Vec<FieldRule>, query_root: str, mutation_root: str, custom_scalars: Vec<str>, inputs: InputSchema, abstracts: AbstractSchema) -> Result<Vec<str>, str> {
-    let parents = match validate_schema_types_roots(rules, query_root, mutation_root, custom_scalars, inputs, abstracts, false) {
+    validated_types_with_all_roots(query, rules, query_root, mutation_root, "", custom_scalars, inputs, abstracts)
+}
+
+pub fn validated_types_with_all_roots(query: Query, rules: Vec<FieldRule>, query_root: str, mutation_root: str, subscription_root: str, custom_scalars: Vec<str>, inputs: InputSchema, abstracts: AbstractSchema) -> Result<Vec<str>, str> {
+    let parents = match validate_schema_types_all_roots(rules, query_root, mutation_root, subscription_root, custom_scalars, inputs, abstracts, false) {
         .Ok(p) => move p,
         .Err(e) => return .Err(move e),
     }
-    let selected_root = if query.operation_type == "mutation" {
-        if mutation_root.is_empty() { return .Err("mutations are not supported") }
-        mutation_root.clone()
-    } else if query.operation_type == "query" {
-        query_root.clone()
-    } else {
-        return .Err("unsupported operation type: ${query.operation_type}")
+    let selected_root = match operation_root(query.operation_type, query_root, mutation_root, subscription_root) {
+        .Ok(r) => move r,
+        .Err(e) => return .Err(move e),
+    }
+    if query.operation_type == "subscription" && !has_single_root_field(query.fields) {
+        return .Err("subscription must select exactly one root field")
     }
     for i: u64 in 0..query.other_operations.len() {
         let op_type = if i < query.other_operation_types.len() { query.other_operation_types[i].clone() } else { "query" }
-        let other_root = if op_type == "mutation" {
-            if mutation_root.is_empty() { return .Err("mutations are not supported") }
-            mutation_root.clone()
-        } else if op_type == "query" {
-            query_root.clone()
-        } else {
-            return .Err("unsupported operation type: ${op_type}")
+        let other_root = match operation_root(op_type, query_root, mutation_root, subscription_root) {
+            .Ok(r) => move r,
+            .Err(e) => return .Err(move e),
+        }
+        if op_type == "subscription" && !has_single_root_field(query.other_operations[i]) {
+            return .Err("subscription must select exactly one root field")
         }
         let other = Query { operation_type: op_type.clone(), operation_name: "", fields: query.other_operations[i].clone() }
         if validate_fields(other, rules, other_root, op_type == "query", true, custom_scalars, inputs, abstracts, parents) is .Err(e) { return .Err(move e) }
@@ -2190,12 +2239,31 @@ pub fn check_permissions(query: Query, rules: Vec<FieldRule>, root_type: str, ro
 }
 
 pub fn check_permissions_with_scalars(query: Query, rules: Vec<FieldRule>, root_type: str, role: str, custom_scalars: Vec<str>, inputs: InputSchema, abstracts: AbstractSchema) -> Option<str> {
-    let parents = match validate_schema_types_roots(rules, root_type, "", custom_scalars, inputs, abstracts, false) {
+    check_permissions_core(query, rules, root_type, "", "", root_type, custom_scalars, role, inputs, abstracts)
+}
+
+pub fn check_permissions_with_all_roots(query: Query, rules: Vec<FieldRule>, query_root: str, mutation_root: str, subscription_root: str, custom_scalars: Vec<str>, role: str, inputs: InputSchema, abstracts: AbstractSchema) -> Option<str> {
+    check_permissions_core(query, rules, query_root, mutation_root, subscription_root, "", custom_scalars, role, inputs, abstracts)
+}
+
+fn check_permissions_core(query: Query, rules: Vec<FieldRule>, query_root: str, mutation_root: str, subscription_root: str, active_root_override: str, custom_scalars: Vec<str>, role: str, inputs: InputSchema, abstracts: AbstractSchema) -> Option<str> {
+    let parents = match validate_schema_types_all_roots(rules, query_root, mutation_root, subscription_root, custom_scalars, inputs, abstracts, false) {
         .Ok(p) => move p,
         .Err(e) => return .Some(move e),
     }
+    let selected_root = if !active_root_override.is_empty() {
+        active_root_override.clone()
+    } else {
+        match operation_root(query.operation_type, query_root, mutation_root, subscription_root) {
+            .Ok(r) => move r,
+            .Err(e) => return .Some(move e),
+        }
+    }
+    if query.operation_type == "subscription" && !has_single_root_field(query.fields) {
+        return .Some("subscription must select exactly one root field")
+    }
     let allow_intro = query.operation_type == "query"
-    let types = match validate_fields(query, rules, root_type, allow_intro, false, custom_scalars, inputs, abstracts, parents) {
+    let types = match validate_fields(query, rules, selected_root, allow_intro, false, custom_scalars, inputs, abstracts, parents) {
         .Ok(t) => move t,
         .Err(e) => return .Some(move e),
     }
@@ -2361,6 +2429,9 @@ fn validate_fields(query: Query, rules: Vec<FieldRule>, root_type: str, allow_in
             let path_child = ""
             let path_output = ""
             if field.name == "__typename" {
+                if field.parent == 0u64 && query.operation_type == "subscription" {
+                    return .Err("__typename is not allowed at subscription root")
+                }
                 if !field.arguments.is_empty() || has_children(query, i + 1u64) { return .Err("invalid __typename selection") }
                 path_output = "String!"
             } else {
@@ -2457,7 +2528,11 @@ pub fn schema_sdl_with_schema(rules: Vec<FieldRule>, root_type: str, custom_scal
 }
 
 pub fn schema_sdl_with_schema_roots(rules: Vec<FieldRule>, root_type: str, mutation_root: str, custom_scalars: Vec<str>, inputs: InputSchema, abstracts: AbstractSchema) -> Result<str, str> {
-    let parents = match validate_schema_types_roots(rules, root_type, mutation_root, custom_scalars, inputs, abstracts, true) {
+    schema_sdl_with_all_roots(rules, root_type, mutation_root, "", custom_scalars, inputs, abstracts)
+}
+
+pub fn schema_sdl_with_all_roots(rules: Vec<FieldRule>, root_type: str, mutation_root: str, subscription_root: str, custom_scalars: Vec<str>, inputs: InputSchema, abstracts: AbstractSchema) -> Result<str, str> {
+    let parents = match validate_schema_types_all_roots(rules, root_type, mutation_root, subscription_root, custom_scalars, inputs, abstracts, true) {
         .Ok(p) => move p,
         .Err(e) => return .Err(move e),
     }
@@ -2498,12 +2573,11 @@ pub fn schema_sdl_with_schema_roots(rules: Vec<FieldRule>, root_type: str, mutat
         }
         out.push_str("\n\n")
     }
-    if root_type != "Query" || !mutation_root.is_empty() {
-        if mutation_root.is_empty() {
-            out.push_str("schema { query: ${root_type} }\n\n")
-        } else {
-            out.push_str("schema { query: ${root_type} mutation: ${mutation_root} }\n\n")
-        }
+    if root_type != "Query" || !mutation_root.is_empty() || !subscription_root.is_empty() {
+        out.push_str("schema { query: ${root_type}")
+        if !mutation_root.is_empty() { out.push_str(" mutation: ${mutation_root}") }
+        if !subscription_root.is_empty() { out.push_str(" subscription: ${subscription_root}") }
+        out.push_str(" }\n\n")
     }
     for i: u64 in 0..parents.len() {
         if i > 0u64 { out.push_str("\n") }
@@ -2874,7 +2948,7 @@ fn write_intro_type(query: Query, parent: u64, type_ref: str, rules: Vec<FieldRu
     intro_push(mut out, "}")
 }
 
-fn write_intro_schema(query: Query, parent: u64, rules: Vec<FieldRule>, root_type: str, mutation_root: str, parents: Vec<str>, custom_scalars: Vec<str>, inputs: InputSchema, abstracts: AbstractSchema, all_types: Vec<str>, mut out: std.bytes.Bytes, depth: u64, mut budget: u64) -> Option<str> {
+fn write_intro_schema(query: Query, parent: u64, rules: Vec<FieldRule>, root_type: str, mutation_root: str, subscription_root: str, parents: Vec<str>, custom_scalars: Vec<str>, inputs: InputSchema, abstracts: AbstractSchema, all_types: Vec<str>, mut out: std.bytes.Bytes, depth: u64, mut budget: u64) -> Option<str> {
     if intro_step(depth, mut budget) is .Some(e) { return .Some(move e) }
     if intro_push(mut out, "{") is .Some(e) { return .Some(move e) }
     let first = true
@@ -2884,8 +2958,14 @@ fn write_intro_schema(query: Query, parent: u64, rules: Vec<FieldRule>, root_typ
         if intro_key(mut out, mut first, f.response_key) is .Some(e) { return .Some(move e) }
         if f.name == "__typename" {
             if intro_push(mut out, quote("__Schema")) is .Some(e) { return .Some(move e) }
-        } else if f.name == "description" || f.name == "subscriptionType" {
+        } else if f.name == "description" {
             if intro_push(mut out, "null") is .Some(e) { return .Some(move e) }
+        } else if f.name == "subscriptionType" {
+            if subscription_root.is_empty() {
+                if intro_push(mut out, "null") is .Some(e) { return .Some(move e) }
+            } else if write_intro_type(query, i + 1u64, subscription_root, rules, root_type, parents, custom_scalars, inputs, abstracts, all_types, mut out, depth + 1u64, mut budget) is .Some(e) {
+                return .Some(move e)
+            }
         } else if f.name == "mutationType" {
             if mutation_root.is_empty() {
                 if intro_push(mut out, "null") is .Some(e) { return .Some(move e) }
@@ -2926,7 +3006,11 @@ pub fn introspect_with_schema(query: Query, field_id: u64, field: Field, rules: 
 }
 
 pub fn introspect_with_schema_roots(query: Query, field_id: u64, field: Field, rules: Vec<FieldRule>, root_type: str, mutation_root: str, custom_scalars: Vec<str>, inputs: InputSchema, abstracts: AbstractSchema) -> Result<str, str> {
-    let parents = match validate_schema_types_roots(rules, root_type, mutation_root, custom_scalars, inputs, abstracts, false) {
+    introspect_with_all_roots(query, field_id, field, rules, root_type, mutation_root, "", custom_scalars, inputs, abstracts)
+}
+
+pub fn introspect_with_all_roots(query: Query, field_id: u64, field: Field, rules: Vec<FieldRule>, root_type: str, mutation_root: str, subscription_root: str, custom_scalars: Vec<str>, inputs: InputSchema, abstracts: AbstractSchema) -> Result<str, str> {
+    let parents = match validate_schema_types_all_roots(rules, root_type, mutation_root, subscription_root, custom_scalars, inputs, abstracts, false) {
         .Ok(p) => move p,
         .Err(e) => return .Err(move e),
     }
@@ -2935,7 +3019,7 @@ pub fn introspect_with_schema_roots(query: Query, field_id: u64, field: Field, r
     let out = std.bytes.Bytes.new()
     let budget = MAX_PROJECTION_NODES
     if field.name == "__schema" {
-        if write_intro_schema(query, field_id, rules, root_type, mutation_root, parents, custom_scalars, inputs, abstracts, all_types, mut out, 1u64, mut budget) is .Some(e) {
+        if write_intro_schema(query, field_id, rules, root_type, mutation_root, subscription_root, parents, custom_scalars, inputs, abstracts, all_types, mut out, 1u64, mut budget) is .Some(e) {
             return .Err(move e)
         }
         return .Ok(out.to_str() ?? "{}")
@@ -3046,6 +3130,70 @@ fn json_input(cur: std.json.Cursor, depth: u64, mut budget: u64) -> Option<Scala
     .Some(move value)
 }
 
+pub struct PersistedQuery {
+    pub sha256_hash: str
+    pub query: str
+}
+
+fn sha256_hex(text: str) -> str {
+    let b: [u8] = text
+    let digest = std.crypto.sha256(b)
+    std.enc.hex_str(digest[..])
+}
+
+fn is_lower_sha256_hex(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() != 64u64 { return false }
+    for i: u64 in 0..b.len() {
+        let c = b[i]
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return false }
+    }
+    true
+}
+
+fn read_persisted_hash(mut ext_obj: std.json.Cursor) -> Result<Option<str>, str> {
+    let seen_pq = false
+    let hash = ""
+    while true {
+        let .Some(ef) = (ext_obj.next_field() catch { _ => return .Err("invalid extensions object") }) else { break }
+        let ekey = ef.key_str() catch { _ => return .Err("invalid extension key") }
+        if ekey != "persistedQuery" { return .Err("unsupported extension: ${ekey}") }
+        if seen_pq { return .Err("duplicate persistedQuery extension") }
+        seen_pq = true
+        if !((ef.value.kind() catch { _ => return .Err("invalid persistedQuery") }) is .Object) {
+            return .Err("persistedQuery must be an object")
+        }
+        let pq = ef.value
+        let seen_version = false
+        let seen_hash = false
+        while true {
+            let .Some(pf) = (pq.next_field() catch { _ => return .Err("invalid persistedQuery object") }) else { break }
+            let pkey = pf.key_str() catch { _ => return .Err("invalid persistedQuery key") }
+            match pkey {
+                "version" => {
+                    if seen_version { return .Err("duplicate persistedQuery version") }
+                    seen_version = true
+                    let pk = pf.value.kind() catch { _ => return .Err("invalid persistedQuery version") }
+                    if !(pk is .Number) { return .Err("persistedQuery version must be integer 1") }
+                    let raw_v = pf.value.raw() catch { _ => return .Err("invalid persistedQuery version") }
+                    let vtok = std.text.from_utf8_slice(raw_v) catch { _ => return .Err("invalid persistedQuery version") }
+                    if vtok != "1" { return .Err("persistedQuery version must be integer 1") }
+                },
+                "sha256Hash" => {
+                    if seen_hash { return .Err("duplicate persistedQuery sha256Hash") }
+                    seen_hash = true
+                    hash = pf.value.as_str() catch { _ => return .Err("persistedQuery sha256Hash must be a string") }
+                    if !is_lower_sha256_hex(hash) { return .Err("invalid persistedQuery sha256Hash") }
+                },
+                _ => return .Err("unknown persistedQuery field"),
+            }
+        }
+        if !seen_version || !seen_hash { return .Err("persistedQuery requires version and sha256Hash") }
+    }
+    if seen_pq { return .Ok(.Some(move hash)) }
+    .Ok(.None)
+}
+
 /// Accept a single JSON request object. Reject ambiguous duplicate keys, batch
 /// requests, trailing documents, and invalid variable values.
 pub fn parse_request(raw: str) -> Result<Query, str> {
@@ -3057,6 +3205,10 @@ pub fn parse_request_with_inputs(raw: str, inputs: InputSchema) -> Result<Query,
 }
 
 pub fn parse_request_with_mode(raw: str, inputs: InputSchema, allow_mutation: bool) -> Result<Query, str> {
+    parse_request_with_options(raw, inputs, allow_mutation, false, [])
+}
+
+pub fn parse_request_with_options(raw: str, inputs: InputSchema, allow_mutation: bool, allow_subscription: bool, persisted: Vec<PersistedQuery>) -> Result<Query, str> {
     if raw.len() > 32768u64 { return .Err("request byte limit exceeded") }
     if !valid_json_unicode(raw) { return .Err("invalid JSON Unicode escape") }
     let bytes: [u8] = raw
@@ -3069,6 +3221,7 @@ pub fn parse_request_with_mode(raw: str, inputs: InputSchema, allow_mutation: bo
     let query_text = ""
     let operation = ""
     let supplied = Vec.new<VariableInput>()
+    let persisted_hash: Option<str> = .None
     while true {
         let .Some(field) = (fields.next_field() catch { _ => return .Err("invalid request field") }) else { break }
         let key = field.key_str() catch { _ => return .Err("invalid request key") }
@@ -3103,16 +3256,40 @@ pub fn parse_request_with_mode(raw: str, inputs: InputSchema, allow_mutation: bo
             "extensions" => {
                 if !(kind is .Null) {
                     if !(kind is .Object) { return .Err("extensions must be an object") }
-                    let obj = field.value
-                    if (obj.next_field() catch { _ => return .Err("invalid extensions object") }) is .Some(_) {
-                        return .Err("extensions are not supported yet")
+                    if persisted.is_empty() {
+                        let obj = field.value
+                        if (obj.next_field() catch { _ => return .Err("invalid extensions object") }) is .Some(_) {
+                            return .Err("extensions are not supported yet")
+                        }
+                    } else {
+                        let ext = field.value
+                        persisted_hash = match read_persisted_hash(mut ext) {
+                            .Ok(h) => move h,
+                            .Err(e) => return .Err(move e),
+                        }
                     }
                 }
             },
             _ => return .Err("unknown request field"),
         }
     }
-    let q = match parse_operation_with_mode(query_text, operation, supplied, inputs, allow_mutation) {
+    if persisted_hash is .Some(want_hash) {
+        let matched_query: Option<str> = .None
+        for i: u64 in 0..persisted.len() {
+            if persisted[i].sha256_hash == want_hash {
+                matched_query = .Some(persisted[i].query.clone())
+                break
+            }
+        }
+        let .Some(entry_query) = matched_query else { return .Err("persisted query not found") }
+        // Fail closed if the caller-supplied allowlist digest does not match its query text.
+        if sha256_hex(entry_query) != want_hash { return .Err("persisted query hash mismatch") }
+        if !query_text.is_empty() && sha256_hex(query_text) != want_hash {
+            return .Err("query does not match persistedQuery sha256Hash")
+        }
+        query_text = move entry_query
+    }
+    let q = match parse_operation_with_modes(query_text, operation, supplied, inputs, allow_mutation, allow_subscription) {
         .Ok(v) => move v,
         .Err(e) => return .Err(move e),
     }

@@ -1122,3 +1122,185 @@ test "opt-in mutations validate per root, render SDL/introspection, and enforce 
     assert check_permissions_with_scalars(pub_q, abs_rules, "Query", "user", [], inputs, strict_iface_abs) is .Some(_)
     assert check_permissions_with_scalars(pub_q, abs_rules, "Query", "agent", [], inputs, strict_iface_abs) is .None
 }
+
+test "persisted queries verify allowlist hashes and reject malformed or spoofed extensions" {
+    let inputs = InputSchema {}
+    let q_text = "query Ping($$n: Int) { ping(n: $$n) }"
+    let h = sha256_hex(q_text)
+    let other_h = sha256_hex("{ other }")
+    let allow: Vec<PersistedQuery> = [
+        PersistedQuery { sha256_hash: h.clone(), query: q_text.clone() },
+        PersistedQuery { sha256_hash: other_h.clone(), query: "{ tampered }" },
+    ]
+    let valid_ext = "{\"persistedQuery\":{\"version\":1,\"sha256Hash\":\"${h}\"}}"
+
+    // Default parse_request rejects non-empty extensions even for a valid persistedQuery.
+    assert parse_request("{\"extensions\":${valid_ext}}") is .Err(_)
+    assert parse_request_with_options("{\"extensions\":${valid_ext}}", inputs, false, false, []) is .Err(_)
+
+    // Hash-only lookup with variables succeeds.
+    let .Ok(pq) = parse_request_with_options("{\"variables\":{\"n\":7},\"extensions\":${valid_ext}}", inputs, false, false, allow) else {
+        assert false
+        return
+    }
+    assert pq.operation_name == "Ping"
+    assert argument(pq.fields[0], "n") == .Some(7i64)
+
+    // Hash plus matching query succeeds regardless of key order.
+    assert parse_request_with_options("{\"query\":\"${q_text}\",\"extensions\":${valid_ext}}", inputs, false, false, allow) is .Ok(_)
+    assert parse_request_with_options("{\"extensions\":${valid_ext},\"query\":\"${q_text}\"}", inputs, false, false, allow) is .Ok(_)
+
+    // Unknown hash, wrong allowlist digest, and mismatched query fail closed.
+    let missing_h = sha256_hex("{ missing }")
+    let .Err(missing_err) = parse_request_with_options("{\"extensions\":{\"persistedQuery\":{\"version\":1,\"sha256Hash\":\"${missing_h}\"}}}", inputs, false, false, allow) else {
+        assert false
+        return
+    }
+    assert missing_err == "persisted query not found"
+    assert parse_request_with_options("{\"extensions\":{\"persistedQuery\":{\"version\":1,\"sha256Hash\":\"${other_h}\"}}}", inputs, false, false, allow) is .Err(_)
+    assert parse_request_with_options("{\"query\":\"{ spoof }\",\"extensions\":${valid_ext}}", inputs, false, false, allow) is .Err(_)
+
+    // Reject wrong version, uppercase/short/non-hex hash, extra keys, and duplicates.
+    let upper_h = "A${h[1u64..64u64]}"
+    let short_h = h[0..63u64].clone()
+    let nonhex_h = "g${h[1u64..64u64]}"
+    let bad = [
+        "{\"extensions\":{\"persistedQuery\":{\"version\":2,\"sha256Hash\":\"${h}\"}}}",
+        "{\"extensions\":{\"persistedQuery\":{\"version\":\"1\",\"sha256Hash\":\"${h}\"}}}",
+        "{\"extensions\":{\"persistedQuery\":{\"version\":1.0,\"sha256Hash\":\"${h}\"}}}",
+        "{\"extensions\":{\"persistedQuery\":{\"version\":1,\"sha256Hash\":\"${upper_h}\"}}}",
+        "{\"extensions\":{\"persistedQuery\":{\"version\":1,\"sha256Hash\":\"${short_h}\"}}}",
+        "{\"extensions\":{\"persistedQuery\":{\"version\":1,\"sha256Hash\":\"${nonhex_h}\"}}}",
+        "{\"extensions\":{\"persistedQuery\":{\"version\":1}}}",
+        "{\"extensions\":{\"persistedQuery\":{\"sha256Hash\":\"${h}\"}}}",
+        "{\"extensions\":{\"persistedQuery\":{\"version\":1,\"sha256Hash\":\"${h}\",\"extra\":true}}}",
+        "{\"extensions\":{\"persistedQuery\":{\"version\":1,\"version\":1,\"sha256Hash\":\"${h}\"}}}",
+        "{\"extensions\":{\"persistedQuery\":{\"version\":1,\"sha256Hash\":\"${h}\",\"sha256Hash\":\"${h}\"}}}",
+        "{\"extensions\":{\"persistedQuery\":{\"version\":1,\"sha256Hash\":\"${h}\"},\"extra\":1}}",
+        "{\"extensions\":{\"extra\":1}}",
+        "{\"extensions\":{\"persistedQuery\":{\"version\":1,\"sha256Hash\":\"${h}\"},\"persistedQuery\":{\"version\":1,\"sha256Hash\":\"${h}\"}}}",
+        "{\"extensions\":{\"persistedQuery\":{\"version\":1,\"sha256Hash\":\"${h}\"},\"persisted\\u0051uery\":{\"version\":1,\"sha256Hash\":\"${h}\"}}}",
+    ]
+    for i: u64 in 0..bad.len() {
+        assert parse_request_with_options(bad[i], inputs, false, false, allow) is .Err(_)
+    }
+
+    // Persisted mutation still respects allow_mutation.
+    let mut_q = "mutation { wipe }"
+    let mut_h = sha256_hex(mut_q)
+    let mut_allow: Vec<PersistedQuery> = [PersistedQuery { sha256_hash: mut_h.clone(), query: mut_q }]
+    let mut_req = "{\"extensions\":{\"persistedQuery\":{\"version\":1,\"sha256Hash\":\"${mut_h}\"}}}"
+    assert parse_request_with_options(mut_req, inputs, false, false, mut_allow) is .Err(_)
+    assert parse_request_with_options(mut_req, inputs, true, false, mut_allow) is .Ok(_)
+}
+
+test "opt-in subscriptions enforce single root, validate root type, and emit SDL/introspection" {
+    let rules: Vec<FieldRule> = [
+        FieldRule { parent_type: "Query", name: "ping", output_type: "String!" },
+        FieldRule { parent_type: "Subscription", name: "events", child_type: "Event", output_type: "Event!" },
+        FieldRule { parent_type: "Subscription", name: "ticks", output_type: "Int!" },
+        FieldRule { parent_type: "Event", name: "id", output_type: "ID!" },
+        FieldRule { parent_type: "Event", name: "msg", output_type: "String!" },
+    ]
+    let inputs = InputSchema {}
+    let abstracts = AbstractSchema {}
+
+    // Default parsers still reject subscriptions.
+    assert parse_request("{\"query\":\"subscription { ticks }\"}") is .Err(_)
+    assert parse_operation_with_mode("subscription { ticks }", "", [], inputs, true) is .Err(_)
+
+    // Single-root subscription parses with nested fields and via request options.
+    let .Ok(sq) = parse_operation_with_modes("subscription OnEvent { events { id msg } }", "OnEvent", [], inputs, false, true) else {
+        assert false
+        return
+    }
+    assert sq.operation_type == "subscription"
+    assert sq.operation_name == "OnEvent"
+    assert validated_types_with_all_roots(sq, rules, "Query", "", "Subscription", [], inputs, abstracts) is .Ok(_)
+    assert validated_types_with_schema_roots(sq, rules, "Query", "", [], inputs, abstracts) is .Err(_)
+    assert parse_request_with_options("{\"query\":\"subscription { ticks }\"}", inputs, false, true, []) is .Ok(_)
+    // Merged duplicate of the same root key stays a single root field.
+    assert parse_operation_with_modes("subscription { events { id } ... on Subscription { events { msg } } }", "", [], inputs, false, true) is .Ok(_)
+
+    // Reject multi-root subscriptions (direct, aliased, fragment spread, unselected, and direct validate).
+    let multi = [
+        "subscription { ticks events { id } }",
+        "subscription { a: ticks b: ticks }",
+        "subscription { ...Two } fragment Two on Subscription { ticks events { id } }",
+        "query Read { ping } subscription Bad { ticks events { id } }",
+    ]
+    for i: u64 in 0..multi.len() {
+        assert parse_operation_with_modes(multi[i], if i == 3u64 { "Read" } else { "" }, [], inputs, false, true) is .Err(_)
+    }
+    assert parse_request_with_options("{\"query\":\"subscription { a: ticks b: ticks }\"}", inputs, false, true, []) is .Err(_)
+    let hand_multi = Query {
+        operation_type: "subscription",
+        operation_name: "",
+        fields: [
+            Field { name: "ticks", response_key: "a", parent: 0u64, arguments: [] },
+            Field { name: "ticks", response_key: "b", parent: 0u64, arguments: [] },
+        ],
+    }
+    assert validated_types_with_all_roots(hand_multi, rules, "Query", "", "Subscription", [], inputs, abstracts) is .Err(_)
+
+    // Reject introspection meta-fields on Subscription root.
+    let .Ok(bad_schema) = parse_operation_with_modes("subscription { __schema { queryType { name } } }", "", [], inputs, false, true) else {
+        assert false
+        return
+    }
+    assert validated_types_with_all_roots(bad_schema, rules, "Query", "", "Subscription", [], inputs, abstracts) is .Err(_)
+    let .Ok(bad_type) = parse_operation_with_modes("subscription { __type(name: \"Query\") { name } }", "", [], inputs, false, true) else {
+        assert false
+        return
+    }
+    assert validated_types_with_all_roots(bad_type, rules, "Query", "", "Subscription", [], inputs, abstracts) is .Err(_)
+
+    // SDL and introspection expose subscription root and reject invalid roots.
+    assert schema_sdl_with_all_roots(rules, "Query", "", "Query", [], inputs, abstracts) is .Err(_)
+    assert schema_sdl_with_all_roots(rules, "Query", "", "MissingSub", [], inputs, abstracts) is .Err(_)
+    let .Ok(sdl) = schema_sdl_with_all_roots(rules, "Query", "", "Subscription", [], inputs, abstracts) else {
+        assert false
+        return
+    }
+    assert sdl.contains("schema { query: Query subscription: Subscription }")
+    let .Ok(iq) = parse("{ __schema { queryType { name } mutationType { name } subscriptionType { name } } }") else {
+        assert false
+        return
+    }
+    let .Ok(intro) = introspect_with_all_roots(iq, 1u64, iq.fields[0], rules, "Query", "", "Subscription", [], inputs, abstracts) else {
+        assert false
+        return
+    }
+    assert intro == "{\"queryType\":{\"name\":\"Query\"},\"mutationType\":null,\"subscriptionType\":{\"name\":\"Subscription\"}}"
+
+    // Reject __typename at subscription root and enforce required_role across all roots.
+    let .Ok(bad_typename) = parse_operation_with_modes("subscription { __typename }", "", [], inputs, false, true) else {
+        assert false
+        return
+    }
+    assert validated_types_with_all_roots(bad_typename, rules, "Query", "", "Subscription", [], inputs, abstracts) is .Err(_)
+
+    let perm_rules: Vec<FieldRule> = [
+        FieldRule { parent_type: "Query", name: "secret", output_type: "String!", required_role: "admin" },
+        FieldRule { parent_type: "Mutation", name: "reset", output_type: "Boolean!", required_role: "privileged" },
+        FieldRule { parent_type: "Subscription", name: "auditStream", output_type: "String!", required_role: "admin" },
+    ]
+    let .Ok(q_sec) = parse_operation_with_modes("query { secret }", "", [], inputs, true, true) else {
+        assert false
+        return
+    }
+    let .Ok(m_res) = parse_operation_with_modes("mutation { reset }", "", [], inputs, true, true) else {
+        assert false
+        return
+    }
+    let .Ok(s_aud) = parse_operation_with_modes("subscription { auditStream }", "", [], inputs, true, true) else {
+        assert false
+        return
+    }
+    assert check_permissions_with_all_roots(q_sec, perm_rules, "Query", "Mutation", "Subscription", [], "user", inputs, abstracts) is .Some(_)
+    assert check_permissions_with_all_roots(q_sec, perm_rules, "Query", "Mutation", "Subscription", [], "admin", inputs, abstracts) is .None
+    assert check_permissions_with_all_roots(m_res, perm_rules, "Query", "Mutation", "Subscription", [], "user", inputs, abstracts) is .Some(_)
+    assert check_permissions_with_all_roots(m_res, perm_rules, "Query", "Mutation", "Subscription", [], "agent", inputs, abstracts) is .None
+    assert check_permissions_with_all_roots(s_aud, perm_rules, "Query", "Mutation", "Subscription", [], "agent", inputs, abstracts) is .Some(_)
+    assert check_permissions_with_all_roots(s_aud, perm_rules, "Query", "Mutation", "Subscription", [], "admin", inputs, abstracts) is .None
+}
