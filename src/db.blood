@@ -1,7 +1,7 @@
 /// SQLite (bsqlite) database lifecycle, ORM-driven migrations, audit log, idempotency store, and TTL pruning.
 namespace transfusion
 
-pub const SCHEMA_VERSION: i64 = 4i64
+pub const SCHEMA_VERSION: i64 = 5i64
 
 pub fn open_db(path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Random } fails { bsqlite.Error } {
     let key = std.crypto.SipKey.random() catch { _ => fail bsqlite.Error.UnseededRandom }
@@ -54,12 +54,17 @@ pub fn cell_opt_i64(row: view bsqlite.OutRow, col: u64) -> Option<i64> {
     }
 }
 
-pub fn table_has_column(mut db: bsqlite.Database, table: str, col: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
-    let allowed = match table {
-        "items" | "projects" | "transfusion_users" | "transfusion_sessions" | "transfusion_jobs" | "transfusion_audit" | "transfusion_idempotency" => true,
+fn is_allowed_table(table: str) -> bool {
+    match table {
+        "items" | "projects" | "transfusion_users" | "transfusion_sessions" | "transfusion_jobs"
+        | "transfusion_audit" | "transfusion_idempotency" | "transfusion_revoked_jtis"
+        | "transfusion_api_keys" | "transfusion_outbox" | "transfusion_webhooks" | "transfusion_approvals" => true,
         _ => false,
     }
-    if !allowed { return false }
+}
+
+pub fn table_has_column(mut db: bsqlite.Database, table: str, col: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !is_allowed_table(table) { return false }
     let rs = db.query("PRAGMA table_info(${table})")?
     for i: u64 in 0..rs.len() {
         if rs.get(i) is .Some(row) {
@@ -70,12 +75,18 @@ pub fn table_has_column(mut db: bsqlite.Database, table: str, col: str) -> bool 
 }
 
 pub fn count_table(mut db: bsqlite.Database, table: str) -> i64 needs { std.sys.Fs } {
+    if !is_allowed_table(table) { return 0i64 }
+    let rs = db.query("SELECT COUNT(*) FROM ${table}") catch { _ => return 0i64 }
+    if rs.get(0u64) is .Some(row) { cell_i64(row, 0u64) } else { 0i64 }
+}
+
+pub fn count_where_status(mut db: bsqlite.Database, table: str, status: str) -> i64 needs { std.sys.Fs } {
     let allowed = match table {
-        "items" | "projects" | "transfusion_users" | "transfusion_sessions" | "transfusion_jobs" | "transfusion_audit" | "transfusion_idempotency" => true,
+        "transfusion_jobs" | "transfusion_outbox" | "transfusion_approvals" => true,
         _ => false,
     }
     if !allowed { return 0i64 }
-    let rs = db.query("SELECT COUNT(*) FROM ${table}") catch { _ => return 0i64 }
+    let rs = db.query_params("SELECT COUNT(*) FROM ${table} WHERE status = ?", [.Text(std.bytes.of_str(status))]) catch { _ => return 0i64 }
     if rs.get(0u64) is .Some(row) { cell_i64(row, 0u64) } else { 0i64 }
 }
 
@@ -146,7 +157,67 @@ pub fn migrate(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs, std.sys.Cloc
             )?
             applied += 1i64
         }
+        if ver < 5i64 {
+            let _ = tx.exec(
+                "CREATE TABLE IF NOT EXISTS transfusion_api_keys (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, key_hash TEXT UNIQUE NOT NULL, role TEXT NOT NULL, scopes TEXT NOT NULL, tenant_id TEXT NOT NULL DEFAULT 'default', expires_at INTEGER, revoked_at INTEGER, created_at INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS transfusion_outbox (id INTEGER PRIMARY KEY AUTOINCREMENT, event_type TEXT NOT NULL, resource TEXT NOT NULL, target_id TEXT NOT NULL, payload TEXT NOT NULL, dedup_key TEXT UNIQUE, tenant_id TEXT NOT NULL DEFAULT 'default', status TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0, max_attempts INTEGER NOT NULL DEFAULT 5, next_run_at INTEGER NOT NULL, last_error TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS idx_outbox_status_next ON transfusion_outbox(status, next_run_at); CREATE TABLE IF NOT EXISTS transfusion_webhooks (id INTEGER PRIMARY KEY AUTOINCREMENT, url TEXT NOT NULL, secret_hash TEXT NOT NULL, secret_enc TEXT NOT NULL DEFAULT '', events TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS transfusion_approvals (id INTEGER PRIMARY KEY AUTOINCREMENT, actor TEXT NOT NULL, tenant_id TEXT NOT NULL DEFAULT 'default', action TEXT NOT NULL, target_id TEXT NOT NULL, token_hash TEXT UNIQUE NOT NULL, status TEXT NOT NULL DEFAULT 'pending', expires_at INTEGER NOT NULL, created_at INTEGER NOT NULL);"
+            )?
+            if !table_has_column(mut tx, "projects", "tenant_id")? {
+                let _ = tx.exec("ALTER TABLE projects ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'default'; CREATE INDEX IF NOT EXISTS idx_projects_tenant ON projects(tenant_id);")?
+            }
+            if !table_has_column(mut tx, "items", "tenant_id")? {
+                let _ = tx.exec("ALTER TABLE items ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'default'; CREATE INDEX IF NOT EXISTS idx_items_tenant ON items(tenant_id);")?
+            }
+            let _ = tx.exec_params(
+                "INSERT INTO transfusion_migrations (version, name, applied_at) VALUES (?, ?, ?)",
+                [.Int(5i64), .Text(std.bytes.of_str("005_platform_tables")), .Int(now)],
+            )?
+            applied += 1i64
+        }
         applied
+    }?
+}
+
+/// Rolls schema back step-by-step down to target_version. Additive tenant_id columns stay on
+/// projects/items so existing rows are preserved without destructive table rebuilds.
+pub fn rollback_migration(mut db: bsqlite.Database, target_version: i64) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    if target_version < 0i64 || target_version > SCHEMA_VERSION {
+        fail bsqlite.Error.Usage
+    }
+    db.transaction_immediate() { tx =>
+        let cur = current_schema_version(mut tx)?
+        if target_version >= cur { return 0i64 }
+        let rolled: i64 = 0i64
+        if cur >= 5i64 && target_version < 5i64 {
+            let _ = tx.exec("DROP INDEX IF EXISTS idx_outbox_status_next; DROP TABLE IF EXISTS transfusion_approvals; DROP TABLE IF EXISTS transfusion_webhooks; DROP TABLE IF EXISTS transfusion_outbox; DROP TABLE IF EXISTS transfusion_api_keys;")?
+            let _ = tx.exec("DELETE FROM transfusion_migrations WHERE version = 5")?
+            rolled += 1i64
+        }
+        if cur >= 4i64 && target_version < 4i64 {
+            let _ = tx.exec("DROP TABLE IF EXISTS transfusion_revoked_jtis;")?
+            let _ = tx.exec("DELETE FROM transfusion_migrations WHERE version = 4")?
+            rolled += 1i64
+        }
+        if cur >= 3i64 && target_version < 3i64 {
+            let _ = tx.exec("DROP TABLE IF EXISTS transfusion_jobs; DROP TABLE IF EXISTS transfusion_sessions; DROP TABLE IF EXISTS transfusion_users;")?
+            // Drop items before projects when rolling past v2 so FK constraints stay satisfied.
+            if target_version < 2i64 {
+                let _ = tx.exec("DROP TABLE IF EXISTS items;")?
+            }
+            let _ = tx.exec("DROP TABLE IF EXISTS projects;")?
+            let _ = tx.exec("DELETE FROM transfusion_migrations WHERE version = 3")?
+            rolled += 1i64
+        }
+        if cur >= 2i64 && target_version < 2i64 {
+            let _ = tx.exec("DROP TABLE IF EXISTS items;")?
+            let _ = tx.exec("DELETE FROM transfusion_migrations WHERE version = 2")?
+            rolled += 1i64
+        }
+        if cur >= 1i64 && target_version < 1i64 {
+            let _ = tx.exec("DROP TABLE IF EXISTS transfusion_idempotency; DROP TABLE IF EXISTS transfusion_audit;")?
+            let _ = tx.exec("DELETE FROM transfusion_migrations WHERE version = 1")?
+            rolled += 1i64
+        }
+        rolled
     }?
 }
 
@@ -198,6 +269,9 @@ pub fn lookup_idempotency(
         let created_at = cell_i64(row, 5u64)
         if ttl_s > 0i64 && created_at < unix_now_s() - ttl_s {
             let _ = try db.exec_params("DELETE FROM transfusion_idempotency WHERE key = ?", [.Text(std.bytes.of_str(key))])
+            // Clear the matching outbox dedup_key so key reuse after TTL expiry does not hit UNIQUE.
+            let dk = "${method}:${path}:${key}"
+            let _ = try db.exec_params("UPDATE transfusion_outbox SET dedup_key = NULL WHERE dedup_key = ?", [.Text(std.bytes.of_str(dk))])
             return .None
         }
         let m = cell_str(row, 0u64)
@@ -241,6 +315,7 @@ pub fn save_idempotency(
 
 pub fn prune_idempotency(mut db: bsqlite.Database, ttl_s: i64) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     let cutoff = unix_now_s() - ttl_s
+    let _ = try db.exec_params("UPDATE transfusion_outbox SET dedup_key = NULL WHERE dedup_key IS NOT NULL AND created_at < ?", [.Int(cutoff)])
     db.exec_params("DELETE FROM transfusion_idempotency WHERE created_at < ?", [.Int(cutoff)])?
 }
 
@@ -303,4 +378,222 @@ pub fn list_audit_json(mut db: bsqlite.Database, limit: u64) -> str needs { std.
     out.push_u64(rs.len())
     out.push_str("}")
     out.to_str() ?? "{\"events\":[],\"count\":0}"
+}
+
+pub fn insert_outbox_event(
+    mut db: bsqlite.Database,
+    event_type: str,
+    resource: str,
+    target_id: str,
+    payload: str,
+    dedup_key: Option<str>,
+    max_attempts: i64,
+) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    insert_outbox_event_for_tenant(mut db, event_type, resource, target_id, payload, dedup_key, "default", max_attempts)?
+}
+
+pub fn insert_outbox_event_for_tenant(
+    mut db: bsqlite.Database,
+    event_type: str,
+    resource: str,
+    target_id: str,
+    payload: str,
+    dedup_key: Option<str>,
+    tenant_id: str,
+    max_attempts: i64,
+) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let now = unix_now_s()
+    let max_att = if max_attempts < 1i64 { 1i64 } else if max_attempts > 20i64 { 20i64 } else { max_attempts }
+    let dk_val: bsqlite.OwnedVal = match dedup_key {
+        .Some(k) if !k.is_empty() => .Text(std.bytes.of_str(k)),
+        _ => .Null,
+    }
+    let _ = db.exec_params(
+        "INSERT INTO transfusion_outbox (event_type, resource, target_id, payload, dedup_key, tenant_id, status, attempts, max_attempts, next_run_at, last_error, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?, '', ?, ?)",
+        [
+            .Text(std.bytes.of_str(event_type)),
+            .Text(std.bytes.of_str(resource)),
+            .Text(std.bytes.of_str(target_id)),
+            .Text(std.bytes.of_str(payload)),
+            dk_val,
+            .Text(std.bytes.of_str(tenant_id)),
+            .Int(max_att),
+            .Int(now),
+            .Int(now),
+            .Int(now),
+        ],
+    )?
+}
+
+fn is_valid_action_name(action: str) -> bool {
+    let b: [u8] = action
+    if b.len() == 0u64 || b.len() > 64u64 { return false }
+    for i: u64 in 0..b.len() {
+        let c = b[i]
+        let ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.'
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn request_approval_with_token_hex(
+    mut db: bsqlite.Database,
+    actor: str,
+    action: str,
+    target_id: str,
+    ttl_s: i64,
+    tok_hex: str,
+) -> Result<(i64, str), str> needs { std.sys.Fs, std.sys.Clock } {
+    request_approval_with_token_hex_for_tenant(mut db, actor, "default", action, target_id, ttl_s, tok_hex)
+}
+
+pub fn request_approval_with_token_hex_for_tenant(
+    mut db: bsqlite.Database,
+    actor: str,
+    tenant_id: str,
+    action: str,
+    target_id: str,
+    ttl_s: i64,
+    tok_hex: str,
+) -> Result<(i64, str), str> needs { std.sys.Fs, std.sys.Clock } {
+    let clean_action = action.trim()
+    let clean_target = target_id.trim()
+    if !is_valid_action_name(clean_action) {
+        return .Err("action must match [a-z0-9._-]{1,64}")
+    }
+    if clean_target.is_empty() || clean_target.len() > 128u64 || has_ctl_chars(clean_target) {
+        return .Err("target_id must be 1..128 printable bytes")
+    }
+    if tok_hex.len() < 32u64 {
+        return .Err("approval token entropy unavailable")
+    }
+    let ttl = if ttl_s <= 0i64 { 300i64 } else if ttl_s > 3600i64 { 3600i64 } else { ttl_s }
+    let raw_tok = "apr_${tok_hex}"
+    let tok_hash = body_sha256_hex(raw_tok)
+    let now = unix_now_s()
+    let rs = db.returning_params(
+        "INSERT INTO transfusion_approvals (actor, tenant_id, action, target_id, token_hash, status, expires_at, created_at) VALUES (?, ?, ?, ?, ?, 'pending', ?, ?) RETURNING id",
+        [
+            .Text(std.bytes.of_str(actor)),
+            .Text(std.bytes.of_str(tenant_id)),
+            .Text(std.bytes.of_str(clean_action)),
+            .Text(std.bytes.of_str(clean_target)),
+            .Text(std.bytes.of_str(tok_hash)),
+            .Int(now + ttl),
+            .Int(now),
+        ],
+    ) catch {
+        _ => return .Err("failed to create approval request"),
+    }
+    if rs.get(0u64) is .Some(row) {
+        .Ok((cell_i64(row, 0u64), move raw_tok))
+    } else {
+        .Err("approval insert returned no id")
+    }
+}
+
+pub fn request_approval(
+    mut db: bsqlite.Database,
+    actor: str,
+    action: str,
+    target_id: str,
+    ttl_s: i64,
+) -> Result<(i64, str), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    request_approval_for_tenant(mut db, actor, "default", action, target_id, ttl_s)
+}
+
+pub fn request_approval_for_tenant(
+    mut db: bsqlite.Database,
+    actor: str,
+    tenant_id: str,
+    action: str,
+    target_id: str,
+    ttl_s: i64,
+) -> Result<(i64, str), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let tok_hex = random_token_hex(24u64) catch { _ => return .Err("CSPRNG failure") }
+    request_approval_with_token_hex_for_tenant(mut db, actor, tenant_id, action, target_id, ttl_s, tok_hex)
+}
+
+pub fn approve_action(mut db: bsqlite.Database, approval_id: i64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if approval_id <= 0i64 { return false }
+    let now = unix_now_s()
+    let ch = db.exec_params(
+        "UPDATE transfusion_approvals SET status = 'approved' WHERE id = ? AND status = 'pending' AND expires_at > ?",
+        [.Int(approval_id), .Int(now)],
+    ) catch { _ => return false }
+    ch > 0i64
+}
+
+pub fn is_approval_valid(mut db: bsqlite.Database, raw_token: str, actor: str, tenant_id: str, action: str, target_id: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let tok = raw_token.trim()
+    if tok.len() < 16u64 || tok.len() > 160u64 || has_ctl_chars(raw_token) { return false }
+    let th = body_sha256_hex(tok)
+    let now = unix_now_s()
+    let rs = db.query_params(
+        "SELECT 1 FROM transfusion_approvals WHERE token_hash = ? AND actor = ? AND tenant_id = ? AND action = ? AND target_id = ? AND status = 'approved' AND expires_at > ? LIMIT 1",
+        [
+            .Text(std.bytes.of_str(th)),
+            .Text(std.bytes.of_str(actor)),
+            .Text(std.bytes.of_str(tenant_id)),
+            .Text(std.bytes.of_str(action)),
+            .Text(std.bytes.of_str(target_id)),
+            .Int(now),
+        ],
+    ) catch { _ => return false }
+    rs.len() > 0u64
+}
+
+pub fn consume_approval(mut db: bsqlite.Database, raw_token: str, actor: str, tenant_id: str, action: str, target_id: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let tok = raw_token.trim()
+    if tok.len() < 16u64 || tok.len() > 160u64 || has_ctl_chars(raw_token) { return false }
+    let th = body_sha256_hex(tok)
+    let now = unix_now_s()
+    let ch = db.exec_params(
+        "UPDATE transfusion_approvals SET status = 'consumed' WHERE token_hash = ? AND actor = ? AND tenant_id = ? AND action = ? AND target_id = ? AND status = 'approved' AND expires_at > ?",
+        [
+            .Text(std.bytes.of_str(th)),
+            .Text(std.bytes.of_str(actor)),
+            .Text(std.bytes.of_str(tenant_id)),
+            .Text(std.bytes.of_str(action)),
+            .Text(std.bytes.of_str(target_id)),
+            .Int(now),
+        ],
+    ) catch { _ => return false }
+    ch > 0i64
+}
+
+pub fn list_approvals_json(mut db: bsqlite.Database, limit: u64) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let capped: i64 = if limit == 0u64 { 50i64 } else if limit > 200u64 { 200i64 } else { limit.to_i64() }
+    let rs = db.query_params(
+        "SELECT id, actor, tenant_id, action, target_id, status, expires_at, created_at FROM transfusion_approvals ORDER BY id DESC LIMIT ?",
+        [.Int(capped)],
+    )?
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"approvals\":[")
+    for i: u64 in 0..rs.len() {
+        if i > 0u64 { out.push_str(",") }
+        if rs.get(i) is .Some(row) {
+            out.push_str("{\"id\":")
+            out.push_i64(cell_i64(row, 0u64))
+            out.push_str(",\"actor\":")
+            push_json_str(mut out, cell_str(row, 1u64))
+            out.push_str(",\"tenant_id\":")
+            push_json_str(mut out, cell_str(row, 2u64))
+            out.push_str(",\"action\":")
+            push_json_str(mut out, cell_str(row, 3u64))
+            out.push_str(",\"target_id\":")
+            push_json_str(mut out, cell_str(row, 4u64))
+            out.push_str(",\"status\":")
+            push_json_str(mut out, cell_str(row, 5u64))
+            out.push_str(",\"expires_at\":")
+            out.push_i64(cell_i64(row, 6u64))
+            out.push_str(",\"created_at\":")
+            out.push_i64(cell_i64(row, 7u64))
+            out.push_str("}")
+        }
+    }
+    out.push_str("],\"count\":")
+    out.push_u64(rs.len())
+    out.push_str("}")
+    out.to_str() ?? "{\"approvals\":[],\"count\":0}"
 }

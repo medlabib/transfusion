@@ -176,7 +176,7 @@ test "dx fixtures load idempotently and reject bad payloads on MemFs" {
         let db = bsqlite.Database.open_writer("/dx_fixtures_test.db", "")?
         defer bsqlite.Database.close(move db)
         let _ = db.exec("PRAGMA foreign_keys=ON;")?
-        assert migrate(mut db)? == 4i64
+        assert migrate(mut db)? == 5i64
 
         let first = match load_fixtures_json(mut db, default_fixtures_json()) {
             .Ok(s) => s,

@@ -80,8 +80,8 @@ test "ORM DDL, QuerySet, migrations v4, Argon2id users, sessions, jobs, TTL prun
         defer bsqlite.Database.close(move db)
         let _ = db.exec("PRAGMA foreign_keys=ON;")?
 
-        // Schema migrations v1 -> v4 are idempotent.
-        assert migrate(mut db)? == 4i64
+        // Schema migrations v1 -> v5 are idempotent.
+        assert migrate(mut db)? == 5i64
         assert migrate(mut db)? == 0i64
         assert current_schema_version(mut db)? == SCHEMA_VERSION
 

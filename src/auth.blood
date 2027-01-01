@@ -10,34 +10,217 @@ pub struct AuthResult {
     pub session_hash: str
     pub jwt_jti: str = ""
     pub jwt_exp: i64 = 0i64
+    pub scopes: str = "*"
+    pub tenant_id: str = "default"
+}
+
+fn deny_auth() -> AuthResult {
+    AuthResult { ok: false, actor: "", role: "", is_session: false, csrf_token: "", session_hash: "", scopes: "", tenant_id: "default" }
+}
+
+pub fn is_valid_ident_token(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() == 0u64 || b.len() > 64u64 { return false }
+    for i: u64 in 0..b.len() {
+        let c = b[i]
+        let ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn normalize_scopes(raw: str) -> Result<str, str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || trimmed.len() > 256u64 {
+        return .Err("scopes must be 1..256 bytes")
+    }
+    let parts = trimmed.split(",")
+    let out = std.bytes.Bytes.new()
+    let count: u64 = 0u64
+    for i: u64 in 0..parts.len() {
+        let tok = parts[i].trim()
+        if tok != "*" && !is_valid_ident_token(tok) {
+            return .Err("invalid scope token: ${tok}")
+        }
+        if count > 0u64 { out.push_byte(',') }
+        out.push_str(tok)
+        count += 1u64
+    }
+    if count == 0u64 { return .Err("at least one scope is required") }
+    .Ok(out.to_str() ?? "")
+}
+
+pub fn scopes_allow(scopes: str, needed: str) -> bool {
+    if scopes.is_empty() || needed.is_empty() { return false }
+    let parts = scopes.split(",")
+    for i: u64 in 0..parts.len() {
+        let tok = parts[i].trim()
+        if tok == "*" || tok == needed { return true }
+    }
+    false
+}
+
+pub fn has_scope(auth: AuthResult, needed: str) -> bool {
+    auth.ok && scopes_allow(auth.scopes, needed)
+}
+
+pub fn extract_bearer_token(auth_header: Option<str>) -> Option<str> {
+    let .Some(h) = auth_header else { return .None }
+    if h.len() < 7u64 { return .None }
+    let scheme = std.text.ascii_lower_str(h[0..7u64].clone())
+    if scheme != "bearer " { return .None }
+    let tok = h[7u64..h.len()].trim()
+    if tok.is_empty() { .None } else { .Some(move tok) }
 }
 
 pub fn check_bearer(cfg: TransfusionConfig, auth_header: Option<str>) -> AuthResult {
     if !cfg.require_auth {
-        return AuthResult { ok: true, actor: "dev", role: "admin", is_session: false, csrf_token: "", session_hash: "" }
+        return AuthResult { ok: true, actor: "dev", role: "admin", is_session: false, csrf_token: "", session_hash: "", scopes: "*", tenant_id: "default" }
     }
     let expected = cfg.api_key.trim()
-    if expected.is_empty() {
-        return AuthResult { ok: false, actor: "", role: "", is_session: false, csrf_token: "", session_hash: "" }
+    if expected.is_empty() { return deny_auth() }
+    let .Some(token) = extract_bearer_token(auth_header) else { return deny_auth() }
+    if ct_eq_str(token, expected) {
+        AuthResult { ok: true, actor: "api_key", role: "agent", is_session: false, csrf_token: "", session_hash: "", scopes: "*", tenant_id: "default" }
+    } else {
+        deny_auth()
     }
-    match auth_header {
-        .None => AuthResult { ok: false, actor: "", role: "", is_session: false, csrf_token: "", session_hash: "" },
-        .Some(h) => {
-            if h.len() < 7u64 {
-                return AuthResult { ok: false, actor: "", role: "", is_session: false, csrf_token: "", session_hash: "" }
-            }
-            let scheme = std.text.ascii_lower_str(h[0..7u64].clone())
-            if scheme != "bearer " {
-                return AuthResult { ok: false, actor: "", role: "", is_session: false, csrf_token: "", session_hash: "" }
-            }
-            let token = h[7u64..h.len()].trim()
-            if ct_eq_str(token, expected) {
-                AuthResult { ok: true, actor: "api_key", role: "agent", is_session: false, csrf_token: "", session_hash: "" }
-            } else {
-                AuthResult { ok: false, actor: "", role: "", is_session: false, csrf_token: "", session_hash: "" }
-            }
-        },
+}
+
+pub fn create_api_key(
+    mut db: bsqlite.Database,
+    name: str,
+    role: str,
+    scopes: str,
+    tenant_id: str,
+    ttl_s: i64,
+) -> Result<(i64, str), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let clean_name = name.trim()
+    if clean_name.is_empty() || clean_name.len() > 120u64 || has_ctl_chars(clean_name) {
+        return .Err("name must be 1..120 printable bytes")
     }
+    if !is_valid_role(role) {
+        return .Err("role must be admin, user, or agent")
+    }
+    let clean_scopes = normalize_scopes(scopes)?
+    let clean_tenant = tenant_id.trim()
+    if !is_valid_ident_token(clean_tenant) {
+        return .Err("tenant_id must match [a-z0-9_-]{1,64}")
+    }
+    if ttl_s < 0i64 {
+        return .Err("ttl_s must be >= 0")
+    }
+    let now = unix_now_s()
+    let max_i = 9223372036854775807i64
+    let exp_val: bsqlite.OwnedVal = if ttl_s == 0i64 {
+        .Null
+    } else if now > max_i - ttl_s {
+        return .Err("ttl_s overflows timestamp")
+    } else {
+        .Int(now + ttl_s)
+    }
+    let (raw_key, key_hash) = transfusion_security.generate_api_key("tf") catch {
+        _ => return .Err("CSPRNG failure generating api key"),
+    }
+    let rs = db.returning_params(
+        "INSERT INTO transfusion_api_keys (name, key_hash, role, scopes, tenant_id, expires_at, revoked_at, created_at) VALUES (?, ?, ?, ?, ?, ?, NULL, ?) RETURNING id",
+        [
+            .Text(std.bytes.of_str(clean_name)),
+            .Text(std.bytes.of_str(key_hash)),
+            .Text(std.bytes.of_str(role)),
+            .Text(std.bytes.of_str(clean_scopes)),
+            .Text(std.bytes.of_str(clean_tenant)),
+            exp_val,
+            .Int(now),
+        ],
+    ) catch {
+        _ => return .Err("failed to store api key"),
+    }
+    if rs.get(0u64) is .Some(row) {
+        .Ok((cell_i64(row, 0u64), move raw_key))
+    } else {
+        .Err("api key insert returned no id")
+    }
+}
+
+pub fn lookup_api_key(mut db: bsqlite.Database, raw_key: str) -> Option<AuthResult> needs { std.sys.Fs, std.sys.Clock } {
+    let tok = raw_key.trim()
+    if !tok.starts_with("tf_") || tok.len() < 16u64 || tok.len() > 160u64 { return .None }
+    let kh = body_sha256_hex(tok)
+    let rs = db.query_params(
+        "SELECT id, role, scopes, tenant_id, expires_at, revoked_at FROM transfusion_api_keys WHERE key_hash = ? LIMIT 1",
+        [.Text(std.bytes.of_str(kh))],
+    ) catch { _ => return .None }
+    let .Some(row) = rs.get(0u64) else { return .None }
+    if cell_opt_i64(row, 5u64) is .Some(_) { return .None }
+    if cell_opt_i64(row, 4u64) is .Some(exp) {
+        if exp <= unix_now_s() { return .None }
+    }
+    let key_id = cell_i64(row, 0u64)
+    let role = cell_str(row, 1u64)
+    let scopes = cell_str(row, 2u64)
+    let tenant_id = cell_str(row, 3u64)
+    .Some(AuthResult {
+        ok: true,
+        actor: "api_key:${key_id}",
+        role: move role,
+        is_session: false,
+        csrf_token: "",
+        session_hash: "",
+        scopes: move scopes,
+        tenant_id: move tenant_id,
+    })
+}
+
+pub fn check_api_key_bearer(mut db: bsqlite.Database, auth_header: Option<str>) -> Option<AuthResult> needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(tok) = extract_bearer_token(auth_header) else { return .None }
+    lookup_api_key(mut db, tok)
+}
+
+pub fn revoke_api_key(mut db: bsqlite.Database, id: i64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if id <= 0i64 { return false }
+    let now = unix_now_s()
+    let ch = db.exec_params(
+        "UPDATE transfusion_api_keys SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL",
+        [.Int(now), .Int(id)],
+    ) catch { _ => return false }
+    ch > 0i64
+}
+
+pub fn list_api_keys_json(mut db: bsqlite.Database, limit: u64) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let capped: i64 = if limit == 0u64 { 50i64 } else if limit > 200u64 { 200i64 } else { limit.to_i64() }
+    let rs = db.query_params(
+        "SELECT id, name, role, scopes, tenant_id, expires_at, revoked_at, created_at FROM transfusion_api_keys ORDER BY id DESC LIMIT ?",
+        [.Int(capped)],
+    )?
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"api_keys\":[")
+    for i: u64 in 0..rs.len() {
+        if i > 0u64 { out.push_str(",") }
+        if rs.get(i) is .Some(row) {
+            out.push_str("{\"id\":")
+            out.push_i64(cell_i64(row, 0u64))
+            out.push_str(",\"name\":")
+            push_json_str(mut out, cell_str(row, 1u64))
+            out.push_str(",\"role\":")
+            push_json_str(mut out, cell_str(row, 2u64))
+            out.push_str(",\"scopes\":")
+            push_json_str(mut out, cell_str(row, 3u64))
+            out.push_str(",\"tenant_id\":")
+            push_json_str(mut out, cell_str(row, 4u64))
+            out.push_str(",\"expires_at\":")
+            match cell_opt_i64(row, 5u64) { .Some(v) => out.push_i64(v), .None => out.push_str("null") }
+            out.push_str(",\"revoked_at\":")
+            match cell_opt_i64(row, 6u64) { .Some(v) => out.push_i64(v), .None => out.push_str("null") }
+            out.push_str(",\"created_at\":")
+            out.push_i64(cell_i64(row, 7u64))
+            out.push_str("}")
+        }
+    }
+    out.push_str("],\"count\":")
+    out.push_u64(rs.len())
+    out.push_str("}")
+    out.to_str() ?? "{\"api_keys\":[],\"count\":0}"
 }
 
 pub fn is_public_path(path: str) -> bool {

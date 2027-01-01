@@ -134,7 +134,7 @@ def test_cli_exit_codes_config_precedence_users_and_jobs():
         assert subprocess.run([str(BIN), "check", "--db", db], cwd=tmp, env=env, capture_output=True, text=True).returncode != 0
 
         m1 = subprocess.run([str(BIN), "migrate", "--db", db], cwd=tmp, env=env, capture_output=True, text=True, check=True)
-        assert "migrated: 4 applied" in m1.stdout
+        assert "migrated: 5 applied" in m1.stdout
         m2 = subprocess.run([str(BIN), "migrate", "--db", db], cwd=tmp, env=env, capture_output=True, text=True, check=True)
         assert "migrated: 0 applied" in m2.stdout
         chk = subprocess.run([str(BIN), "check", "--db", db], cwd=tmp, env=env, capture_output=True, text=True, check=True)
@@ -193,7 +193,7 @@ def test_live_http_full_batteries_admin_csrf_rbac_and_poll_concurrency():
                 stalled.close()
 
             st, _, body = jreq(base, "GET", "/ready")
-            assert st == 200 and body["schema_version"] == 4
+            assert st == 200 and body["schema_version"] == 5
             st, _, body = jreq(base, "GET", "/.well-known/agent.json")
             assert st == 200 and "list_projects" in body["tools"] and "run_jobs" in body["tools"]
             st, _, body = jreq(base, "GET", "/openapi.json")
@@ -306,11 +306,13 @@ def test_live_http_full_batteries_admin_csrf_rbac_and_poll_concurrency():
             assert raw_http(port, b"POST /api/v1/items HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer " + API_KEY.encode() + b"\r\nContent-Length: 2000000\r\nConnection: close\r\n\r\n").startswith(b"HTTP/1.1 413")
             assert raw_http(port, b"GET /health HTTP/1.1\r\nHost: x\r\nX-Pad: " + (b"a" * 17000) + b"\r\nConnection: close\r\n\r\n").startswith(b"HTTP/1.1 431")
 
-            # MCP HTTP notification -> 202 without Content-Type + 11 tools.
+            # MCP HTTP notification -> 202 without Content-Type + 16 tools.
             st_n, h_n, _ = req(base, "POST", "/mcp", {"jsonrpc": "2.0", "method": "notifications/initialized"}, auth)
             assert st_n == 202 and "content-type" not in h_n
             st, _, tools = jreq(base, "POST", "/mcp", {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, auth)
-            assert st == 200 and len(tools["result"]["tools"]) == 11
+            tool_names = [t["name"] for t in tools["result"]["tools"]]
+            assert st == 200 and len(tool_names) == 16
+            assert {"create_project", "get_project", "update_project", "delete_project", "request_approval", "approve_action"}.issubset(tool_names)
         finally:
             proc.terminate()
             try:

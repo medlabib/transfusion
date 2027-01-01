@@ -69,6 +69,16 @@ pub fn items_list(
     dry_run_header: bool,
     request_id: str,
 ) -> ModelReply needs { std.sys.Fs } {
+    items_list_for_tenant(mut db, raw_query, dry_run_header, request_id, "default")
+}
+
+pub fn items_list_for_tenant(
+    mut db: bsqlite.Database,
+    raw_query: str,
+    dry_run_header: bool,
+    request_id: str,
+    tenant_id: str,
+) -> ModelReply needs { std.sys.Fs } {
     let spec = ba.query_spec_py_parse_query_spec.parse_spec(raw_query) catch {
         ba.query_spec_py_parse_query_spec.PortError { message, .. } => {
             return ModelReply {
@@ -96,7 +106,7 @@ pub fn items_list(
             target_id: "",
         },
     }
-    let plan = match qs.to_select_sql(["id", "title", "status", "priority", "notes", "project_id", "created_at", "updated_at"]) {
+    let raw_plan = match qs.to_select_sql(["id", "title", "status", "priority", "notes", "project_id", "created_at", "updated_at"]) {
         .Ok(p) => move p,
         .Err(msg) => return ModelReply {
             status: 400u16,
@@ -104,6 +114,7 @@ pub fn items_list(
             target_id: "",
         },
     }
+    let plan = scope_plan_tenant(move raw_plan, tenant_id)
     if dry_run {
         let out = std.bytes.Bytes.new()
         out.push_str("{\"dry_run\":true,\"sql\":")
@@ -144,9 +155,13 @@ pub fn items_list(
 }
 
 pub fn items_get(mut db: bsqlite.Database, id: i64, request_id: str) -> ModelReply needs { std.sys.Fs } {
+    items_get_for_tenant(mut db, id, request_id, "default")
+}
+
+pub fn items_get_for_tenant(mut db: bsqlite.Database, id: i64, request_id: str, tenant_id: str) -> ModelReply needs { std.sys.Fs } {
     let rs = db.query_params(
-        "SELECT id, title, status, priority, notes, project_id, created_at, updated_at FROM items WHERE id = ?",
-        [.Int(id)],
+        "SELECT id, title, status, priority, notes, project_id, created_at, updated_at FROM items WHERE id = ? AND tenant_id = ?",
+        [.Int(id), .Text(std.bytes.of_str(tenant_id))],
     ) catch {
         _ => return ModelReply {
             status: 500u16,
@@ -172,11 +187,29 @@ fn project_val(opt: Option<i64>) -> bsqlite.OwnedVal {
     }
 }
 
+fn project_visible_to_tenant(mut db: bsqlite.Database, pid: i64, tenant_id: str) -> bool needs { std.sys.Fs } {
+    let rs = db.query_params(
+        "SELECT id FROM projects WHERE id = ? AND tenant_id = ? LIMIT 1",
+        [.Int(pid), .Text(std.bytes.of_str(tenant_id))],
+    ) catch { _ => return false }
+    !rs.is_empty()
+}
+
 pub fn items_create(
     mut db: bsqlite.Database,
     body_json: str,
     dry_run: bool,
     request_id: str,
+) -> ModelReply needs { std.sys.Fs, std.sys.Clock } {
+    items_create_for_tenant(mut db, body_json, dry_run, request_id, "default")
+}
+
+pub fn items_create_for_tenant(
+    mut db: bsqlite.Database,
+    body_json: str,
+    dry_run: bool,
+    request_id: str,
+    tenant_id: str,
 ) -> ModelReply needs { std.sys.Fs, std.sys.Clock } {
     let input = std.json.decode<CreateItemInput>(body_json) catch {
         _ => return ModelReply {
@@ -205,6 +238,9 @@ pub fn items_create(
         if pid <= 0i64 {
             return ModelReply { status: 400u16, body: error_envelope("validation_error", "project_id must be positive", "Pass an existing project id or omit project_id.", false, request_id), target_id: "" }
         }
+        if !project_visible_to_tenant(mut db, pid, tenant_id) {
+            return ModelReply { status: 400u16, body: error_envelope("foreign_key_error", "referenced project_id does not exist", "Create the project first via POST /api/v1/projects.", false, request_id), target_id: "" }
+        }
     }
     if dry_run {
         let out = std.bytes.Bytes.new()
@@ -223,13 +259,14 @@ pub fn items_create(
     }
     let now = unix_now_s()
     let rs = db.returning_params(
-        "INSERT INTO items (title, status, priority, notes, project_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id, title, status, priority, notes, project_id, created_at, updated_at",
+        "INSERT INTO items (title, status, priority, notes, project_id, tenant_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING id, title, status, priority, notes, project_id, created_at, updated_at",
         [
             .Text(std.bytes.of_str(title)),
             .Text(std.bytes.of_str(status)),
             .Int(priority),
             .Text(std.bytes.of_str(notes)),
             project_val(input.project_id),
+            .Text(std.bytes.of_str(tenant_id)),
             .Int(now),
             .Int(now),
         ],
@@ -252,12 +289,23 @@ pub fn items_patch(
     dry_run: bool,
     request_id: str,
 ) -> ModelReply needs { std.sys.Fs, std.sys.Clock } {
+    items_patch_for_tenant(mut db, id, body_json, dry_run, request_id, "default")
+}
+
+pub fn items_patch_for_tenant(
+    mut db: bsqlite.Database,
+    id: i64,
+    body_json: str,
+    dry_run: bool,
+    request_id: str,
+    tenant_id: str,
+) -> ModelReply needs { std.sys.Fs, std.sys.Clock } {
     let input = std.json.decode<PatchItemInput>(body_json) catch {
         _ => return ModelReply { status: 400u16, body: error_envelope("invalid_json", "could not decode PatchItemInput", "Send a JSON object with optional title, status, priority, notes, project_id.", false, request_id), target_id: "${id}" },
     }
     let existing = db.query_params(
-        "SELECT id, title, status, priority, notes, project_id, created_at, updated_at FROM items WHERE id = ?",
-        [.Int(id)],
+        "SELECT id, title, status, priority, notes, project_id, created_at, updated_at FROM items WHERE id = ? AND tenant_id = ?",
+        [.Int(id), .Text(std.bytes.of_str(tenant_id))],
     ) catch {
         _ => return ModelReply { status: 500u16, body: error_envelope("db_error", "lookup failed", "Retry the request.", true, request_id), target_id: "${id}" },
     }
@@ -285,6 +333,9 @@ pub fn items_patch(
         if pid <= 0i64 {
             return ModelReply { status: 400u16, body: error_envelope("validation_error", "project_id must be positive", "Use an existing project id.", false, request_id), target_id: "${id}" }
         }
+        if !project_visible_to_tenant(mut db, pid, tenant_id) {
+            return ModelReply { status: 400u16, body: error_envelope("foreign_key_error", "referenced project_id does not exist", "Check project id.", false, request_id), target_id: "${id}" }
+        }
     }
     if dry_run {
         let out = std.bytes.Bytes.new()
@@ -303,7 +354,7 @@ pub fn items_patch(
     }
     let now = unix_now_s()
     let rs = db.returning_params(
-        "UPDATE items SET title = ?, status = ?, priority = ?, notes = ?, project_id = ?, updated_at = ? WHERE id = ? RETURNING id, title, status, priority, notes, project_id, created_at, updated_at",
+        "UPDATE items SET title = ?, status = ?, priority = ?, notes = ?, project_id = ?, updated_at = ? WHERE id = ? AND tenant_id = ? RETURNING id, title, status, priority, notes, project_id, created_at, updated_at",
         [
             .Text(std.bytes.of_str(title)),
             .Text(std.bytes.of_str(status)),
@@ -312,6 +363,7 @@ pub fn items_patch(
             project_val(proj_id),
             .Int(now),
             .Int(id),
+            .Text(std.bytes.of_str(tenant_id)),
         ],
     ) catch {
         bsqlite.Error.Constraint => return ModelReply { status: 400u16, body: error_envelope("foreign_key_error", "referenced project_id does not exist", "Check project id.", false, request_id), target_id: "${id}" },
@@ -330,8 +382,18 @@ pub fn items_delete(
     dry_run: bool,
     request_id: str,
 ) -> ModelReply needs { std.sys.Fs } {
+    items_delete_for_tenant(mut db, id, dry_run, request_id, "default")
+}
+
+pub fn items_delete_for_tenant(
+    mut db: bsqlite.Database,
+    id: i64,
+    dry_run: bool,
+    request_id: str,
+    tenant_id: str,
+) -> ModelReply needs { std.sys.Fs } {
     if dry_run {
-        let rs = db.query_params("SELECT id FROM items WHERE id = ?", [.Int(id)]) catch {
+        let rs = db.query_params("SELECT id FROM items WHERE id = ? AND tenant_id = ?", [.Int(id), .Text(std.bytes.of_str(tenant_id))]) catch {
             _ => return ModelReply { status: 500u16, body: error_envelope("db_error", "lookup failed", "Retry the request.", true, request_id), target_id: "${id}" },
         }
         if rs.is_empty() {
@@ -339,7 +401,7 @@ pub fn items_delete(
         }
         return ModelReply { status: 200u16, body: "{\"dry_run\":true,\"action\":\"delete_item\",\"would_delete_id\":${id}}", target_id: "${id}" }
     }
-    let changed = db.exec_params("DELETE FROM items WHERE id = ?", [.Int(id)]) catch {
+    let changed = db.exec_params("DELETE FROM items WHERE id = ? AND tenant_id = ?", [.Int(id), .Text(std.bytes.of_str(tenant_id))]) catch {
         _ => return ModelReply { status: 500u16, body: error_envelope("db_error", "delete failed", "Retry with the same Idempotency-Key.", true, request_id), target_id: "${id}" },
     }
     if changed == 0i64 {

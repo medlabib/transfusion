@@ -178,11 +178,17 @@ fn query_param_raw(query: str, name: str) -> str {
     ""
 }
 
+pub fn namespaced_rest_idem_key(actor: str, raw_key: str) -> str {
+    if raw_key.is_empty() { return "" }
+    "rest:${actor.len()}:${actor}:${raw_key}"
+}
+
 fn resolve_auth(mut h: TransfusionApp, rx: [u8], head: http.RequestHead) -> AuthResult needs { std.sys.Fs, std.sys.Clock } {
     if header_opt(rx, head, "Authorization") is .Some(ah) {
         let br = check_bearer(h.cfg, .Some(ah.clone()))
         if br.ok { return br }
-        if check_jwt_bearer(mut h.db, h.cfg, .Some(ah)) is .Some(jr) { return jr }
+        if check_jwt_bearer(mut h.db, h.cfg, .Some(ah.clone())) is .Some(jr) { return jr }
+        if check_api_key_bearer(mut h.db, .Some(ah)) is .Some(kr) { return kr }
         return br
     }
     let sname = session_cookie_name(h.cfg.cookie_secure)
@@ -195,13 +201,15 @@ fn resolve_auth(mut h: TransfusionApp, rx: [u8], head: http.RequestHead) -> Auth
                 is_session: true,
                 csrf_token: sess.csrf_token,
                 session_hash: sess.token_hash,
+                scopes: "*",
+                tenant_id: "default",
             }
         }
     }
     if !h.cfg.require_auth {
-        return AuthResult { ok: true, actor: "dev", role: "admin", is_session: false, csrf_token: "", session_hash: "" }
+        return AuthResult { ok: true, actor: "dev", role: "admin", is_session: false, csrf_token: "", session_hash: "", scopes: "*", tenant_id: "default" }
     }
-    AuthResult { ok: false, actor: "", role: "", is_session: false, csrf_token: "", session_hash: "" }
+    AuthResult { ok: false, actor: "", role: "", is_session: false, csrf_token: "", session_hash: "", scopes: "", tenant_id: "default" }
 }
 
 fn handle_api_mutation(
@@ -216,6 +224,7 @@ fn handle_api_mutation(
     rx: [u8],
     head: http.RequestHead,
     actor: str,
+    tenant_id: str,
     action: str,
     request_id: str,
     date: [u8],
@@ -231,16 +240,21 @@ fn handle_api_mutation(
     }
     let idem_key = ""
     if header_opt(rx, head, "Idempotency-Key") is .Some(raw_k) {
+        if raw_k.len() > MAX_IDEMPOTENCY_KEY_LEN || has_ctl_chars(raw_k) {
+            write_json_response(mut tx, 400u16, error_envelope("invalid_idempotency_key", "Idempotency-Key must be printable and <= ${MAX_IDEMPOTENCY_KEY_LEN} bytes", "Use a shorter printable key.", false, request_id), request_id, false, date, close)
+            return
+        }
         let trimmed = raw_k.trim()
-        if trimmed.len() > MAX_IDEMPOTENCY_KEY_LEN {
-            write_json_response(mut tx, 400u16, error_envelope("invalid_idempotency_key", "Idempotency-Key exceeds ${MAX_IDEMPOTENCY_KEY_LEN} bytes", "Use a shorter unique key.", false, request_id), request_id, false, date, close)
+        if trimmed.is_empty() {
+            write_json_response(mut tx, 400u16, error_envelope("invalid_idempotency_key", "Idempotency-Key must not be empty", "Provide a non-empty key or omit the header.", false, request_id), request_id, false, date, close)
             return
         }
         idem_key = trimmed
     }
-    let bhash = if !dry_run && !idem_key.is_empty() { body_sha256_hex(body_str) } else { "" }
-    if !dry_run && !idem_key.is_empty() {
-        let cached = match (try lookup_idempotency(mut h.db, idem_key, m_str, path, bhash, h.cfg.idempotency_ttl_s)) {
+    let storage_key = namespaced_rest_idem_key(actor, idem_key)
+    let bhash = if !dry_run && !storage_key.is_empty() { body_sha256_hex(body_str) } else { "" }
+    if !dry_run && !storage_key.is_empty() {
+        let cached = match (try lookup_idempotency(mut h.db, storage_key, m_str, path, bhash, h.cfg.idempotency_ttl_s)) {
             .Ok(opt) => opt,
             .Err(_) => {
                 write_json_response(mut tx, 500u16, error_envelope("db_error", "idempotency check failed", "Retry.", true, request_id), request_id, false, date, close)
@@ -256,7 +270,7 @@ fn handle_api_mutation(
             return
         }
     }
-    let r = run_resource_tx(mut h.db, resource, op, item_id, body_str, dry_run, actor, action, m_str, path, idem_key, bhash, request_id)
+    let r = run_resource_tx_for_tenant(mut h.db, resource, op, item_id, body_str, dry_run, actor, action, m_str, path, storage_key, bhash, request_id, tenant_id)
     if !dry_run && r.status >= 200u16 && r.status < 300u16 {
         h.query_cache.clear()
     }
@@ -293,9 +307,10 @@ pub fn check_request_head(mut h: TransfusionApp, head: http.RequestHead, rx: [u8
     if !h.cfg.require_auth { return true }
     if header_opt(rx, head, "Authorization") is .Some(ah) {
         if check_bearer(h.cfg, .Some(ah.clone())).ok { return true }
-        if check_jwt_bearer(mut h.db, h.cfg, .Some(ah)) is .Some(_) { return true }
+        if check_jwt_bearer(mut h.db, h.cfg, .Some(ah.clone())) is .Some(_) { return true }
+        if check_api_key_bearer(mut h.db, .Some(ah)) is .Some(_) { return true }
         h.metrics.observe_request(401u16, 0u64)
-        write_json_response(mut tx, 401u16, error_envelope("unauthorized", "invalid Bearer or JWT token", "Send 'Authorization: Bearer <TRANSFUSION_API_KEY|JWT>'.", false, "req_auth"), "req_auth", false, date, true)
+        write_json_response(mut tx, 401u16, error_envelope("unauthorized", "invalid Bearer or JWT token", "Send 'Authorization: Bearer <TRANSFUSION_API_KEY|JWT|tf_...>'.", false, "req_auth"), "req_auth", false, date, true)
         return false
     }
     if cookie_value(header_opt(rx, head, "Cookie"), session_cookie_name(h.cfg.cookie_secure)) is .Some(_) {
@@ -603,6 +618,71 @@ fn splice_cors_headers(mut tx: std.bytes.Bytes, headers: [(str, str)]) {
     tx.push_bytes(rest_part.view_of())
 }
 
+pub struct RequestHookCtx {
+    pub request_id: str
+    pub trace_id: str
+    pub span_id: str
+    pub traceparent: str
+}
+
+fn before_request_hook(rx: [u8], head: http.RequestHead, seq: u64) -> RequestHookCtx needs { std.sys.Clock } {
+    let request_id = make_request_id(seq)
+    match header_opt(rx, head, "traceparent") {
+        .Some(raw) => match transfusion_obs.parse_traceparent(raw) {
+            .Some(ti) => RequestHookCtx {
+                request_id: move request_id,
+                trace_id: ti.trace_id,
+                span_id: ti.span_id,
+                traceparent: ti.traceparent,
+            },
+            .None => RequestHookCtx { request_id: move request_id, trace_id: "", span_id: "", traceparent: "" },
+        },
+        .None => RequestHookCtx { request_id: move request_id, trace_id: "", span_id: "", traceparent: "" },
+    }
+}
+
+fn after_request_hook(
+    cfg: TransfusionConfig,
+    ctx: RequestHookCtx,
+    method: str,
+    path: str,
+    status: u16,
+    latency_us: u64,
+    mut tx: std.bytes.Bytes,
+) needs { std.sys.Clock, std.sys.Stdio } {
+    if !ctx.traceparent.is_empty() {
+        splice_cors_headers(mut tx, [("traceparent", ctx.traceparent.clone())])
+    }
+    if cfg.json_logs {
+        let line = transfusion_obs.format_log_with_trace(
+            .Info,
+            ctx.request_id,
+            ctx.trace_id,
+            ctx.span_id,
+            "http.request",
+            [("method", method.clone()), ("path", path.clone()), ("status", "${status}"), ("latency_us", "${latency_us}")],
+            unix_now_s(),
+        )
+        std.sys.Stdio.eprintln(line)
+    }
+}
+
+@derive(std.Json)
+struct CreateApiKeyInput {
+    pub name: str
+    pub role: str
+    pub scopes: str
+    pub tenant_id: Option<str> = .None
+    pub ttl_s: Option<i64> = .None
+}
+
+@derive(std.Json)
+struct CreateApprovalInput {
+    pub action: str
+    pub target_id: str
+    pub ttl_s: Option<i64> = .None
+}
+
 pub fn handle_request(
     mut h: TransfusionApp,
     head: http.RequestHead,
@@ -614,18 +694,24 @@ pub fn handle_request(
     mut tx: std.bytes.Bytes,
 ) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     let start_ns = std.sys.Clock.now()
+    h.seq += 1u64
+    let ctx = before_request_hook(rx, head, h.seq)
     let (path, _q) = target_path_query(rx, head)
-    dispatch_request(mut h, head, rx, body_span, peer_key, date, close, mut tx)
+    let m_str = method_name(head.method)
+    dispatch_request(mut h, ctx, head, rx, body_span, peer_key, date, close, mut tx)
     if !(head.method is .Options) && (path.starts_with("/api/") || path == "/graphql" || path == "/graphql/schema") {
         let ch = cors_headers_for(h.cfg, header_opt(rx, head, "Origin"))
         splice_cors_headers(mut tx, ch.view_of())
     }
     let st = parse_response_status(tx.view_of())
-    h.metrics.observe_request(st, (std.sys.Clock.now() - start_ns) / 1000u64)
+    let latency_us = (std.sys.Clock.now() - start_ns) / 1000u64
+    h.metrics.observe_request(st, latency_us)
+    after_request_hook(h.cfg, ctx, m_str, path, st, latency_us, mut tx)
 }
 
 fn dispatch_request(
     mut h: TransfusionApp,
+    ctx: RequestHookCtx,
     head: http.RequestHead,
     rx: [u8],
     body_span: std.bytes.Span,
@@ -634,8 +720,7 @@ fn dispatch_request(
     close: bool,
     mut tx: std.bytes.Bytes,
 ) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
-    h.seq += 1u64
-    let request_id = make_request_id(h.seq)
+    let request_id = ctx.request_id.clone()
     let (path, query) = target_path_query(rx, head)
     let m = head.method
     let m_str = method_name(m)
@@ -653,7 +738,9 @@ fn dispatch_request(
     if m is .Get && path == "/ready" {
         let ver = current_schema_version(mut h.db) catch { _ => -1i64 }
         if ver >= SCHEMA_VERSION {
-            write_json_response(mut tx, 200u16, "{\"status\":\"ready\",\"schema_version\":${ver}}", request_id, false, date, close)
+            let pending_jobs = count_where_status(mut h.db, "transfusion_jobs", "pending")
+            let pending_outbox = count_where_status(mut h.db, "transfusion_outbox", "pending")
+            write_json_response(mut tx, 200u16, "{\"status\":\"ready\",\"db\":\"ok\",\"schema_version\":${ver},\"pending_jobs\":${pending_jobs},\"pending_outbox\":${pending_outbox}}", request_id, false, date, close)
         } else {
             write_json_response(mut tx, 503u16, error_envelope("not_ready", "schema version ${ver} behind ${SCHEMA_VERSION}", "Run 'transfusion migrate'.", true, request_id), request_id, false, date, close)
         }
@@ -678,7 +765,7 @@ fn dispatch_request(
     let auth = resolve_auth(mut h, rx, head)
 
     if m is .Get && path == "/metrics" {
-        if !h.cfg.public_metrics && (!auth.ok || (auth.role != "admin" && auth.role != "agent")) {
+        if !h.cfg.public_metrics && (!auth.ok || (auth.role != "admin" && auth.role != "agent") || !has_scope(auth, "admin")) {
             write_json_response(mut tx, 403u16, error_envelope("forbidden", "metrics require admin or agent auth", "Set TRANSFUSION_PUBLIC_METRICS=true or send Bearer token.", false, request_id), request_id, false, date, close)
             return
         }
@@ -712,7 +799,7 @@ fn dispatch_request(
         let .Some(u) = authenticate_user(mut h.db, u_s, p_s) else {
             let _ = try record_audit(mut h.db, request_id, u_s, "auth.login_failed", "transfusion_sessions", "", false, 401u16)
             if h.cfg.json_logs {
-                transfusion_obs.log_event(.Warn, request_id, "auth.login_failed", [("username", u_s)])
+                std.sys.Stdio.eprintln(transfusion_obs.format_log_with_trace(.Warn, request_id, ctx.trace_id, ctx.span_id, "auth.login_failed", [("username", u_s)], unix_now_s()))
             }
             write_json_response(mut tx, 401u16, error_envelope("invalid_credentials", "invalid username or password", "Check username/password or run 'transfusion createsuperuser'.", false, request_id), request_id, false, date, close)
             return
@@ -724,7 +811,7 @@ fn dispatch_request(
             }
             let _ = try record_audit(mut h.db, request_id, u.1, "auth.jwt_issued", "jwt", "${u.0}", false, 200u16)
             if h.cfg.json_logs {
-                transfusion_obs.log_event(.Info, request_id, "auth.jwt_issued", [("username", u.1.clone()), ("role", u.2.clone())])
+                std.sys.Stdio.eprintln(transfusion_obs.format_log_with_trace(.Info, request_id, ctx.trace_id, ctx.span_id, "auth.jwt_issued", [("username", u.1.clone()), ("role", u.2.clone())], unix_now_s()))
             }
             let body = "{\"access_token\":${json_quote(jwt_tok)},\"token_type\":\"Bearer\",\"expires_in\":${h.cfg.session_ttl_s},\"user\":{\"id\":${u.0},\"username\":${json_quote(u.1)},\"role\":${json_quote(u.2)}}}"
             write_json_response(mut tx, 200u16, body, request_id, false, date, close)
@@ -736,7 +823,7 @@ fn dispatch_request(
         }
         let _ = try record_audit(mut h.db, request_id, u.1, "auth.login", "transfusion_sessions", "${u.0}", false, 200u16)
         if h.cfg.json_logs {
-            transfusion_obs.log_event(.Info, request_id, "auth.login", [("username", u.1.clone()), ("role", u.2.clone())])
+            std.sys.Stdio.eprintln(transfusion_obs.format_log_with_trace(.Info, request_id, ctx.trace_id, ctx.span_id, "auth.login", [("username", u.1.clone()), ("role", u.2.clone())], unix_now_s()))
         }
         let body = "{\"user\":{\"id\":${u.0},\"username\":${json_quote(u.1)},\"role\":${json_quote(u.2)}},\"csrf_token\":${json_quote(csrf_s)}}"
         write_full_response(
@@ -753,7 +840,7 @@ fn dispatch_request(
     }
 
     if !auth.ok {
-        write_json_response(mut tx, 401u16, error_envelope("unauthorized", "missing or invalid credentials", "Send 'Authorization: Bearer <TRANSFUSION_API_KEY|JWT>' or sign in via /api/v1/auth/login.", false, request_id), request_id, false, date, close)
+        write_json_response(mut tx, 401u16, error_envelope("unauthorized", "missing or invalid credentials", "Send 'Authorization: Bearer <TRANSFUSION_API_KEY|JWT|tf_...>' or sign in via /api/v1/auth/login.", false, request_id), request_id, false, date, close)
         return
     }
 
@@ -768,6 +855,10 @@ fn dispatch_request(
     let privileged = auth.role == "admin" || auth.role == "agent"
 
     if path == "/graphql" {
+        if auth.tenant_id != "default" || (!has_scope(auth, "*") && !(has_scope(auth, "read") && has_scope(auth, "write") && has_scope(auth, "delete"))) {
+            write_full_response(mut tx, 403u16, "application/graphql-response+json; charset=utf-8", transfusion_graphql.error_json("tenant-scoped or narrowly-scoped API keys must use /api/v1/* or /mcp"), request_id, [("Cache-Control", "no-store")], date, close)
+            return
+        }
         if !(m is .Post) {
             write_full_response(mut tx, 405u16, "application/graphql-response+json; charset=utf-8", transfusion_graphql.error_json("use POST /graphql"), request_id, [("Allow", "POST"), ("Cache-Control", "no-store")], date, close)
         } else if !media_type_is(rx, head, "application/json") {
@@ -790,13 +881,17 @@ fn dispatch_request(
         return
     }
     if m is .Get && path == "/graphql/schema" {
+        if !has_scope(auth, "read") {
+            write_json_response(mut tx, 403u16, error_envelope("forbidden", "read scope required", "Use a key with read scope.", false, request_id), request_id, false, date, close)
+            return
+        }
         write_full_response(mut tx, 200u16, "text/plain; charset=utf-8", graphql_schema(), request_id, [("Cache-Control", "no-store")], date, close)
         return
     }
 
     if m is .Get && path == "/api/v1/auth/me" {
         let auth_type = if auth.is_session { "session" } else if !auth.jwt_jti.is_empty() { "jwt" } else if !h.cfg.require_auth && auth.actor == "dev" { "dev" } else { "bearer" }
-        let body = "{\"actor\":${json_quote(auth.actor)},\"role\":${json_quote(auth.role)},\"auth_type\":${json_quote(auth_type)},\"csrf_token\":${json_quote(auth.csrf_token)}}"
+        let body = "{\"actor\":${json_quote(auth.actor)},\"role\":${json_quote(auth.role)},\"scopes\":${json_quote(auth.scopes)},\"tenant_id\":${json_quote(auth.tenant_id)},\"auth_type\":${json_quote(auth_type)},\"csrf_token\":${json_quote(auth.csrf_token)}}"
         write_json_response(mut tx, 200u16, body, request_id, false, date, close)
         return
     }
@@ -807,9 +902,78 @@ fn dispatch_request(
         write_full_response(mut tx, 200u16, "application/json; charset=utf-8", "{\"logged_out\":true}", request_id, [("Set-Cookie", clear_session_cookie(h.cfg.cookie_secure)), ("Set-Cookie", clear_csrf_cookie(h.cfg.cookie_secure))], date, close)
         return
     }
+    if path == "/api/v1/api-keys" {
+        if auth.role != "admin" || !has_scope(auth, "admin") {
+            write_json_response(mut tx, 403u16, error_envelope("forbidden", "admin role and admin scope required", "Sign in as an admin account.", false, request_id), request_id, false, date, close)
+            return
+        }
+        if m is .Get {
+            let lim = match parse_audit_limit(query) {
+                .Some(n) => n,
+                .None => {
+                    write_json_response(mut tx, 400u16, error_envelope("invalid_query", "limit must be 1..200", "Use ?limit=50.", false, request_id), request_id, false, date, close)
+                    return
+                },
+            }
+            match (try list_api_keys_json(mut h.db, lim)) {
+                .Ok(body) => write_json_response(mut tx, 200u16, body, request_id, false, date, close),
+                .Err(_) => write_json_response(mut tx, 500u16, error_envelope("db_error", "api key query failed", "Retry.", true, request_id), request_id, false, date, close),
+            }
+            return
+        }
+        if m is .Post {
+            if !media_type_is(rx, head, "application/json") {
+                write_json_response(mut tx, 415u16, error_envelope("unsupported_media_type", "Content-Type must be application/json", "Send 'Content-Type: application/json'.", false, request_id), request_id, false, date, close)
+                return
+            }
+            let input = std.json.decode<CreateApiKeyInput>(body_str) catch {
+                _ => {
+                    write_json_response(mut tx, 400u16, error_envelope("invalid_json", "could not decode CreateApiKeyInput", "Provide name, role, scopes, optional tenant_id and ttl_s.", false, request_id), request_id, false, date, close)
+                    return
+                },
+            }
+            let tenant = input.tenant_id ?? "default"
+            let ttl = input.ttl_s ?? 0i64
+            let norm_scopes = match normalize_scopes(input.scopes) {
+                .Ok(s) => move s,
+                .Err(msg) => {
+                    write_json_response(mut tx, 400u16, error_envelope("validation_error", msg, "Check name, role, scopes, tenant_id, ttl_s.", false, request_id), request_id, false, date, close)
+                    return
+                },
+            }
+            match create_api_key(mut h.db, input.name, input.role, norm_scopes, tenant, ttl) {
+                .Ok((kid, raw_key)) => {
+                    let _ = try record_audit(mut h.db, request_id, auth.actor, "api_key.create", "transfusion_api_keys", "${kid}", false, 201u16)
+                    let body = "{\"id\":${kid},\"api_key\":${json_quote(raw_key)},\"name\":${json_quote(input.name.trim())},\"role\":${json_quote(input.role)},\"scopes\":${json_quote(norm_scopes)},\"tenant_id\":${json_quote(tenant.trim())}}"
+                    write_json_response(mut tx, 201u16, body, request_id, false, date, close)
+                },
+                .Err(msg) => write_json_response(mut tx, 400u16, error_envelope("validation_error", msg, "Check name, role, scopes, tenant_id, ttl_s.", false, request_id), request_id, false, date, close),
+            }
+            return
+        }
+        write_json_response(mut tx, 405u16, error_envelope("method_not_allowed", "method ${m_str} not allowed on ${path}", "Use GET or POST.", false, request_id), request_id, false, date, close)
+        return
+    }
+    if parse_resource_id(path, "/api/v1/api-keys/") is .Some(key_id) {
+        if m is .Delete {
+            if auth.role != "admin" || !has_scope(auth, "admin") {
+                write_json_response(mut tx, 403u16, error_envelope("forbidden", "admin role and admin scope required", "Sign in as an admin account.", false, request_id), request_id, false, date, close)
+                return
+            }
+            if revoke_api_key(mut h.db, key_id) {
+                let _ = try record_audit(mut h.db, request_id, auth.actor, "api_key.revoke", "transfusion_api_keys", "${key_id}", false, 200u16)
+                write_json_response(mut tx, 200u16, "{\"revoked\":true,\"id\":${key_id}}", request_id, false, date, close)
+            } else {
+                write_json_response(mut tx, 404u16, error_envelope("not_found", "active api key ${key_id} not found", "Check api key id.", false, request_id), request_id, false, date, close)
+            }
+            return
+        }
+        write_json_response(mut tx, 405u16, error_envelope("method_not_allowed", "method ${m_str} not allowed on ${path}", "Use DELETE.", false, request_id), request_id, false, date, close)
+        return
+    }
     if m is .Get && path == "/api/v1/audit" {
-        if !privileged {
-            write_json_response(mut tx, 403u16, error_envelope("forbidden", "admin or agent role required", "Sign in as an admin or agent account.", false, request_id), request_id, false, date, close)
+        if !privileged || !has_scope(auth, "admin") {
+            write_json_response(mut tx, 403u16, error_envelope("forbidden", "admin or agent role with admin scope required", "Sign in as an admin or agent account.", false, request_id), request_id, false, date, close)
             return
         }
         let lim = match parse_audit_limit(query) {
@@ -825,19 +989,165 @@ fn dispatch_request(
         }
         return
     }
-    if m is .Get && path == "/api/v1/jobs" {
-        if !privileged {
-            write_json_response(mut tx, 403u16, error_envelope("forbidden", "admin or agent role required", "Sign in as an admin or agent account.", false, request_id), request_id, false, date, close)
+    if m is .Get && path == "/api/v1/outbox" {
+        if !privileged || !has_scope(auth, "admin") {
+            write_json_response(mut tx, 403u16, error_envelope("forbidden", "admin or agent role with admin scope required", "Sign in as an admin or agent account.", false, request_id), request_id, false, date, close)
             return
         }
-        let lim = parse_audit_limit(query) ?? 50u64
+        let lim = match parse_audit_limit(query) {
+            .Some(n) => n,
+            .None => {
+                write_json_response(mut tx, 400u16, error_envelope("invalid_query", "limit must be 1..200", "Use ?limit=50.", false, request_id), request_id, false, date, close)
+                return
+            },
+        }
+        match (try list_outbox_json(mut h.db, lim)) {
+            .Ok(body) => write_json_response(mut tx, 200u16, body, request_id, false, date, close),
+            .Err(_) => write_json_response(mut tx, 500u16, error_envelope("db_error", "outbox query failed", "Retry.", true, request_id), request_id, false, date, close),
+        }
+        return
+    }
+    if m is .Post {
+        if parse_admin_action_id(path, "/api/v1/outbox/", "/replay") is .Some(oid) {
+            if !privileged || !has_scope(auth, "admin") {
+                write_json_response(mut tx, 403u16, error_envelope("forbidden", "admin or agent role with admin scope required", "Sign in as an admin or agent account.", false, request_id), request_id, false, date, close)
+                return
+            }
+            if replay_outbox_event(mut h.db, oid) {
+                let _ = try record_audit(mut h.db, request_id, auth.actor, "outbox.replay", "transfusion_outbox", "${oid}", false, 200u16)
+                write_json_response(mut tx, 200u16, "{\"replayed\":true,\"id\":${oid}}", request_id, false, date, close)
+            } else {
+                write_json_response(mut tx, 404u16, error_envelope("not_found", "dead-letter outbox event ${oid} not found", "Check outbox event id and status.", false, request_id), request_id, false, date, close)
+            }
+            return
+        }
+        if parse_admin_action_id(path, "/api/v1/jobs/", "/replay") is .Some(jid) {
+            if !privileged || !has_scope(auth, "admin") {
+                write_json_response(mut tx, 403u16, error_envelope("forbidden", "admin or agent role with admin scope required", "Sign in as an admin or agent account.", false, request_id), request_id, false, date, close)
+                return
+            }
+            if replay_dead_letter_job(mut h.db, jid) {
+                let _ = try record_audit(mut h.db, request_id, auth.actor, "job.replay", "transfusion_jobs", "${jid}", false, 200u16)
+                write_json_response(mut tx, 200u16, "{\"replayed\":true,\"id\":${jid}}", request_id, false, date, close)
+            } else {
+                write_json_response(mut tx, 404u16, error_envelope("not_found", "dead-letter job ${jid} not found", "Check job id and status.", false, request_id), request_id, false, date, close)
+            }
+            return
+        }
+    }
+    if path == "/api/v1/webhooks" {
+        if !privileged || !has_scope(auth, "admin") {
+            write_json_response(mut tx, 403u16, error_envelope("forbidden", "admin or agent role with admin scope required", "Sign in as an admin or agent account.", false, request_id), request_id, false, date, close)
+            return
+        }
+        if m is .Get {
+            let lim = match parse_audit_limit(query) {
+                .Some(n) => n,
+                .None => {
+                    write_json_response(mut tx, 400u16, error_envelope("invalid_query", "limit must be 1..200", "Use ?limit=50.", false, request_id), request_id, false, date, close)
+                    return
+                },
+            }
+            match (try list_webhooks_json(mut h.db, lim)) {
+                .Ok(body) => write_json_response(mut tx, 200u16, body, request_id, false, date, close),
+                .Err(_) => write_json_response(mut tx, 500u16, error_envelope("db_error", "webhook query failed", "Retry.", true, request_id), request_id, false, date, close),
+            }
+            return
+        }
+        if m is .Post {
+            if !media_type_is(rx, head, "application/json") {
+                write_json_response(mut tx, 415u16, error_envelope("unsupported_media_type", "Content-Type must be application/json", "Send 'Content-Type: application/json'.", false, request_id), request_id, false, date, close)
+                return
+            }
+            let r = create_webhook(mut h.db, h.cfg, body_str, request_id)
+            let _ = try record_audit(mut h.db, request_id, auth.actor, "webhook.create", "transfusion_webhooks", r.target_id, false, r.status)
+            write_json_response(mut tx, r.status, r.body, request_id, false, date, close)
+            return
+        }
+        write_json_response(mut tx, 405u16, error_envelope("method_not_allowed", "method ${m_str} not allowed on ${path}", "Use GET or POST.", false, request_id), request_id, false, date, close)
+        return
+    }
+    if path == "/api/v1/approvals" {
+        if m is .Get {
+            if !privileged || !has_scope(auth, "admin") {
+                write_json_response(mut tx, 403u16, error_envelope("forbidden", "admin or agent role with admin scope required", "Sign in as an admin or agent account.", false, request_id), request_id, false, date, close)
+                return
+            }
+            let lim = match parse_audit_limit(query) {
+                .Some(n) => n,
+                .None => {
+                    write_json_response(mut tx, 400u16, error_envelope("invalid_query", "limit must be 1..200", "Use ?limit=50.", false, request_id), request_id, false, date, close)
+                    return
+                },
+            }
+            match (try list_approvals_json(mut h.db, lim)) {
+                .Ok(body) => write_json_response(mut tx, 200u16, body, request_id, false, date, close),
+                .Err(_) => write_json_response(mut tx, 500u16, error_envelope("db_error", "approval query failed", "Retry.", true, request_id), request_id, false, date, close),
+            }
+            return
+        }
+        if m is .Post {
+            if !(has_scope(auth, "admin") || has_scope(auth, "write") || has_scope(auth, "delete") || has_scope(auth, "mcp")) {
+                write_json_response(mut tx, 403u16, error_envelope("forbidden", "insufficient scope to request approval", "Provide write, delete, mcp, or admin scope.", false, request_id), request_id, false, date, close)
+                return
+            }
+            if !media_type_is(rx, head, "application/json") {
+                write_json_response(mut tx, 415u16, error_envelope("unsupported_media_type", "Content-Type must be application/json", "Send 'Content-Type: application/json'.", false, request_id), request_id, false, date, close)
+                return
+            }
+            let input = std.json.decode<CreateApprovalInput>(body_str) catch {
+                _ => {
+                    write_json_response(mut tx, 400u16, error_envelope("invalid_json", "could not decode CreateApprovalInput", "Provide action, target_id, and optional ttl_s.", false, request_id), request_id, false, date, close)
+                    return
+                },
+            }
+            match request_approval_for_tenant(mut h.db, auth.actor, auth.tenant_id, input.action, input.target_id, input.ttl_s ?? 300i64) {
+                .Ok((aid, tok)) => {
+                    let _ = try record_audit(mut h.db, request_id, auth.actor, "approval.request", "transfusion_approvals", "${aid}", false, 201u16)
+                    let body = "{\"id\":${aid},\"approval_token\":${json_quote(tok)},\"tenant_id\":${json_quote(auth.tenant_id)},\"action\":${json_quote(input.action.trim())},\"target_id\":${json_quote(input.target_id.trim())},\"status\":\"pending\"}"
+                    write_json_response(mut tx, 201u16, body, request_id, false, date, close)
+                },
+                .Err(msg) => write_json_response(mut tx, 400u16, error_envelope("validation_error", msg, "Check action and target_id.", false, request_id), request_id, false, date, close),
+            }
+            return
+        }
+        write_json_response(mut tx, 405u16, error_envelope("method_not_allowed", "method ${m_str} not allowed on ${path}", "Use GET or POST.", false, request_id), request_id, false, date, close)
+        return
+    }
+    if m is .Post {
+        if parse_admin_action_id(path, "/api/v1/approvals/", "/approve") is .Some(aid) {
+            if auth.role != "admin" || !has_scope(auth, "admin") {
+                write_json_response(mut tx, 403u16, error_envelope("forbidden", "admin role and admin scope required", "Sign in as an admin account.", false, request_id), request_id, false, date, close)
+                return
+            }
+            if approve_action(mut h.db, aid) {
+                let _ = try record_audit(mut h.db, request_id, auth.actor, "approval.approve", "transfusion_approvals", "${aid}", false, 200u16)
+                write_json_response(mut tx, 200u16, "{\"approved\":true,\"id\":${aid}}", request_id, false, date, close)
+            } else {
+                write_json_response(mut tx, 404u16, error_envelope("not_found", "pending approval ${aid} not found or expired", "Check approval id.", false, request_id), request_id, false, date, close)
+            }
+            return
+        }
+    }
+    if m is .Get && path == "/api/v1/jobs" {
+        if !privileged || !has_scope(auth, "admin") {
+            write_json_response(mut tx, 403u16, error_envelope("forbidden", "admin or agent role with admin scope required", "Sign in as an admin or agent account.", false, request_id), request_id, false, date, close)
+            return
+        }
+        let lim = match parse_audit_limit(query) {
+            .Some(n) => n,
+            .None => {
+                write_json_response(mut tx, 400u16, error_envelope("invalid_query", "limit must be 1..200", "Use ?limit=50.", false, request_id), request_id, false, date, close)
+                return
+            },
+        }
         let r = list_jobs_json(mut h.db, lim, request_id)
         write_json_response(mut tx, r.status, r.body, request_id, false, date, close)
         return
     }
     if m is .Post && path == "/api/v1/jobs" {
-        if !privileged {
-            write_json_response(mut tx, 403u16, error_envelope("forbidden", "admin or agent role required", "Sign in as an admin or agent account.", false, request_id), request_id, false, date, close)
+        if !privileged || !has_scope(auth, "admin") {
+            write_json_response(mut tx, 403u16, error_envelope("forbidden", "admin or agent role with admin scope required", "Sign in as an admin or agent account.", false, request_id), request_id, false, date, close)
             return
         }
         let r = enqueue_job(mut h.db, body_str, request_id)
@@ -846,8 +1156,8 @@ fn dispatch_request(
         return
     }
     if m is .Post && path == "/api/v1/jobs/run" {
-        if !privileged {
-            write_json_response(mut tx, 403u16, error_envelope("forbidden", "admin or agent role required", "Sign in as an admin or agent account.", false, request_id), request_id, false, date, close)
+        if !privileged || !has_scope(auth, "admin") {
+            write_json_response(mut tx, 403u16, error_envelope("forbidden", "admin or agent role with admin scope required", "Sign in as an admin or agent account.", false, request_id), request_id, false, date, close)
             return
         }
         let sum = run_due_jobs(mut h.db, h.cfg.idempotency_ttl_s, true)
@@ -856,8 +1166,8 @@ fn dispatch_request(
         return
     }
     if m is .Post && (path == "/api/v1/crypto/seal" || path == "/api/v1/crypto/open") {
-        if !privileged {
-            write_json_response(mut tx, 403u16, error_envelope("forbidden", "admin or agent role required", "Sign in as an admin or agent account.", false, request_id), request_id, false, date, close)
+        if !privileged || !has_scope(auth, "admin") {
+            write_json_response(mut tx, 403u16, error_envelope("forbidden", "admin or agent role with admin scope required", "Sign in as an admin or agent account.", false, request_id), request_id, false, date, close)
             return
         }
         if !media_type_is(rx, head, "application/json") {
@@ -954,12 +1264,16 @@ fn dispatch_request(
         return
     }
     if m is .Get && path == "/api/v1/projects" {
+        if !has_scope(auth, "read") {
+            write_json_response(mut tx, 403u16, error_envelope("forbidden", "read scope required", "Use a key with read scope.", false, request_id), request_id, false, date, close)
+            return
+        }
         let .Some(header_dry) = dry_run_header_flag(rx, head) else {
             write_json_response(mut tx, 400u16, error_envelope("invalid_dry_run", "invalid X-Transfusion-Dry-Run header", "Use 1, true, 0, or false.", false, request_id), request_id, false, date, close)
             return
         }
         let is_dry = match parse_dry_run_flag(rx, head, query) { .Some(b) => b, .None => header_dry }
-        let ck = "projects:${query}"
+        let ck = "projects:${auth.tenant_id}:${query}"
         if !is_dry {
             if h.query_cache.get_at(ck, now_ns) is .Some(cached_body) {
                 h.metrics.cache_hits += 1u64
@@ -968,7 +1282,7 @@ fn dispatch_request(
             }
         }
         h.metrics.cache_misses += 1u64
-        let r = projects_list(mut h.db, query, header_dry, request_id)
+        let r = projects_list_for_tenant(mut h.db, query, header_dry, request_id, auth.tenant_id)
         if r.status == 200u16 && !is_dry {
             let _ = h.query_cache.put_at(ck, r.body.clone(), now_ns)
         }
@@ -976,37 +1290,53 @@ fn dispatch_request(
         return
     }
     if m is .Post && path == "/api/v1/projects" {
-        handle_api_mutation(mut h, "projects", "create", 0i64, m_str, path, query, body_str, rx, head, auth.actor, "create_project", request_id, date, close, mut tx)
+        if !has_scope(auth, "write") {
+            write_json_response(mut tx, 403u16, error_envelope("forbidden", "write scope required", "Use a key with write scope.", false, request_id), request_id, false, date, close)
+            return
+        }
+        handle_api_mutation(mut h, "projects", "create", 0i64, m_str, path, query, body_str, rx, head, auth.actor, auth.tenant_id, "create_project", request_id, date, close, mut tx)
         return
     }
     if parse_resource_id(path, "/api/v1/projects/") is .Some(pid) {
         if m is .Get {
-            let r = projects_get(mut h.db, pid, request_id)
+            if !has_scope(auth, "read") {
+                write_json_response(mut tx, 403u16, error_envelope("forbidden", "read scope required", "Use a key with read scope.", false, request_id), request_id, false, date, close)
+                return
+            }
+            let r = projects_get_for_tenant(mut h.db, pid, request_id, auth.tenant_id)
             write_json_response(mut tx, r.status, r.body, request_id, false, date, close)
             return
         }
         if m is .Patch {
-            handle_api_mutation(mut h, "projects", "patch", pid, m_str, path, query, body_str, rx, head, auth.actor, "update_project", request_id, date, close, mut tx)
+            if !has_scope(auth, "write") {
+                write_json_response(mut tx, 403u16, error_envelope("forbidden", "write scope required", "Use a key with write scope.", false, request_id), request_id, false, date, close)
+                return
+            }
+            handle_api_mutation(mut h, "projects", "patch", pid, m_str, path, query, body_str, rx, head, auth.actor, auth.tenant_id, "update_project", request_id, date, close, mut tx)
             return
         }
         if m is .Delete {
-            if !privileged {
-                write_json_response(mut tx, 403u16, error_envelope("forbidden", "admin or agent role required to delete projects", "Sign in as an admin or agent account.", false, request_id), request_id, false, date, close)
+            if !privileged || !has_scope(auth, "delete") {
+                write_json_response(mut tx, 403u16, error_envelope("forbidden", "admin or agent role with delete scope required to delete projects", "Sign in as an admin or agent account.", false, request_id), request_id, false, date, close)
                 return
             }
-            handle_api_mutation(mut h, "projects", "delete", pid, m_str, path, query, body_str, rx, head, auth.actor, "delete_project", request_id, date, close, mut tx)
+            handle_api_mutation(mut h, "projects", "delete", pid, m_str, path, query, body_str, rx, head, auth.actor, auth.tenant_id, "delete_project", request_id, date, close, mut tx)
             return
         }
         write_json_response(mut tx, 405u16, error_envelope("method_not_allowed", "method ${m_str} not allowed on ${path}", "Use GET, PATCH, or DELETE.", false, request_id), request_id, false, date, close)
         return
     }
     if m is .Get && path == "/api/v1/items" {
+        if !has_scope(auth, "read") {
+            write_json_response(mut tx, 403u16, error_envelope("forbidden", "read scope required", "Use a key with read scope.", false, request_id), request_id, false, date, close)
+            return
+        }
         let .Some(header_dry) = dry_run_header_flag(rx, head) else {
             write_json_response(mut tx, 400u16, error_envelope("invalid_dry_run", "invalid X-Transfusion-Dry-Run header", "Use 1, true, 0, or false.", false, request_id), request_id, false, date, close)
             return
         }
         let is_dry = match parse_dry_run_flag(rx, head, query) { .Some(b) => b, .None => header_dry }
-        let ck = "items:${query}"
+        let ck = "items:${auth.tenant_id}:${query}"
         if !is_dry {
             if h.query_cache.get_at(ck, now_ns) is .Some(cached_body) {
                 h.metrics.cache_hits += 1u64
@@ -1015,7 +1345,7 @@ fn dispatch_request(
             }
         }
         h.metrics.cache_misses += 1u64
-        let r = items_list(mut h.db, query, header_dry, request_id)
+        let r = items_list_for_tenant(mut h.db, query, header_dry, request_id, auth.tenant_id)
         if r.status == 200u16 && !is_dry {
             let _ = h.query_cache.put_at(ck, r.body.clone(), now_ns)
         }
@@ -1023,32 +1353,48 @@ fn dispatch_request(
         return
     }
     if m is .Post && path == "/api/v1/items" {
-        handle_api_mutation(mut h, "items", "create", 0i64, m_str, path, query, body_str, rx, head, auth.actor, "create_item", request_id, date, close, mut tx)
+        if !has_scope(auth, "write") {
+            write_json_response(mut tx, 403u16, error_envelope("forbidden", "write scope required", "Use a key with write scope.", false, request_id), request_id, false, date, close)
+            return
+        }
+        handle_api_mutation(mut h, "items", "create", 0i64, m_str, path, query, body_str, rx, head, auth.actor, auth.tenant_id, "create_item", request_id, date, close, mut tx)
         return
     }
     if parse_resource_id(path, "/api/v1/items/") is .Some(item_id) {
         if m is .Get {
-            let r = items_get(mut h.db, item_id, request_id)
+            if !has_scope(auth, "read") {
+                write_json_response(mut tx, 403u16, error_envelope("forbidden", "read scope required", "Use a key with read scope.", false, request_id), request_id, false, date, close)
+                return
+            }
+            let r = items_get_for_tenant(mut h.db, item_id, request_id, auth.tenant_id)
             write_json_response(mut tx, r.status, r.body, request_id, false, date, close)
             return
         }
         if m is .Patch {
-            handle_api_mutation(mut h, "items", "patch", item_id, m_str, path, query, body_str, rx, head, auth.actor, "update_item", request_id, date, close, mut tx)
+            if !has_scope(auth, "write") {
+                write_json_response(mut tx, 403u16, error_envelope("forbidden", "write scope required", "Use a key with write scope.", false, request_id), request_id, false, date, close)
+                return
+            }
+            handle_api_mutation(mut h, "items", "patch", item_id, m_str, path, query, body_str, rx, head, auth.actor, auth.tenant_id, "update_item", request_id, date, close, mut tx)
             return
         }
         if m is .Delete {
-            if !privileged {
-                write_json_response(mut tx, 403u16, error_envelope("forbidden", "admin or agent role required to delete items", "Sign in as an admin or agent account.", false, request_id), request_id, false, date, close)
+            if !privileged || !has_scope(auth, "delete") {
+                write_json_response(mut tx, 403u16, error_envelope("forbidden", "admin or agent role with delete scope required to delete items", "Sign in as an admin or agent account.", false, request_id), request_id, false, date, close)
                 return
             }
-            handle_api_mutation(mut h, "items", "delete", item_id, m_str, path, query, body_str, rx, head, auth.actor, "delete_item", request_id, date, close, mut tx)
+            handle_api_mutation(mut h, "items", "delete", item_id, m_str, path, query, body_str, rx, head, auth.actor, auth.tenant_id, "delete_item", request_id, date, close, mut tx)
             return
         }
         write_json_response(mut tx, 405u16, error_envelope("method_not_allowed", "method ${m_str} not allowed on ${path}", "Use GET, PATCH, or DELETE.", false, request_id), request_id, false, date, close)
         return
     }
     if m is .Post && path == "/mcp" {
-        let (rpc_opt, mutated) = handle_mcp_jsonrpc(mut h.db, body_str, auth.actor, auth.role, h.cfg.idempotency_ttl_s, request_id)
+        if !(has_scope(auth, "mcp") || has_scope(auth, "read") || has_scope(auth, "write") || has_scope(auth, "delete") || has_scope(auth, "admin")) {
+            write_json_response(mut tx, 403u16, error_envelope("forbidden", "mcp scope required", "Use a key with mcp or tool scope.", false, request_id), request_id, false, date, close)
+            return
+        }
+        let (rpc_opt, mutated) = handle_mcp_jsonrpc_scoped(mut h.db, body_str, auth.actor, auth.role, auth.scopes, auth.tenant_id, h.cfg.idempotency_ttl_s, request_id)
         if mutated { h.query_cache.clear() }
         match rpc_opt {
             .Some(rpc_body) => write_json_response(mut tx, 200u16, rpc_body, request_id, false, date, close),

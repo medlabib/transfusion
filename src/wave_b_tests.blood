@@ -1,0 +1,388 @@
+/// MemFs unit and integration tests for Wave B: P4 rollback, P5 scoped keys & tenancy,
+/// P7 outbox/DLQ/webhooks, P10 ready/traceparent, P11 MCP tools & approvals.
+namespace transfusion
+
+fn wb_cfg(api_key: str, enc_key: str) -> TransfusionConfig {
+    TransfusionConfig {
+        host: "127.0.0.1",
+        port: 8000u16,
+        db_path: "/wb.db",
+        database_url: "",
+        redis_url: "",
+        redis_port: 6379u16,
+        redis_password: "",
+        redis_aof_path: "",
+        api_key: api_key.clone(),
+        require_auth: true,
+        session_ttl_s: 3600i64,
+        idempotency_ttl_s: 3600i64,
+        rate_limit_rpm: 600u64,
+        rate_limit_burst: 120u64,
+        cookie_secure: false,
+        tls_cert: "",
+        tls_key: "",
+        encryption_key: enc_key.clone(),
+        jwt_secret: "",
+        cors_origins: "",
+        public_metrics: false,
+        json_logs: false,
+    }
+}
+
+fn dispatch_raw(mut app: TransfusionApp, raw_http_req: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let rx: [u8] = raw_http_req
+    let sep = match (try raw_http_req.find("\r\n\r\n")) {
+        .Ok(pos) => pos,
+        .Err(_) => return "HTTP/1.1 400 Bad Request\r\n\r\n",
+    }
+    let head_end = sep + 4u64
+    let limits = http.ConnLimits { max_head: 16384u64, max_headers: 64u64, max_body: 1048576u64 }
+    let head = http.parse_head(rx, head_end, limits) catch { _ => return "HTTP/1.1 400 Bad Request\r\n\r\n" }
+    let tx = std.bytes.Bytes.new()
+    let date: [u8] = "Thu, 31 Dec 2026 21:00:00 GMT"
+    let body_len = if rx.len() > head_end { rx.len() - head_end } else { 0u64 }
+    let span = std.bytes.Span { off: head_end.to_u32(), len: body_len.to_u32() }
+    if check_request_head(mut app, head, rx, "127.0.0.1", date, mut tx) {
+        tx.clear()
+        handle_request(mut app, head, rx, span, "127.0.0.1", date, true, mut tx)
+    }
+    tx.to_str() ?? ""
+}
+
+fn json_str_field(json: str, key: str) -> str {
+    let b: [u8] = json
+    let c = std.json.Cursor.new(b)
+    (c.opt_str(key) catch { _ => .None }) ?? ""
+}
+
+fn json_i64_field(json: str, key: str) -> i64 {
+    let b: [u8] = json
+    let c = std.json.Cursor.new(b)
+    (c.opt_i64(key) catch { _ => .None }) ?? 0i64
+}
+
+fn response_body(resp: str) -> str {
+    if (try resp.find("\r\n\r\n")) is .Ok(pos) {
+        resp[pos + 4u64..resp.len()].clone()
+    } else {
+        ""
+    }
+}
+
+test "P4 migration v4 -> v5 -> v4 -> v5 round-trip preserves rows and rejects bad targets" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let db = bsqlite.Database.open_writer("/wb_mig.db", "")?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("PRAGMA foreign_keys=ON;")?
+
+        assert migrate(mut db)? == 5i64
+        assert migrate(mut db)? == 0i64
+        assert current_schema_version(mut db)? == SCHEMA_VERSION
+        assert table_has_column(mut db, "projects", "tenant_id")?
+        assert table_has_column(mut db, "items", "tenant_id")?
+
+        let p = projects_create(mut db, "{\"name\":\"KeepMe\",\"slug\":\"keep-me\"}", false, "r1")
+        assert p.status == 201u16
+
+        assert (try rollback_migration(mut db, -1i64)) is .Err
+        assert (try rollback_migration(mut db, 6i64)) is .Err
+
+        assert rollback_migration(mut db, 4i64)? == 1i64
+        assert current_schema_version(mut db)? == 4i64
+        assert rollback_migration(mut db, 4i64)? == 0i64
+        assert projects_get(mut db, 1i64, "r2").status == 200u16
+
+        assert migrate(mut db)? == 1i64
+        assert current_schema_version(mut db)? == 5i64
+        assert projects_get(mut db, 1i64, "r3").body.contains("keep-me")
+    }
+}
+
+test "P5 scoped API keys, revocation, expiry, REST idempotency namespacing, and tenant isolation" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null } {
+        let db = bsqlite.Database.open_writer("/wb_keys.db", "")?
+        match (try {
+            let _ = db.exec("PRAGMA foreign_keys=ON;")?
+            migrate(mut db)?
+        }) {
+            .Ok(v) => assert v == 5i64,
+            .Err(e) => { bsqlite.Database.close(move db); fail e },
+        }
+
+        assert (create_api_key(mut db, "bad-role", "root", "read", "tenant_a", 0i64)) is .Err
+        assert (create_api_key(mut db, "bad-tenant", "user", "read", "Tenant A!", 0i64)) is .Err
+        assert (create_api_key(mut db, "bad-scope", "user", "READ!", "tenant_a", 0i64)) is .Err
+
+        let (k_a_id, raw_a) = match create_api_key(mut db, "key-a", "agent", "read,write,delete", "tenant_a", 3600i64) {
+            .Ok(pair) => pair,
+            .Err(_) => { bsqlite.Database.close(move db); assert false; return },
+        }
+        let (_k_b_id, raw_b) = match create_api_key(mut db, "key-b", "agent", "read,write,delete", "tenant_b", 3600i64) {
+            .Ok(pair) => pair,
+            .Err(_) => { bsqlite.Database.close(move db); assert false; return },
+        }
+        let (_k_r_id, raw_ro) = match create_api_key(mut db, "key-ro", "user", "read", "tenant_a", 3600i64) {
+            .Ok(pair) => pair,
+            .Err(_) => { bsqlite.Database.close(move db); assert false; return },
+        }
+        assert raw_a.starts_with("tf_")
+        let list_keys = match (try list_api_keys_json(mut db, 50u64)) {
+            .Ok(s) => s,
+            .Err(e) => { bsqlite.Database.close(move db); fail e },
+        }
+        assert !list_keys.contains("key_hash") && !list_keys.contains(raw_a)
+
+        let auth_a = match lookup_api_key(mut db, raw_a) {
+            .Some(a) => a,
+            .None => { bsqlite.Database.close(move db); assert false; return },
+        }
+        assert auth_a.tenant_id == "tenant_a" && has_scope(auth_a, "write") && !has_scope(auth_a, "admin")
+
+        // Expired key is rejected immediately.
+        let (exp_id, raw_exp) = match create_api_key(mut db, "key-exp", "user", "read", "tenant_a", 60i64) {
+            .Ok(pair) => pair,
+            .Err(_) => { bsqlite.Database.close(move db); assert false; return },
+        }
+        match (try db.exec_params("UPDATE transfusion_api_keys SET expires_at = 1 WHERE id = ?", [.Int(exp_id)])) {
+            .Ok(_) => {},
+            .Err(e) => { bsqlite.Database.close(move db); fail e },
+        }
+        assert lookup_api_key(mut db, raw_exp) is .None
+
+        // Tenant A creates project and item; Tenant B cannot read, patch, delete, or attach FK.
+        let pa = run_resource_tx_for_tenant(mut db, "projects", "create", 0i64, "{\"name\":\"A\",\"slug\":\"proj-a\"}", false, "a", "create_project", "POST", "/api/v1/projects", "", "", "ra1", "tenant_a")
+        assert pa.status == 201u16
+        let ia = run_resource_tx_for_tenant(mut db, "items", "create", 0i64, "{\"title\":\"Secret A\",\"project_id\":1}", false, "a", "create_item", "POST", "/api/v1/items", "", "", "ra2", "tenant_a")
+        assert ia.status == 201u16
+
+        assert projects_get_for_tenant(mut db, 1i64, "rb1", "tenant_b").status == 404u16
+        assert projects_patch_for_tenant(mut db, 1i64, "{\"name\":\"Hacked\"}", false, "rb2", "tenant_b").status == 404u16
+        assert projects_delete_for_tenant(mut db, 1i64, false, "rb3", "tenant_b").status == 404u16
+        assert items_get_for_tenant(mut db, 1i64, "rb4", "tenant_b").status == 404u16
+        assert items_patch_for_tenant(mut db, 1i64, "{\"title\":\"Hacked\"}", false, "rb5", "tenant_b").status == 404u16
+        assert items_delete_for_tenant(mut db, 1i64, false, "rb6", "tenant_b").status == 404u16
+        assert items_list_for_tenant(mut db, "", false, "rb7", "tenant_b").body.contains("\"count\":0")
+        assert items_list_for_tenant(mut db, "", false, "ra3", "tenant_a").body.contains("\"count\":1")
+        let cross_fk = items_create_for_tenant(mut db, "{\"title\":\"BadFK\",\"project_id\":1}", false, "rb8", "tenant_b")
+        assert cross_fk.status == 400u16 && cross_fk.body.contains("foreign_key_error")
+
+        // REST idempotency keys are length-prefixed by actor and cannot collide with gql:.
+        let k1 = namespaced_rest_idem_key("alice", "same")
+        let k2 = namespaced_rest_idem_key("bob", "same")
+        assert k1 != k2 && k1.starts_with("rest:5:alice:") && !k1.starts_with("gql:")
+
+        // Full HTTP dispatch: read-only denied POST, tenant-scoped denied /graphql, query cache isolated per tenant, revoke stops access.
+        let app = TransfusionApp.new(move db, wb_cfg("master-secret", ""))?
+        defer TransfusionApp.close(move app)
+
+        let ro_post = dispatch_raw(mut app, "POST /api/v1/items HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer ${raw_ro}\r\nContent-Type: application/json\r\nContent-Length: 13\r\n\r\n{\"title\":\"x\"}")
+        assert ro_post.starts_with("HTTP/1.1 403")
+        let gql_tenant = dispatch_raw(mut app, "POST /graphql HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer ${raw_a}\r\nContent-Type: application/json\r\nContent-Length: 27\r\n\r\n{\"query\":\"{ projects{id} }\"}")
+        assert gql_tenant.starts_with("HTTP/1.1 403")
+
+        let la = dispatch_raw(mut app, "GET /api/v1/items HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer ${raw_a}\r\n\r\n")
+        assert la.starts_with("HTTP/1.1 200") && la.contains("Secret A")
+        let lb = dispatch_raw(mut app, "GET /api/v1/items HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer ${raw_b}\r\n\r\n")
+        assert lb.starts_with("HTTP/1.1 200") && lb.contains("\"count\":0") && !lb.contains("Secret A")
+
+        // Master key (agent role) cannot call admin-only /api/v1/api-keys.
+        let agent_keys = dispatch_raw(mut app, "GET /api/v1/api-keys HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer master-secret\r\n\r\n")
+        assert agent_keys.starts_with("HTTP/1.1 403")
+
+        assert revoke_api_key(mut app.db, k_a_id)
+        let revoked_req = dispatch_raw(mut app, "GET /api/v1/items HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer ${raw_a}\r\n\r\n")
+        assert revoked_req.starts_with("HTTP/1.1 401")
+    }
+}
+
+test "P7 outbox atomicity, rollback on dedup conflict, stale lease recovery, DLQ replay, and webhook security" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let db = bsqlite.Database.open_writer("/wb_outbox.db", "")?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("PRAGMA foreign_keys=ON;")?
+        assert migrate(mut db)? == 5i64
+
+        // 2xx mutation writes outbox atomically; 4xx mutation writes none.
+        let bad = run_resource_tx(mut db, "items", "create", 0i64, "{\"title\":\"Orphan\",\"project_id\":999}", false, "a", "create_item", "POST", "/api/v1/items", "", "", "ro0")
+        assert bad.status == 400u16
+        assert count_table(mut db, "transfusion_outbox") == 0i64
+
+        let ok = run_resource_tx(mut db, "items", "create", 0i64, "{\"title\":\"Evented\"}", false, "a", "create_item", "POST", "/api/v1/items", "rest:1:a:k1", "h1", "ro1")
+        assert ok.status == 201u16
+        assert count_table(mut db, "transfusion_outbox") == 1i64
+
+        // Duplicate dedup_key inside transaction rolls back the item insert too.
+        let dup = run_resource_tx(mut db, "items", "create", 0i64, "{\"title\":\"ShouldRollback\"}", false, "a", "create_item", "POST", "/api/v1/items", "rest:1:a:k1", "h2", "ro2")
+        assert dup.status == 500u16
+        assert count_table(mut db, "items") == 1i64
+        assert count_table(mut db, "transfusion_outbox") == 1i64
+
+        // Outbox delivery + failure -> dead_letter -> replay.
+        assert deliver_outbox_event(mut db, 1i64) is .Ok(st) && st == "delivered"
+        assert (deliver_outbox_event(mut db, 1i64)) is .Err
+        insert_outbox_event(mut db, "items.create", "items", "99", "{}", .Some("dlq-dk"), 1i64)?
+        let _ = db.exec("UPDATE transfusion_outbox SET attempts = 1 WHERE id = 2")?
+        assert fail_outbox_attempt(mut db, 2i64, "timeout") == "dead_letter"
+        assert replay_outbox_event(mut db, 2i64)
+        assert list_outbox_json(mut db, 10u64)?.contains("\"status\":\"pending\"")
+
+        // Stale running job recovery: requeue when attempts < max_attempts, dead_letter otherwise.
+        let now = unix_now_s()
+        let _ = db.exec_params("INSERT INTO transfusion_jobs (name, cron_expr, payload, status, attempts, max_attempts, next_run_at, last_error, created_at, updated_at) VALUES ('noop', '', '{}', 'running', 1, 3, ?, '', ?, ?)", [.Int(now - 500i64), .Int(now - 500i64), .Int(now - 500i64)])?
+        let _ = db.exec_params("INSERT INTO transfusion_jobs (name, cron_expr, payload, status, attempts, max_attempts, next_run_at, last_error, created_at, updated_at) VALUES ('noop', '', '{}', 'running', 3, 3, ?, '', ?, ?)", [.Int(now - 500i64), .Int(now - 500i64), .Int(now - 500i64)])?
+        assert recover_stale_jobs(mut db, 300i64) == 2i64
+        assert count_where_status(mut db, "transfusion_jobs", "pending") == 1i64
+        assert count_where_status(mut db, "transfusion_jobs", "dead_letter") == 1i64
+        assert replay_dead_letter_job(mut db, 2i64)
+        assert count_where_status(mut db, "transfusion_jobs", "pending") == 2i64
+
+        // Webhook SSRF checks.
+        assert is_safe_webhook_url("https://hooks.example.com/events")
+        assert is_safe_webhook_url("https://hooks.example.com:443/events")
+        assert !is_safe_webhook_url("http://hooks.example.com/events")
+        assert !is_safe_webhook_url("https://localhost/wh")
+        assert !is_safe_webhook_url("https://localhost../wh")
+        assert !is_safe_webhook_url("https://127.0.0.1/wh")
+        assert !is_safe_webhook_url("https://127.0.0.1../wh")
+        assert !is_safe_webhook_url("https://0177.0.0.1/wh")
+        assert !is_safe_webhook_url("https://012.0.0.1/wh")
+        assert !is_safe_webhook_url("https://+127.0.0.1/wh")
+        assert !is_safe_webhook_url("https://127.0.0.%31/wh")
+        assert !is_safe_webhook_url("https://hooks.example.com:22/wh")
+        assert !is_safe_webhook_url("https://hooks.example.com:6379/wh")
+        assert !is_safe_webhook_url("https://hooks.example.com:abc/wh")
+        assert !is_safe_webhook_url("https://192.0.2.1/wh")
+        assert !is_safe_webhook_url("https://198.51.100.1/wh")
+        assert !is_safe_webhook_url("https://203.0.113.1/wh")
+        assert !is_safe_webhook_url("https://10.0.0.1/wh")
+        assert !is_safe_webhook_url("https://169.254.169.254/latest/meta-data")
+        assert !is_safe_webhook_url("https://172.16.0.1/wh")
+        assert !is_safe_webhook_url("https://192.168.1.1/wh")
+        assert !is_safe_webhook_url("https://127.1/wh")
+        assert !is_safe_webhook_url("https://0x7f000001/wh")
+        assert !is_safe_webhook_url("https://0x7f000001../wh")
+        assert !is_safe_webhook_url("https://[::1]/wh")
+        assert !is_safe_webhook_url("https://user:pass@hooks.example.com/wh")
+
+        // Outbox fail_outbox_attempt does not revert a delivered event.
+        assert fail_outbox_attempt(mut db, 1i64, "late") == "not_found"
+        // Reusing an expired idempotency key clears the stale outbox dedup_key instead of hitting UNIQUE 500.
+        let _ = db.exec("UPDATE transfusion_idempotency SET created_at = 1 WHERE key = 'rest:1:a:k1'")?
+        assert lookup_idempotency(mut db, "rest:1:a:k1", "POST", "/api/v1/items", "h1", 3600i64)? is .None
+        let reused = run_resource_tx(mut db, "items", "create", 0i64, "{\"title\":\"Reused\"}", false, "a", "create_item", "POST", "/api/v1/items", "rest:1:a:k1", "h3", "ro3")
+        assert reused.status == 201u16
+
+        // Webhook fails closed with 503 when encryption_key is unset.
+        let no_key_cfg = wb_cfg("master", "")
+        let wh_body = "{\"url\":\"https://hooks.example.com/wh\",\"secret\":\"whsec_super_secret_12345\",\"events\":\"items.create\"}"
+        assert create_webhook(mut db, no_key_cfg, wh_body, "rw0").status == 503u16
+
+        // Encrypted storage, no secret leak, and HMAC-SHA256 signature verification compatibility.
+        let enc_cfg = wb_cfg("master", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+        let created = create_webhook(mut db, enc_cfg, wh_body, "rw1")
+        assert created.status == 201u16 && !created.body.contains("whsec_super_secret_12345")
+        let raw_row = db.query("SELECT secret_enc FROM transfusion_webhooks WHERE id = 1")?
+        assert raw_row.get(0u64) is .Some(rw) && cell_str(rw, 0u64).starts_with("enc:v1:")
+        let listed = list_webhooks_json(mut db, 50u64)?
+        assert !listed.contains("whsec_super_secret_12345") && !listed.contains("secret_hash") && !listed.contains("secret_enc")
+
+        let sig_res = webhook_delivery_request_sig(mut db, enc_cfg, 1i64, 1700000000i64, "{\"id\":1}")
+        let .Ok(sig) = sig_res else { assert false; return }
+        let sb: [u8] = "whsec_super_secret_12345"
+        let pb: [u8] = "{\"id\":1}"
+        assert transfusion_security.verify_webhook(sb, sig, pb, 1700000000i64, 300i64)
+        assert sig == sign_webhook_payload("whsec_super_secret_12345", 1700000000i64, "{\"id\":1}")
+    }
+}
+
+test "P11 MCP project tools, idempotency_key, scopes, and approval gate + P10 ready & traceparent" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null } {
+        let db = bsqlite.Database.open_writer("/wb_mcp.db", "")?
+        match (try {
+            let _ = db.exec("PRAGMA foreign_keys=ON;")?
+            migrate(mut db)?
+        }) {
+            .Ok(v) => assert v == 5i64,
+            .Err(e) => { bsqlite.Database.close(move db); fail e },
+        }
+
+        // Create, get, update project via MCP with idempotency_key replay & conflict.
+        let (cp1, cp1_mut) = handle_mcp_jsonrpc_scoped(mut db, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"create_project\",\"arguments\":{\"name\":\"Vault\",\"slug\":\"vault\",\"idempotency_key\":\"mcp-p1\"}}}", "agent1", "agent", "*", "default", 3600i64, "rm1")
+        assert cp1_mut && cp1 is .Some(s) && s.contains("vault")
+        let (cp2, cp2_mut) = handle_mcp_jsonrpc_scoped(mut db, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"create_project\",\"arguments\":{\"name\":\"Vault\",\"slug\":\"vault\",\"idempotency_key\":\"mcp-p1\"}}}", "agent1", "agent", "*", "default", 3600i64, "rm2")
+        assert !cp2_mut && cp2 is .Some(s) && s.contains("vault")
+        let (cp_cf, _) = handle_mcp_jsonrpc_scoped(mut db, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"create_project\",\"arguments\":{\"name\":\"Other\",\"slug\":\"other\",\"idempotency_key\":\"mcp-p1\"}}}", "agent1", "agent", "*", "default", 3600i64, "rm3")
+        assert cp_cf is .Some(s) && s.contains("idempotency_conflict")
+
+        let (gp, _) = handle_mcp_jsonrpc_scoped(mut db, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"get_project\",\"arguments\":{\"id\":1}}}", "reader", "user", "read", "default", 3600i64, "rm4")
+        assert gp is .Some(s) && s.contains("vault")
+        let (up, up_mut) = handle_mcp_jsonrpc_scoped(mut db, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"update_project\",\"arguments\":{\"id\":1,\"name\":\"Vault2\",\"idempotency_key\":\"mcp-u1\"}}}", "agent1", "agent", "write", "default", 3600i64, "rm5")
+        assert up_mut && up is .Some(s) && s.contains("Vault2")
+
+        // Scope denial: read-only key blocked from create_item.
+        let (ro_deny, ro_mut) = handle_mcp_jsonrpc_scoped(mut db, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"create_item\",\"arguments\":{\"title\":\"Blocked\"}}}", "reader", "user", "read", "default", 3600i64, "rm6")
+        assert !ro_mut && ro_deny is .Some(s) && s.contains("-32003")
+
+        // Approval gate: require_approval blocks without token; non-admin approve denied; dry_run preserves token; single-use consume; replay rejected.
+        let (req_no_tok, _) = handle_mcp_jsonrpc_scoped(mut db, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"delete_project\",\"arguments\":{\"id\":1,\"require_approval\":true}}}", "agent1", "agent", "*", "default", 3600i64, "rm7")
+        assert req_no_tok is .Some(s) && s.contains("-32003")
+
+        let (apr_res, _) = handle_mcp_jsonrpc_scoped(mut db, "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"request_approval\",\"arguments\":{\"action\":\"delete_project\",\"target_id\":\"1\",\"ttl_s\":300}}}", "agent1", "agent", "delete", "default", 3600i64, "rm8")
+        let apr_rpc = match apr_res {
+            .Some(r) => r,
+            .None => { bsqlite.Database.close(move db); assert false; return },
+        }
+        assert apr_rpc.contains("approval_token")
+        let (aid, tok) = match request_approval_for_tenant(mut db, "agent1", "default", "delete_project", "1", 300i64) {
+            .Ok(pair) => pair,
+            .Err(_) => { bsqlite.Database.close(move db); assert false; return },
+        }
+        let (non_admin_ap, _) = handle_mcp_jsonrpc_scoped(mut db, "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"approve_action\",\"arguments\":{\"approval_id\":${aid}}}}", "agent1", "agent", "*", "default", 3600i64, "rm9")
+        assert non_admin_ap is .Some(s) && s.contains("-32003")
+        // Unapproved token fails.
+        let (unap, _) = handle_mcp_jsonrpc_scoped(mut db, "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"delete_project\",\"arguments\":{\"id\":1,\"approval_token\":\"${tok}\"}}}", "agent1", "agent", "*", "default", 3600i64, "rm10")
+        assert unap is .Some(s) && s.contains("-32003")
+        // Admin approves.
+        let (admin_ap, _) = handle_mcp_jsonrpc_scoped(mut db, "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"approve_action\",\"arguments\":{\"approval_id\":${aid}}}}", "admin1", "admin", "*", "default", 3600i64, "rm11")
+        assert admin_ap is .Some(s) && s.contains("\\\"approved\\\":true") && s.contains("\"isError\":false")
+        // Wrong actor or wrong tenant cannot consume the token.
+        let (wrong_actor, _) = handle_mcp_jsonrpc_scoped(mut db, "{\"jsonrpc\":\"2.0\",\"id\":111,\"method\":\"tools/call\",\"params\":{\"name\":\"delete_project\",\"arguments\":{\"id\":1,\"approval_token\":\"${tok}\"}}}", "agent2", "agent", "*", "default", 3600i64, "rm111")
+        assert wrong_actor is .Some(s) && s.contains("-32003")
+        let (wrong_tenant, _) = handle_mcp_jsonrpc_scoped(mut db, "{\"jsonrpc\":\"2.0\",\"id\":112,\"method\":\"tools/call\",\"params\":{\"name\":\"delete_project\",\"arguments\":{\"id\":1,\"approval_token\":\"${tok}\"}}}", "agent1", "agent", "*", "tenant_x", 3600i64, "rm112")
+        assert wrong_tenant is .Some(s) && s.contains("-32003")
+        // Dry-run does not consume the token.
+        let (dry_del, dry_mut) = handle_mcp_jsonrpc_scoped(mut db, "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{\"name\":\"delete_project\",\"arguments\":{\"id\":1,\"dry_run\":true,\"approval_token\":\"${tok}\"}}}", "agent1", "agent", "*", "default", 3600i64, "rm12")
+        assert !dry_mut && dry_del is .Some(s) && s.contains("would_delete_id")
+        // Real delete consumes token once (and wrong-tenant 404 above did not burn it).
+        let (del_ok, del_mut) = handle_mcp_jsonrpc_scoped(mut db, "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"tools/call\",\"params\":{\"name\":\"delete_project\",\"arguments\":{\"id\":1,\"approval_token\":\"${tok}\"}}}", "agent1", "agent", "*", "default", 3600i64, "rm13")
+        assert del_mut && del_ok is .Some(s) && s.contains("deleted")
+        // Reusing consumed token is rejected.
+        let (del_rep, _) = handle_mcp_jsonrpc_scoped(mut db, "{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"tools/call\",\"params\":{\"name\":\"delete_project\",\"arguments\":{\"id\":1,\"approval_token\":\"${tok}\"}}}", "agent1", "agent", "*", "default", 3600i64, "rm14")
+        assert del_rep is .Some(s) && s.contains("-32003")
+        // Whitespace-only approval_token is rejected.
+        let (ws_ap, _) = handle_mcp_jsonrpc_scoped(mut db, "{\"jsonrpc\":\"2.0\",\"id\":15,\"method\":\"tools/call\",\"params\":{\"name\":\"delete_project\",\"arguments\":{\"id\":1,\"approval_token\":\"   \"}}}", "agent1", "agent", "*", "default", 3600i64, "rm15")
+        assert ws_ap is .Some(s) && s.contains("-32602")
+
+        // Enriched /ready, strict ?limit= 400, default-tenant isolation, and traceparent header echoing.
+        let app = TransfusionApp.new(move db, wb_cfg("master-secret", ""))?
+        defer TransfusionApp.close(move app)
+        let tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+        let ready_ok = dispatch_raw(mut app, "GET /ready HTTP/1.1\r\nHost: 127.0.0.1\r\ntraceparent: ${tp}\r\n\r\n")
+        assert ready_ok.starts_with("HTTP/1.1 200")
+        assert ready_ok.contains("traceparent: ${tp}\r\n")
+        let rb = response_body(ready_ok)
+        assert json_str_field(rb, "db") == "ok" && json_i64_field(rb, "schema_version") == 5i64
+        assert rb.contains("\"pending_jobs\":") && rb.contains("\"pending_outbox\":")
+
+        let ready_bad_tp = dispatch_raw(mut app, "GET /ready HTTP/1.1\r\nHost: 127.0.0.1\r\ntraceparent: 00-INVALID\r\n\r\n")
+        assert ready_bad_tp.starts_with("HTTP/1.1 200") && !ready_bad_tp.contains("traceparent:")
+
+        let bad_lim = dispatch_raw(mut app, "GET /api/v1/outbox?limit=999 HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer master-secret\r\n\r\n")
+        assert bad_lim.starts_with("HTTP/1.1 400")
+        let ws_idem = dispatch_raw(mut app, "POST /api/v1/items HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer master-secret\r\nContent-Type: application/json\r\nIdempotency-Key:    \r\nContent-Length: 13\r\n\r\n{\"title\":\"x\"}")
+        assert ws_idem.starts_with("HTTP/1.1 400")
+        let _ = run_resource_tx_for_tenant(mut app.db, "projects", "create", 0i64, "{\"name\":\"Iso\",\"slug\":\"iso-t1\"}", false, "t1", "create_project", "POST", "/api/v1/projects", "", "", "rt1", "tenant_t1")
+        let def_list = dispatch_raw(mut app, "GET /api/v1/projects HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer master-secret\r\n\r\n")
+        assert def_list.starts_with("HTTP/1.1 200") && !def_list.contains("iso-t1")
+    }
+}

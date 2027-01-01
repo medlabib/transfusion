@@ -175,8 +175,465 @@ pub fn list_jobs_json(mut db: bsqlite.Database, limit: u64, request_id: str) -> 
     ModelReply { status: 200u16, body: out.to_str() ?? "{}", target_id: "" }
 }
 
-/// Runs all due pending jobs (or all pending when `force` is true) plus TTL pruning.
+/// Resets running jobs older than stale_after_s back to pending or dead_letter if exhausted.
+pub fn recover_stale_jobs(mut db: bsqlite.Database, stale_after_s: i64) -> i64 needs { std.sys.Fs, std.sys.Clock } {
+    let now = unix_now_s()
+    let threshold = if stale_after_s <= 0i64 { 300i64 } else { stale_after_s }
+    let cutoff = now - threshold
+    try {
+        db.transaction_immediate() { tx =>
+            let dead = tx.exec_params(
+                "UPDATE transfusion_jobs SET status = 'dead_letter', last_error = 'stale lease exceeded max_attempts', updated_at = ? WHERE status = 'running' AND updated_at <= ? AND attempts >= max_attempts",
+                [.Int(now), .Int(cutoff)],
+            )?
+            let requeued = tx.exec_params(
+                "UPDATE transfusion_jobs SET status = 'pending', next_run_at = ?, last_error = 'stale lease recovered', updated_at = ? WHERE status = 'running' AND updated_at <= ? AND attempts < max_attempts",
+                [.Int(now), .Int(now), .Int(cutoff)],
+            )?
+            dead + requeued
+        }?
+    } catch {
+        _ => 0i64,
+    }
+}
+
+pub fn replay_dead_letter_job(mut db: bsqlite.Database, id: i64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if id <= 0i64 { return false }
+    let now = unix_now_s()
+    let ch = db.exec_params(
+        "UPDATE transfusion_jobs SET status = 'pending', attempts = 0, next_run_at = ?, last_error = '', updated_at = ? WHERE id = ? AND status IN ('dead_letter', 'failed')",
+        [.Int(now), .Int(now), .Int(id)],
+    ) catch { _ => return false }
+    ch > 0i64
+}
+
+pub fn replay_outbox_event(mut db: bsqlite.Database, id: i64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if id <= 0i64 { return false }
+    let now = unix_now_s()
+    let ch = db.exec_params(
+        "UPDATE transfusion_outbox SET status = 'pending', attempts = 0, next_run_at = ?, last_error = '', updated_at = ? WHERE id = ? AND status IN ('dead_letter', 'failed')",
+        [.Int(now), .Int(now), .Int(id)],
+    ) catch { _ => return false }
+    ch > 0i64
+}
+
+pub fn list_outbox_json(mut db: bsqlite.Database, limit: u64) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let capped: i64 = if limit == 0u64 { 50i64 } else if limit > 200u64 { 200i64 } else { limit.to_i64() }
+    let rs = db.query_params(
+        "SELECT id, event_type, resource, target_id, payload, dedup_key, tenant_id, status, attempts, max_attempts, next_run_at, last_error, created_at, updated_at FROM transfusion_outbox ORDER BY id DESC LIMIT ?",
+        [.Int(capped)],
+    )?
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"events\":[")
+    for i: u64 in 0..rs.len() {
+        if i > 0u64 { out.push_str(",") }
+        if rs.get(i) is .Some(row) {
+            out.push_str("{\"id\":")
+            out.push_i64(cell_i64(row, 0u64))
+            out.push_str(",\"event_type\":")
+            push_json_str(mut out, cell_str(row, 1u64))
+            out.push_str(",\"resource\":")
+            push_json_str(mut out, cell_str(row, 2u64))
+            out.push_str(",\"target_id\":")
+            push_json_str(mut out, cell_str(row, 3u64))
+            out.push_str(",\"payload\":")
+            push_json_str(mut out, cell_str(row, 4u64))
+            out.push_str(",\"dedup_key\":")
+            match row.vals[5u64] {
+                .Null => out.push_str("null"),
+                _ => push_json_str(mut out, cell_str(row, 5u64)),
+            }
+            out.push_str(",\"tenant_id\":")
+            push_json_str(mut out, cell_str(row, 6u64))
+            out.push_str(",\"status\":")
+            push_json_str(mut out, cell_str(row, 7u64))
+            out.push_str(",\"attempts\":")
+            out.push_i64(cell_i64(row, 8u64))
+            out.push_str(",\"max_attempts\":")
+            out.push_i64(cell_i64(row, 9u64))
+            out.push_str(",\"next_run_at\":")
+            out.push_i64(cell_i64(row, 10u64))
+            out.push_str(",\"last_error\":")
+            push_json_str(mut out, cell_str(row, 11u64))
+            out.push_str(",\"created_at\":")
+            out.push_i64(cell_i64(row, 12u64))
+            out.push_str(",\"updated_at\":")
+            out.push_i64(cell_i64(row, 13u64))
+            out.push_str("}")
+        }
+    }
+    out.push_str("],\"count\":")
+    out.push_u64(rs.len())
+    out.push_str("}")
+    out.to_str() ?? "{\"events\":[],\"count\":0}"
+}
+
+pub fn deliver_outbox_event(mut db: bsqlite.Database, id: i64) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock } {
+    if id <= 0i64 { return .Err("invalid outbox event id") }
+    let now = unix_now_s()
+    let claimed = try {
+        db.transaction_immediate() { tx =>
+            let ch = tx.exec_params(
+                "UPDATE transfusion_outbox SET status = 'delivering', attempts = attempts + 1, updated_at = ? WHERE id = ? AND status = 'pending' AND next_run_at <= ?",
+                [.Int(now), .Int(id), .Int(now)],
+            )?
+            ch > 0i64
+        }?
+    } catch {
+        _ => return .Err("database error claiming outbox event"),
+    }
+    if !claimed {
+        return .Err("outbox event not found, not pending, or not yet due")
+    }
+    let _ = db.exec_params(
+        "UPDATE transfusion_outbox SET status = 'delivered', last_error = '', updated_at = ? WHERE id = ? AND status = 'delivering'",
+        [.Int(now), .Int(id)],
+    ) catch {
+        _ => {
+            let _ = fail_outbox_attempt(mut db, id, "delivery commit failed")
+            return .Err("delivery commit failed")
+        },
+    }
+    .Ok("delivered")
+}
+
+pub fn fail_outbox_attempt(mut db: bsqlite.Database, id: i64, err_msg: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let now = unix_now_s()
+    let rs = db.query_params(
+        "SELECT attempts, max_attempts FROM transfusion_outbox WHERE id = ? AND status IN ('pending', 'delivering') LIMIT 1",
+        [.Int(id)],
+    ) catch { _ => return "error" }
+    let .Some(row) = rs.get(0u64) else { return "not_found" }
+    let attempts = cell_i64(row, 0u64)
+    let max_attempts = cell_i64(row, 1u64)
+    let next_st = if attempts >= max_attempts { "dead_letter" } else { "pending" }
+    let shift: i64 = if attempts > 10i64 { 10i64 } else if attempts < 1i64 { 1i64 } else { attempts }
+    let backoff: i64 = 15i64 * (1i64 << shift)
+    let _ = try db.exec_params(
+        "UPDATE transfusion_outbox SET status = ?, next_run_at = ?, last_error = ?, updated_at = ? WHERE id = ? AND status IN ('pending', 'delivering')",
+        [.Text(std.bytes.of_str(next_st)), .Int(now + backoff), .Text(std.bytes.of_str(err_msg)), .Int(now), .Int(id)],
+    )
+    next_st
+}
+
+pub fn sign_webhook_payload(secret: str, ts: i64, body: str) -> str {
+    let sb: [u8] = secret
+    let bb: [u8] = body
+    transfusion_security.sign_webhook(sb, ts, bb)
+}
+
+fn is_disallowed_ipv4(ip: u32) -> bool {
+    let a = ip >> 24u32
+    let b = (ip >> 16u32) & 0xffu32
+    let c = (ip >> 8u32) & 0xffu32
+    if a == 0u32 || a == 10u32 || a == 127u32 || a >= 224u32 { return true }
+    if a == 100u32 && b >= 64u32 && b <= 127u32 { return true }
+    if a == 169u32 && b == 254u32 { return true }
+    if a == 172u32 && b >= 16u32 && b <= 31u32 { return true }
+    if a == 192u32 && b == 0u32 && (c == 0u32 || c == 2u32) { return true }
+    if a == 192u32 && b == 168u32 { return true }
+    if a == 198u32 && (b == 18u32 || b == 19u32) { return true }
+    if a == 198u32 && b == 51u32 && c == 100u32 { return true }
+    if a == 203u32 && b == 0u32 && c == 113u32 { return true }
+    false
+}
+
+fn parse_strict_ipv4(host: str) -> Option<u32> {
+    let parts = host.split(".")
+    if parts.len() != 4u64 { return .None }
+    let out: u32 = 0u32
+    for i: u64 in 0..4u64 {
+        let p = parts[i]
+        let pb: [u8] = p
+        if pb.is_empty() || pb.len() > 3u64 { return .None }
+        if pb.len() > 1u64 && pb[0] == '0' { return .None }
+        let val: u32 = 0u32
+        for j: u64 in 0..pb.len() {
+            let c = pb[j]
+            if c < '0' || c > '9' { return .None }
+            val = val * 10u32 + (c - '0').to_u32()
+        }
+        if val > 255u32 { return .None }
+        out = (out << 8u32) | val
+    }
+    .Some(out)
+}
+
+fn is_numeric_or_hex_label(label: str) -> bool {
+    let b: [u8] = label
+    if b.len() == 0u64 { return false }
+    if b.len() >= 2u64 && b[0] == '0' && (b[1] == 'x' || b[1] == 'X') { return true }
+    for i: u64 in 0..b.len() {
+        if b[i] < '0' || b[i] > '9' { return false }
+    }
+    true
+}
+
+fn is_valid_webhook_hostname(host: str) -> bool {
+    let b: [u8] = host
+    if b.is_empty() || b.len() > 253u64 { return false }
+    for i: u64 in 0..b.len() {
+        let c = b[i]
+        let ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '-'
+        if !ok { return false }
+    }
+    let labels = host.split(".")
+    if labels.is_empty() { return false }
+    for i: u64 in 0..labels.len() {
+        let lb = labels[i]
+        if lb.is_empty() || lb.len() > 63u64 { return false }
+        let lbytes: [u8] = lb
+        if lbytes[0] == '-' || lbytes[lbytes.len() - 1u64] == '-' { return false }
+    }
+    true
+}
+
+/// Validates outbound webhook URLs: HTTPS on default/443 port only, rejecting loopback,
+/// private, reserved, obfuscated IPv4, IPv6 literals, userinfo, and non-DNS hostname chars.
+pub fn is_safe_webhook_url(raw: str) -> bool {
+    let u = raw.trim()
+    if u.len() > 2048u64 || has_ctl_chars(u) { return false }
+    if !u.starts_with("https://") || !transfusion_schema.is_valid_http_url(u) { return false }
+    let rest = u[8u64..u.len()].clone()
+    let rb: [u8] = rest
+    let auth_end = rb.len()
+    for i: u64 in 0..rb.len() {
+        let c = rb[i]
+        if c == '/' || c == '?' || c == '#' { auth_end = i; break }
+    }
+    let auth = rest[0u64..auth_end].clone()
+    if auth.is_empty() || auth.contains("@") { return false }
+    if auth.starts_with("[") || auth.contains("::") { return false }
+    let host_raw = if (try auth.find(":")) is .Ok(cp) {
+        let port_s = auth[cp + 1u64..auth.len()].clone()
+        // Reject multiple colons, non-digit ports, and non-443 ports.
+        if port_s != "443" { return false }
+        auth[0u64..cp].clone()
+    } else {
+        auth
+    }
+    let host = std.text.ascii_lower_str(host_raw)
+    if host.ends_with(".") {
+        host = host[0u64..host.len() - 1u64].clone()
+    }
+    if host.ends_with(".") || !is_valid_webhook_hostname(host) { return false }
+    if host == "localhost" || host.ends_with(".localhost") || host.ends_with(".local") || host.ends_with(".internal") {
+        return false
+    }
+    if parse_strict_ipv4(host) is .Some(ip) {
+        return !is_disallowed_ipv4(ip)
+    }
+    let labels = host.split(".")
+    if is_numeric_or_hex_label(labels[labels.len() - 1u64]) { return false }
+    true
+}
+
+pub fn derive_webhook_keyring(cfg: TransfusionConfig) -> Option<transfusion_crypto.Keyring> {
+    if cfg.encryption_key.len() != 64u64 { return .None }
+    let master = std.enc.hex_decode_vec(cfg.encryption_key.trim()) catch { _ => return .None }
+    let sub_res = try transfusion_crypto.derive_key32(master.view_of(), "transfusion.webhooks.v1")
+    std.crypto.Wipe.wipe_in_place(mut master)
+    let sub = match sub_res {
+        .Ok(k) => k,
+        .Err(_) => return .None,
+    }
+    let sub_hex = std.enc.hex_str(sub[..])
+    std.mem.volatile_zero(mut sub)
+    match (try transfusion_crypto.Keyring.from_hex("wh-k1", sub_hex, .Aes256Gcm)) {
+        .Ok(kr) => .Some(move kr),
+        .Err(_) => .None,
+    }
+}
+
+fn validate_webhook_events(raw: str) -> Result<str, str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return .Ok("*") }
+    if trimmed.len() > 512u64 { return .Err("events exceeds 512 bytes") }
+    let parts = trimmed.split(",")
+    let out = std.bytes.Bytes.new()
+    for i: u64 in 0..parts.len() {
+        let tok = parts[i].trim()
+        if tok.is_empty() || tok.len() > 64u64 { return .Err("invalid webhook event token") }
+        if tok != "*" {
+            let b: [u8] = tok
+            for j: u64 in 0..b.len() {
+                let c = b[j]
+                let ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-' || c == '*'
+                if !ok { return .Err("invalid character in webhook event") }
+            }
+        }
+        if i > 0u64 { out.push_byte(',') }
+        out.push_str(tok)
+    }
+    .Ok(out.to_str() ?? "*")
+}
+
+@derive(std.Json)
+pub struct CreateWebhookInput {
+    pub url: str
+    pub secret: str
+    pub events: Option<str> = .None
+}
+
+pub fn create_webhook(
+    mut db: bsqlite.Database,
+    cfg: TransfusionConfig,
+    body_json: str,
+    request_id: str,
+) -> ModelReply needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if cfg.encryption_key.len() != 64u64 {
+        return ModelReply {
+            status: 503u16,
+            body: error_envelope("webhook_encryption_disabled", "TRANSFUSION_ENCRYPTION_KEY (64 hex chars) is required to store webhook secrets", "Configure TRANSFUSION_ENCRYPTION_KEY before registering webhooks.", false, request_id),
+            target_id: "",
+        }
+    }
+    let input = std.json.decode<CreateWebhookInput>(body_json) catch {
+        _ => return ModelReply {
+            status: 400u16,
+            body: error_envelope("invalid_json", "could not decode CreateWebhookInput", "Send JSON with url, secret (16..256 bytes), and optional events.", false, request_id),
+            target_id: "",
+        },
+    }
+    let url = input.url.trim()
+    if !is_safe_webhook_url(url) {
+        return ModelReply {
+            status: 400u16,
+            body: error_envelope("invalid_webhook_url", "webhook url must be a public https:// endpoint", "Use https:// with a public hostname or IP literal.", false, request_id),
+            target_id: "",
+        }
+    }
+    let secret = input.secret
+    if secret.len() < 16u64 || secret.len() > 256u64 || has_ctl_chars(secret) {
+        return ModelReply {
+            status: 400u16,
+            body: error_envelope("validation_error", "secret must be 16..256 printable bytes", "Provide a high-entropy signing secret.", false, request_id),
+            target_id: "",
+        }
+    }
+    let events = match validate_webhook_events(input.events ?? "*") {
+        .Ok(ev) => ev,
+        .Err(msg) => return ModelReply {
+            status: 400u16,
+            body: error_envelope("validation_error", msg, "Use comma-separated event names such as 'items.create,projects.create' or '*'.", false, request_id),
+            target_id: "",
+        },
+    }
+    let .Some(kr) = derive_webhook_keyring(cfg) else {
+        return ModelReply {
+            status: 500u16,
+            body: error_envelope("crypto_error", "failed to derive webhook keyring", "Check TRANSFUSION_ENCRYPTION_KEY.", false, request_id),
+            target_id: "",
+        }
+    }
+    let enc_res = try transfusion_crypto.seal_field(kr, "webhook:${url}", secret)
+    kr.wipe()
+    let secret_enc = match enc_res {
+        .Ok(s) => s,
+        .Err(_) => return ModelReply {
+            status: 500u16,
+            body: error_envelope("crypto_error", "failed to encrypt webhook secret", "Retry.", false, request_id),
+            target_id: "",
+        },
+    }
+    let secret_hash = body_sha256_hex(secret)
+    let now = unix_now_s()
+    let rs = db.returning_params(
+        "INSERT INTO transfusion_webhooks (url, secret_hash, secret_enc, events, active, created_at) VALUES (?, ?, ?, ?, 1, ?) RETURNING id, url, events, active, created_at",
+        [
+            .Text(std.bytes.of_str(url)),
+            .Text(std.bytes.of_str(secret_hash)),
+            .Text(std.bytes.of_str(secret_enc)),
+            .Text(std.bytes.of_str(events)),
+            .Int(now),
+        ],
+    ) catch {
+        _ => return ModelReply {
+            status: 500u16,
+            body: error_envelope("db_error", "failed to save webhook", "Retry.", true, request_id),
+            target_id: "",
+        },
+    }
+    if rs.get(0u64) is .Some(row) {
+        let tid = "${cell_i64(row, 0u64)}"
+        let out = std.bytes.Bytes.new()
+        push_webhook_row(mut out, row)
+        ModelReply { status: 201u16, body: out.to_str() ?? "{}", target_id: move tid }
+    } else {
+        ModelReply { status: 500u16, body: error_envelope("db_error", "webhook insert returned no row", "Retry.", true, request_id), target_id: "" }
+    }
+}
+
+fn push_webhook_row(mut out: std.bytes.Bytes, row: view bsqlite.OutRow) {
+    out.push_str("{\"id\":")
+    out.push_i64(cell_i64(row, 0u64))
+    out.push_str(",\"url\":")
+    push_json_str(mut out, cell_str(row, 1u64))
+    out.push_str(",\"events\":")
+    push_json_str(mut out, cell_str(row, 2u64))
+    out.push_str(",\"active\":")
+    out.push_str(if cell_i64(row, 3u64) != 0i64 { "true" } else { "false" })
+    out.push_str(",\"created_at\":")
+    out.push_i64(cell_i64(row, 4u64))
+    out.push_str("}")
+}
+
+pub fn list_webhooks_json(mut db: bsqlite.Database, limit: u64) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let capped: i64 = if limit == 0u64 { 50i64 } else if limit > 200u64 { 200i64 } else { limit.to_i64() }
+    let rs = db.query_params(
+        "SELECT id, url, events, active, created_at FROM transfusion_webhooks ORDER BY id DESC LIMIT ?",
+        [.Int(capped)],
+    )?
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"webhooks\":[")
+    for i: u64 in 0..rs.len() {
+        if i > 0u64 { out.push_str(",") }
+        if rs.get(i) is .Some(row) { push_webhook_row(mut out, row) }
+    }
+    out.push_str("],\"count\":")
+    out.push_u64(rs.len())
+    out.push_str("}")
+    out.to_str() ?? "{\"webhooks\":[],\"count\":0}"
+}
+
+pub fn webhook_delivery_request_sig(
+    mut db: bsqlite.Database,
+    cfg: TransfusionConfig,
+    webhook_id: i64,
+    ts: i64,
+    body: str,
+) -> Result<str, str> needs { std.sys.Fs } {
+    let rs = db.query_params(
+        "SELECT url, secret_enc, active FROM transfusion_webhooks WHERE id = ? LIMIT 1",
+        [.Int(webhook_id)],
+    ) catch { _ => return .Err("webhook lookup failed") }
+    let .Some(row) = rs.get(0u64) else { return .Err("webhook not found") }
+    if cell_i64(row, 2u64) == 0i64 { return .Err("webhook is inactive") }
+    let url = cell_str(row, 0u64)
+    let enc = cell_str(row, 1u64)
+    let .Some(kr) = derive_webhook_keyring(cfg) else {
+        return .Err("TRANSFUSION_ENCRYPTION_KEY not configured")
+    }
+    if !enc.starts_with("enc:v1:") {
+        kr.wipe()
+        return .Err("malformed encrypted webhook secret")
+    }
+    let aad_b: [u8] = "webhook:${url}"
+    let dec_res = try transfusion_crypto.open_envelope(kr, aad_b, enc[4u64..enc.len()].clone())
+    kr.wipe()
+    let raw_secret = match dec_res {
+        .Ok(s) => s,
+        .Err(_) => return .Err("failed to decrypt webhook secret"),
+    }
+    let bb: [u8] = body
+    let sig = transfusion_security.sign_webhook(raw_secret.view_of(), ts, bb)
+    std.crypto.Wipe.wipe_in_place(mut raw_secret)
+    .Ok(move sig)
+}
+
+/// Runs all due pending jobs (or all pending when `force` is true) plus stale lease recovery and TTL pruning.
 pub fn run_due_jobs(mut db: bsqlite.Database, idempotency_ttl_s: i64, force: bool) -> JobRunSummary needs { std.sys.Fs, std.sys.Clock } {
+    let _ = recover_stale_jobs(mut db, 300i64)
     let now = unix_now_s()
     let summary = JobRunSummary { executed: 0u64, succeeded: 0u64, failed: 0u64, pruned_idempotency: 0i64, pruned_sessions: 0i64 }
     let rs = if force {
@@ -234,7 +691,7 @@ pub fn run_due_jobs(mut db: bsqlite.Database, idempotency_ttl_s: i64, force: boo
             }
         } else {
             summary.failed += 1u64
-            let next_st = if attempts >= max_attempts { "failed" } else { "pending" }
+            let next_st = if attempts >= max_attempts { "dead_letter" } else { "pending" }
             let shift: i64 = if attempts > 10i64 { 10i64 } else { attempts }
             let backoff: i64 = 15i64 * (1i64 << shift)
             let _ = try db.exec_params(
