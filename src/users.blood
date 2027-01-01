@@ -17,6 +17,64 @@ pub struct SessionInfo {
     pub token_hash: str
 }
 
+pub struct UserProfile {
+    pub email: str
+    pub first_name: str
+    pub last_name: str
+    pub last_login: Option<i64>
+}
+
+/// Looks up the optional profile for a user. A user without profile values has empty names
+/// and email, and no timestamp until the first successful login.
+pub fn get_user_profile(mut db: bsqlite.Database, user_id: i64) -> Option<UserProfile> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query_params(
+        "SELECT p.email, p.first_name, p.last_name, p.last_login FROM transfusion_users u LEFT JOIN transfusion_user_profiles p ON p.user_id = u.id WHERE u.id = ?",
+        [.Int(user_id)],
+    )?
+    let .Some(row) = rs.get(0u64) else { return .None }
+    .Some(UserProfile {
+        email: cell_str(row, 0u64),
+        first_name: cell_str(row, 1u64),
+        last_name: cell_str(row, 2u64),
+        last_login: cell_opt_i64(row, 3u64),
+    })
+}
+
+/// Sets editable profile values. Empty strings clear individual values.
+pub fn update_user_profile(
+    mut db: bsqlite.Database,
+    user_id: i64,
+    email: str,
+    first_name: str,
+    last_name: str,
+) -> Result<(), str> needs { std.sys.Fs } {
+    let clean_email = email.trim()
+    let first = first_name.trim()
+    let last = last_name.trim()
+    if !clean_email.is_empty() && !transfusion_schema.is_valid_email(clean_email) { return .Err("invalid email address") }
+    if has_ctl_chars(first_name) || has_ctl_chars(last_name) || first.len() > 150u64 || last.len() > 150u64 {
+        return .Err("names must be at most 150 bytes without control characters")
+    }
+    let changed = db.exec_params(
+        "INSERT INTO transfusion_user_profiles (user_id, email, first_name, last_name) SELECT id, ?, ?, ? FROM transfusion_users WHERE id = ? ON CONFLICT (user_id) DO UPDATE SET email = excluded.email, first_name = excluded.first_name, last_name = excluded.last_name",
+        [.Text(std.bytes.of_str(clean_email)), .Text(std.bytes.of_str(first)), .Text(std.bytes.of_str(last)), .Int(user_id)],
+    ) catch { _ => return .Err("database error updating user profile") }
+    if changed != 1i64 { return .Err("user not found") }
+    .Ok(())
+}
+
+fn record_user_login_at(mut db: bsqlite.Database, user_id: i64, now: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let changed = db.exec_params(
+        "INSERT INTO transfusion_user_profiles (user_id, last_login) SELECT id, ? FROM transfusion_users WHERE id = ? AND is_active = 1 ON CONFLICT (user_id) DO UPDATE SET last_login = MAX(COALESCE(last_login, 0), excluded.last_login)",
+        [.Int(now), .Int(user_id)],
+    )?
+    if changed != 1i64 { fail bsqlite.Error.Constraint }
+}
+
+fn record_user_login(mut db: bsqlite.Database, user_id: i64) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    record_user_login_at(mut db, user_id, unix_now_s())?
+}
+
 pub fn is_valid_role(role: str) -> bool {
     match role {
         "admin" | "user" | "agent" => true,
@@ -142,18 +200,21 @@ pub fn create_session(
     let tok_hash = body_sha256_hex(raw_tok)
     let now = unix_now_s()
     let exp = now + ttl_s
-    let _ = db.exec_params(
-        "INSERT INTO transfusion_sessions (token_hash, user_id, username, role, csrf_token, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-        [
-            .Text(std.bytes.of_str(tok_hash)),
-            .Int(user_id),
-            .Text(std.bytes.of_str(username)),
-            .Text(std.bytes.of_str(role)),
-            .Text(std.bytes.of_str(csrf_tok)),
-            .Int(exp),
-            .Int(now),
-        ],
-    ) catch { _ => return .None }
+    db.transaction_immediate() { tx =>
+        let _ = tx.exec_params(
+            "INSERT INTO transfusion_sessions (token_hash, user_id, username, role, csrf_token, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            [
+                .Text(std.bytes.of_str(tok_hash)),
+                .Int(user_id),
+                .Text(std.bytes.of_str(username)),
+                .Text(std.bytes.of_str(role)),
+                .Text(std.bytes.of_str(csrf_tok)),
+                .Int(exp),
+                .Int(now),
+            ],
+        )?
+        record_user_login_at(mut tx, user_id, now)?
+    } catch { _ => return .None }
     .Some((move raw_tok, move csrf_tok))
 }
 

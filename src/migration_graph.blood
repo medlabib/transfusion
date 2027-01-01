@@ -1,0 +1,357 @@
+/// Discover and apply project-owned SQLite migrations from apps/<app>/migrations/.
+namespace transfusion
+
+const APP_MIGRATION_LEDGER: str = "transfusion_app_migrations"
+
+struct AppMigration {
+    app: str
+    version: i64
+    name: str
+    path: str
+}
+
+fn migration_directory(path: str) -> Result<bool, str> needs { std.sys.Fs } {
+    match (try std.sys.Fs.lstat(path)) {
+        .Ok(st) => {
+            if st.kind is .Symlink { return .Err("refusing symlink path '${path}'") }
+            if !(st.kind is .Dir) { return .Err("'${path}' is not a directory") }
+            .Ok(true)
+        },
+        .Err(std.sys.IoError { kind, .. }) => {
+            if kind is .NotFound { .Ok(false) } else { .Err("cannot inspect '${path}'") }
+        },
+    }
+}
+
+fn app_migration_version(name: str) -> Option<i64> {
+    if name.len() < 11u64 || !name.ends_with(".sql") || name.byte(4u64) != '_' {
+        return .None
+    }
+    let version: i64 = 0i64
+    for i: u64 in 0..4u64 {
+        let ch = name.byte(i)
+        if ch < '0' || ch > '9' { return .None }
+        version = version * 10i64 + (ch - '0').to_i64()
+    }
+    let label = name[5u64..name.len() - 4u64]
+    if version == 0i64 || !is_valid_ident(label, 2u64, 41u64) { return .None }
+    .Some(version)
+}
+
+fn app_migration_order(a: AppMigration, b: AppMigration) -> std.Ordering {
+    match a.app.cmp(b.app) {
+        .Equal => a.version.cmp(b.version),
+        order => order,
+    }
+}
+
+/// Shared with makemigrations so generation and application agree on which
+/// numbers are occupied and which directory entries are migration files.
+fn scan_app_migrations(app: str, dir: str) -> Result<Vec<AppMigration>, str> needs { std.sys.Fs } {
+    let migrations = Vec.new<AppMigration>()
+    if !migration_directory(dir)? { return .Ok(move migrations) }
+    let entries = std.sys.Fs.list(dir) catch { _ => return .Err("cannot list '${dir}'") }
+    for i: u64 in 0..entries.len() {
+        let name = entries[i].name
+        if !std.text.ascii_lower_str(name).ends_with(".sql") || name.ends_with(".down.sql") { continue }
+        let path = join_path(dir, name)
+        let .Some(version) = app_migration_version(name) else {
+            return .Err("invalid migration filename '${path}' (expected 0001_label.sql through 9999_label.sql)")
+        }
+        match (try std.sys.Fs.lstat(path)) {
+            .Ok(st) if st.kind is .File => {},
+            _ => return .Err("migration '${path}' must be a regular file, without symlinks"),
+        }
+        migrations.push(AppMigration { app: app.clone(), version, name: name.clone(), path: move path })
+    }
+    migrations.sort_by(app_migration_order)
+    for i: u64 in 1..migrations.len() {
+        if migrations[i - 1u64].version == migrations[i].version {
+            return .Err("duplicate migration number in '${migrations[i - 1u64].path}' and '${migrations[i].path}'")
+        }
+    }
+    .Ok(move migrations)
+}
+
+fn discover_graph_migrations(raw_root: str) -> Result<Vec<AppMigration>, str> needs { std.sys.Fs } {
+    let apps_path = validate_safe_dir_path(raw_root)?
+    let migrations = Vec.new<AppMigration>()
+    if !migration_directory(apps_path)? { return .Ok(move migrations) }
+    let entries = std.sys.Fs.list(apps_path) catch { _ => return .Err("cannot list '${apps_path}'") }
+    if entries.len() > 128u64 { return .Err("too many app directory entries") }
+    for i: u64 in 0..entries.len() {
+        let name = entries[i].name
+        let app_dir = join_path(apps_path, name)
+        if entries[i].kind is .Symlink { return .Err("refusing symlink path '${app_dir}'") }
+        if !(entries[i].kind is .Dir) { continue }
+        if !migration_directory(app_dir)? { return .Err("app directory '${app_dir}' disappeared") }
+        let mig_dir = join_path(app_dir, "migrations")
+        if !migration_directory(mig_dir)? { continue }
+        if !is_valid_ident(name, 2u64, 41u64) || is_reserved_keyword(name) {
+            return .Err("invalid app name '${name}' in '${apps_path}'")
+        }
+        let app_migs = scan_app_migrations(name, mig_dir)?
+        for j: u64 in 0..app_migs.len() {
+            migrations.push(app_migs[j].clone())
+        }
+    }
+    if migrations.len() > 256u64 { return .Err("too many app migrations (256 maximum)") }
+    migrations.sort_by(app_migration_order)
+    .Ok(move migrations)
+}
+
+fn read_app_migration(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch {
+        _ => return .Err("cannot open migration '${path}' (missing, unreadable, or symlink)"),
+    }
+    defer { let _ = try std.sys.Fs.close(move fd) }
+    let st = std.sys.Fs.stat_fd(fd) catch { _ => return .Err("cannot stat migration '${path}'") }
+    if !(st.kind is .File) { return .Err("migration '${path}' is not a regular file") }
+    if st.len > MAX_APP_MIGRATION_BYTES {
+        return .Err("migration '${path}' exceeds ${MAX_APP_MIGRATION_BYTES} bytes")
+    }
+    let buf = std.bytes.Bytes.new()
+    while buf.len() <= MAX_APP_MIGRATION_BYTES {
+        let remaining = MAX_APP_MIGRATION_BYTES + 1u64 - buf.len()
+        let n = std.sys.Fs.read_some_max(fd, mut buf, remaining) catch {
+            _ => return .Err("cannot read migration '${path}'"),
+        }
+        if n == 0u64 { break }
+    }
+    if buf.len() > MAX_APP_MIGRATION_BYTES {
+        return .Err("migration '${path}' exceeds ${MAX_APP_MIGRATION_BYTES} bytes")
+    }
+    let sql = std.text.from_utf8_slice(buf.view_of()) catch {
+        _ => return .Err("migration '${path}' is not valid UTF-8"),
+    }
+    .Ok(move sql)
+}
+
+fn reserved_migration_name(raw: str) -> bool {
+    let name = std.text.ascii_lower_str(raw)
+    name == APP_MIGRATION_LEDGER || name == "transfusion_migrations"
+}
+
+fn validate_app_migration_sql(sql: str, path: str) -> Result<(), str> {
+    let bytes: [u8] = sql
+    if find_byte(bytes, 0u8) is .Some(_) {
+        return .Err("migration '${path}' contains a NUL byte")
+    }
+    // Use the same lexer and statement boundaries as Database.exec, including
+    // trigger bodies, quoted values, and comments.
+    let at: u64 = 0u64
+    while at < bytes.len() {
+        let start = bsqlite.internal.lex_at(bytes, at)
+        if start.kind == bsqlite.internal.TK_END { break }
+        if bsqlite.internal.tok_punct(bytes, start, ';') {
+            at = start.off + 1u64
+            continue
+        }
+        let (end, _) = bsqlite.internal.next_sql(bytes, start.off) catch {
+            e => return .Err("invalid SQL in migration '${path}' (${bsqlite.error_text(e)})"),
+        }
+        let first = std.text.ascii_lower_str(sql[start.off..start.off + start.len].clone())
+        match first {
+            "begin" | "commit" | "end" | "rollback" | "savepoint" | "release" | "pragma" | "vacuum" | "attach" | "detach" =>
+                return .Err("migration '${path}' cannot use ${first}"),
+            _ => {},
+        }
+        let i = start.off
+        while i < end {
+            let tok = bsqlite.internal.lex_at(bytes, i)
+            if tok.off >= end { break }
+            i = tok.off + tok.len
+            let name = sql[tok.off..i]
+            let c = bytes[tok.off]
+            if reserved_migration_name(name) ||
+                ((c == '"' || c == '\'' || c == '[' || c == '`') &&
+                    name.len() >= 2u64 && reserved_migration_name(name[1u64..name.len() - 1u64])) {
+                return .Err("migration '${path}' references a reserved migration ledger")
+            }
+        }
+        at = end + 1u64
+    }
+    .Ok(())
+}
+
+
+struct MigrationNode {
+    migration: AppMigration
+    key: str
+    sql: str
+    checksum: str
+    depends: Vec<str>
+}
+
+fn get_migration_dependencies(app: str, sql: str) -> Result<Vec<str>, str> {
+    let deps = Vec.new<str>()
+    let lines = sql.split("\n")
+    for i: u64 in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() { continue }
+        if !line.starts_with("--") { break }
+        if !line.starts_with("-- depends:") { continue }
+        let raw = line[11u64..line.len()].trim()
+        let items = raw.split(",")
+        for j: u64 in 0..items.len() {
+            let key = items[j].trim()
+            let parts = key.split("/")
+            if parts.len() != 2u64 || !is_valid_ident(parts[0], 2u64, 41u64) || !(app_migration_version(parts[1]) is .Some(_)) {
+                return .Err("invalid dependency '${key}' in app '${app}'")
+            }
+            if deps.len() >= 32u64 { return .Err("too many dependencies") }
+            deps.push(key.clone())
+        }
+    }
+    .Ok(move deps)
+}
+
+fn graph_plan(apps_dir: str) -> Result<Vec<MigrationNode>, str> needs { std.sys.Fs } {
+    if apps_dir.trim().is_empty() { return .Ok(Vec.new<MigrationNode>()) }
+    let migrations = discover_graph_migrations(apps_dir)?
+    let nodes = Vec.new<MigrationNode>()
+    let previous = ""
+    let prev_app = ""
+    for i: u64 in 0..migrations.len() {
+        let m = migrations[i].clone()
+        let sql = read_app_migration(m.path)?
+        validate_app_migration_sql(sql, m.path)?
+        let deps = get_migration_dependencies(m.app, sql)?
+        if prev_app == m.app { deps.push(previous.clone()) }
+        let key = "${m.app}/${m.name}"
+        prev_app = m.app.clone()
+        previous = key.clone()
+        nodes.push(MigrationNode { migration: move m, key, checksum: body_sha256_hex(sql), sql: move sql, depends: move deps })
+    }
+    let known = Map.new<str,bool>()
+    for i: u64 in 0..nodes.len() { known.insert(nodes[i].key.clone(), true) }
+    for i: u64 in 0..nodes.len() {
+        let n = nodes[i]
+        for j: u64 in 0..n.depends.len() {
+            if !(known.lookup(n.depends[j]) ?? false) { return .Err("unknown dependency '${n.depends[j]}' of '${n.key}'") }
+        }
+    }
+    let done = Map.new<str,bool>()
+    let sorted = Vec.new<MigrationNode>()
+    while sorted.len() < nodes.len() {
+        let added = false
+        for i: u64 in 0..nodes.len() {
+            let node = nodes[i]
+            if done.lookup(node.key) ?? false { continue }
+            let ready = true
+            for j: u64 in 0..node.depends.len() { if !(done.lookup(node.depends[j]) ?? false) { ready = false; break } }
+            if ready {
+                sorted.push(node.clone())
+                done.insert(node.key.clone(), true)
+                added = true
+            }
+        }
+        if !added { return .Err("app migration dependency cycle") }
+    }
+    .Ok(move sorted)
+}
+
+fn recorded_graph(mut db: bsqlite.Database, nodes: [MigrationNode]) -> Result<Map<str,bool>, str> needs { std.sys.Fs } {
+    let rows = db.query("SELECT app_label,name,checksum FROM transfusion_app_migrations") catch { _ => return .Err("cannot read app migration ledger") }
+    let expected = Map.new<str,str>()
+    for i: u64 in 0..nodes.len() { expected.insert(nodes[i].key.clone(), nodes[i].checksum.clone()) }
+    let applied = Map.new<str,bool>()
+    for i: u64 in 0..rows.len() {
+        let .Some(row) = rows.get(i) else { continue }
+        let key = "${cell_str(row,0u64)}/${cell_str(row,1u64)}"
+        let .Some(digest) = expected.lookup(key) else { return .Err("applied migration '${key}' is missing") }
+        if digest != cell_str(row,2u64) { return .Err("applied migration '${key}' checksum mismatch") }
+        applied.insert(key,true)
+    }
+    for i: u64 in 0..nodes.len() {
+        let n = nodes[i]
+        if !(applied.lookup(n.key) ?? false) { continue }
+        for j: u64 in 0..n.depends.len() {
+            if !(applied.lookup(n.depends[j]) ?? false) { return .Err("applied migration '${n.key}' precedes dependency '${n.depends[j]}'") }
+        }
+    }
+    .Ok(move applied)
+}
+
+fn apply_graph_batch(mut db: bsqlite.Database, nodes: [MigrationNode], now: i64) -> Result<u64,str> needs { std.sys.Fs } {
+    let applied = recorded_graph(mut db, nodes)?
+    let count: u64 = 0u64
+    for i: u64 in 0..nodes.len() {
+        let n = nodes[i]
+        if applied.lookup(n.key) ?? false { continue }
+        let _ = db.exec(n.sql) catch { e => return .Err("migration '${n.key}' failed (${bsqlite.error_text(e)})") }
+        let _ = db.exec_params("INSERT INTO transfusion_app_migrations(app_label,name,checksum,applied_at) VALUES(?,?,?,?)",
+            [.Text(std.bytes.of_str(n.migration.app)),.Text(std.bytes.of_str(n.migration.name)),.Text(std.bytes.of_str(n.checksum)),.Int(now)]) catch { _ => return .Err("cannot record '${n.key}'") }
+        count += 1u64
+    }
+    .Ok(count)
+}
+
+fn apply_migration_graph(mut db: bsqlite.Database, apps_dir: str) -> Result<u64,str> needs { std.sys.Fs, std.sys.Clock } {
+    let nodes = graph_plan(apps_dir)?
+    let now = unix_now_s()
+    let reason = ""
+    let count = db.transaction_immediate() { tx =>
+        match apply_graph_batch(mut tx, nodes.view_of(), now) {
+            .Ok(n) => n,
+            .Err(e) => { reason = move e; fail bsqlite.Error.Usage },
+        }
+    } catch { _ => return .Err(if reason.is_empty() { "migration transaction failed" } else { move reason }) }
+    .Ok(count)
+}
+
+fn rollback_graph_batch(mut db: bsqlite.Database, nodes: [MigrationNode], app: str, version: i64) -> Result<u64,str> needs { std.sys.Fs } {
+    let applied = recorded_graph(mut db, nodes)?
+    let found = version == 0i64
+    let app_found = false
+    let selected = Map.new<str,bool>()
+    for i: u64 in 0..nodes.len() {
+        let n = nodes[i]
+        if n.migration.app != app { continue }
+        app_found = true
+        if n.migration.version == version {
+            found = true
+            if !(applied.lookup(n.key) ?? false) { return .Err("target is not applied; run migrate to apply forward") }
+        }
+        if n.migration.version > version && (applied.lookup(n.key) ?? false) { selected.insert(n.key.clone(),true) }
+    }
+    if !found || !app_found { return .Err("unknown migration target") }
+    for i: u64 in 0..nodes.len() {
+        let n = nodes[i]
+        if !(applied.lookup(n.key) ?? false) || (selected.lookup(n.key) ?? false) { continue }
+        for j: u64 in 0..n.depends.len() {
+            if selected.lookup(n.depends[j]) ?? false { return .Err("rollback would break applied dependent '${n.key}'") }
+        }
+    }
+    let count: u64 = 0u64
+    let i = nodes.len()
+    while i > 0u64 {
+        i -= 1u64
+        let n = nodes[i]
+        if !(selected.lookup(n.key) ?? false) { continue }
+        let path = n.migration.path
+        let down_path = "${path[0u64..path.len()-4u64]}.down.sql"
+        let sql = read_app_migration(down_path)?
+        validate_app_migration_sql(sql,down_path)?
+        let _ = db.exec(sql) catch { e => return .Err("rollback '${n.key}' failed (${bsqlite.error_text(e)})") }
+        let _ = db.exec_params("DELETE FROM transfusion_app_migrations WHERE app_label=? AND name=?",
+            [.Text(std.bytes.of_str(n.migration.app)),.Text(std.bytes.of_str(n.migration.name))]) catch { _ => return .Err("cannot remove ledger entry") }
+        count += 1u64
+    }
+    .Ok(count)
+}
+
+pub fn rollback_app_graph(mut db: bsqlite.Database, apps_dir: str, app: str, raw_version: str) -> Result<u64,str> needs { std.sys.Fs } {
+    if !is_valid_ident(app,2u64,41u64) { return .Err("invalid app name") }
+    let version = if raw_version == "zero" { 0i64 } else { std.num.parse_i64(raw_version) catch { _ => return .Err("target must be a migration number or zero") } }
+    if version < 0i64 || version > 9999i64 { return .Err("invalid target version") }
+    let nodes = graph_plan(apps_dir)?
+    let reason = ""
+    let count = db.transaction_immediate() { tx =>
+        match rollback_graph_batch(mut tx, nodes.view_of(), app, version) {
+            .Ok(n) => n,
+            .Err(e) => { reason = move e; fail bsqlite.Error.Usage },
+        }
+    } catch { _ => return .Err(if reason.is_empty() { "rollback transaction failed" } else { move reason }) }
+    .Ok(count)
+}

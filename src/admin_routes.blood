@@ -89,16 +89,86 @@ fn parse_app_model_tail(path: str) -> Option<(str, str, str)> {
     .Some((move app, move model, tail.to_str() ?? ""))
 }
 
-fn parse_inline_child_from_tail(tail: str) -> Option<(i64, str)> {
-    // Expects "/<id>/inlines/<child>/add"
-    if !tail.starts_with("/") || !tail.ends_with("/add") { return .None }
-    let inner = tail[1u64..tail.len()].clone()
-    let segs = inner.split("/")
-    if segs.len() != 4u64 || segs[1] != "inlines" || segs[3] != "add" { return .None }
+fn parse_inline_child_from_tail(tail: str) -> Option<(i64, str, str, i64)> {
+    if !tail.starts_with("/") { return .None }
+    let segs = tail[1u64..tail.len()].clone().split("/")
+    if (segs.len() != 4u64 && segs.len() != 5u64) || segs[1] != "inlines" { return .None }
     if !is_ascii_digits(segs[0]) { return .None }
     let pid = std.num.parse_i64(segs[0]) catch { _ => return .None }
     if pid <= 0i64 { return .None }
-    .Some((pid, segs[2].clone()))
+    if segs.len() == 4u64 && segs[3] == "add" {
+        return .Some((pid, segs[2].clone(), "add", 0i64))
+    }
+    if segs.len() != 5u64 || !is_ascii_digits(segs[3]) || !(segs[4] == "change" || segs[4] == "delete") {
+        return .None
+    }
+    let cid = std.num.parse_i64(segs[3]) catch { _ => return .None }
+    if cid <= 0i64 { return .None }
+    .Some((pid, segs[2].clone(), segs[4].clone(), cid))
+}
+
+fn save_admin_model_form(
+    mut h: TransfusionApp,
+    spec: ModelAdminSpec,
+    form: Map<str, str>,
+    files: [UploadedFile],
+    auth: AuthResult,
+    editing_id: Option<i64>,
+) -> Result<i64, FormState> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let (assigns, state) = validate_model_form_uploads(mut h.db, spec, form, auth.tenant_id, editing_id, files)?
+    let saved_paths = Vec.new<str>()
+    match persist_admin_model_form(mut h, spec, move assigns, files, auth, editing_id, mut saved_paths) {
+        .Ok(id) => .Ok(id),
+        .Err(e) => {
+            for i: u64 in 0..saved_paths.len() {
+                let _ = try std.sys.Fs.remove(saved_paths[i])
+            }
+            state.non_field_errors.push(move e)
+            .Err(move state)
+        },
+    }
+}
+
+fn persist_admin_model_form(
+    mut h: TransfusionApp,
+    spec: ModelAdminSpec,
+    move assigns: Vec<transfusion_orm.Assignment>,
+    files: [UploadedFile],
+    auth: AuthResult,
+    editing_id: Option<i64>,
+    mut saved_paths: Vec<str>,
+) -> Result<i64, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if !files.is_empty() {
+        if h.cfg.media_dir.trim().is_empty() { return .Err("Uploads are disabled.") }
+        let dir = tenant_media_dir(h.cfg.media_dir, auth.tenant_id)?
+        for i: u64 in 0..files.len() {
+            let file = files[i]
+            let name = save_uploaded_file(dir, file)?
+            saved_paths.push(join_path(dir, name))
+            for j: u64 in 0..assigns.len() {
+                if assigns[j].col == file.field_name {
+                    assigns[j].val = .Text(move name)
+                    break
+                }
+            }
+        }
+    }
+    if editing_id is .Some(id) {
+        registry_update_row(mut h.db, spec, id, move assigns, auth.actor, auth.tenant_id)?
+        .Ok(id)
+    } else {
+        registry_create_row(mut h.db, spec, move assigns, auth.actor, auth.tenant_id)
+    }
+}
+
+fn inline_error_message(state: FormState) -> str {
+    let keys = state.field_errors.keys()
+    if !keys.is_empty() {
+        let name = keys[0]
+        return "${name}: ${state.field_errors.lookup(name) ?? "Invalid value."}"
+    }
+    if state.non_field_errors.len() > 0u64 { return state.non_field_errors[0].clone() }
+    "Invalid inline form."
 }
 
 fn handle_model_admin_route(
@@ -109,6 +179,7 @@ fn handle_model_admin_route(
     query: str,
     form: Map<str, str>,
     multi: Map<str, Vec<str>>,
+    files: [UploadedFile],
     auth: AuthResult,
     flash_msg: str,
     had_flash: bool,
@@ -116,7 +187,7 @@ fn handle_model_admin_route(
     date: [u8],
     close: bool,
     mut tx: std.bytes.Bytes,
-) -> bool needs { std.sys.Fs, std.sys.Clock } {
+) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let base = spec.admin_base_url()
     let tenant = auth.tenant_id.clone()
     let can_view = user_has_model_perm(mut h.db, auth, spec.app_label, spec.model_name, "view")
@@ -172,31 +243,17 @@ fn handle_model_admin_route(
             return true
         }
         if m is .Get {
-            let defaults = FormState.empty()
-            if spec.app_label == "workspace" && spec.model_name == "items" {
-                defaults.values.insert("status", "open")
-                defaults.values.insert("priority", "3")
-            }
+            let defaults = model_add_defaults(spec)
             let html_out = render_model_add_page(mut h.db, h.registry, spec, auth.actor, auth.role, tenant, auth.csrf_token, flash_msg, defaults)
             write_admin_html(mut tx, 200u16, html_out, had_flash, h.cfg.cookie_secure, request_id, date, close)
             return true
         }
         if m is .Post {
-            match validate_model_form(mut h.db, spec, form, tenant, .None) {
-                .Ok(assigns) => {
-                    match registry_create_row(mut h.db, spec, move assigns, auth.actor, tenant) {
-                        .Ok(new_id) => {
-                            h.query_cache.clear()
-                            let _ = try record_audit(mut h.db, request_id, auth.actor, "admin.create_${spec.model_name}", spec.model.table, "${new_id}", false, 303u16)
-                            redirect_with_flash(mut tx, base, "${spec.verbose_name} #${new_id} created.", h.cfg.cookie_secure, request_id, date, close)
-                        },
-                        .Err(em) => {
-                            let fs = FormState.from_values(form.clone())
-                            fs.non_field_errors.push(em)
-                            let html_out = render_model_add_page(mut h.db, h.registry, spec, auth.actor, auth.role, tenant, auth.csrf_token, "", fs)
-                            write_admin_html(mut tx, 400u16, html_out, had_flash, h.cfg.cookie_secure, request_id, date, close)
-                        },
-                    }
+            match save_admin_model_form(mut h, spec, form, files, auth, .None) {
+                .Ok(new_id) => {
+                    h.query_cache.clear()
+                    let _ = try record_audit(mut h.db, request_id, auth.actor, "admin.create_${spec.model_name}", spec.model.table, "${new_id}", false, 303u16)
+                    redirect_with_flash(mut tx, base, "${spec.verbose_name} #${new_id} created.", h.cfg.cookie_secure, request_id, date, close)
                 },
                 .Err(fs) => {
                     let html_out = render_model_add_page(mut h.db, h.registry, spec, auth.actor, auth.role, tenant, auth.csrf_token, "", fs)
@@ -234,33 +291,55 @@ fn handle_model_admin_route(
         return true
     }
 
-    // Inline child creation POST /:id/inlines/:child/add
-    if m is .Post {
-        if parse_inline_child_from_tail(tail) is .Some((pid, child_name)) {
-            if child_name == "items" && spec.app_label == "workspace" && spec.model_name == "projects" {
-                if !user_has_model_perm(mut h.db, auth, "workspace", "items", "add") {
-                    write_html_response(mut tx, 403u16, "<h1>403 Forbidden</h1><p>Missing add permission for items.</p>", request_id, [], date, close)
+    if m is .Post && parse_inline_child_from_tail(tail) is .Some((pid, child_name, action, cid)) {
+        for i: u64 in 0..spec.inlines.len() {
+            let inl = spec.inlines[i]
+            if inline_route_name(inl) != child_name { continue }
+            let .Some(child_spec) = inline_child_spec(h.registry, spec, inl) else { continue }
+            if (!can_view && !can_change) ||
+                !user_has_model_perm(mut h.db, auth, inl.child_app, inl.child_model, action) {
+                write_html_response(mut tx, 403u16, "<h1>403 Forbidden</h1><p>Missing inline permission.</p>", request_id, [], date, close)
+                return true
+            }
+            if !(registry_get_row(mut h.db, spec, pid, tenant) is .Ok(.Some(_))) {
+                write_html_response(mut tx, 404u16, "<h1>404 Not Found</h1>", request_id, [], date, close)
+                return true
+            }
+            if cid > 0i64 {
+                let child = registry_get_row(mut h.db, child_spec, cid, tenant)
+                if !(child is .Ok(.Some(row)) && row.lookup(inl.fk_col) == .Some("${pid}")) {
+                    write_html_response(mut tx, 404u16, "<h1>404 Not Found</h1>", request_id, [], date, close)
                     return true
                 }
-                let child_spec = workspace_items_admin()
-                let child_form = Map.new<str, str>()
-                child_form.insert("title", form.lookup("title") ?? "")
-                child_form.insert("status", form.lookup("status") ?? "open")
-                child_form.insert("priority", form.lookup("priority") ?? "3")
-                child_form.insert("project_id", "${pid}")
-                child_form.insert("notes", form.lookup("notes") ?? "")
-                match validate_model_form(mut h.db, child_spec, child_form, tenant, .None) {
-                    .Ok(assigns) => match registry_create_row(mut h.db, child_spec, move assigns, auth.actor, tenant) {
-                        .Ok(cid) => {
-                            h.query_cache.clear()
-                            redirect_with_flash(mut tx, "${base}/${pid}/change", "Related Item #${cid} added.", h.cfg.cookie_secure, request_id, date, close)
-                        },
-                        .Err(em) => redirect_with_flash(mut tx, "${base}/${pid}/change", "Could not add item: ${em}", h.cfg.cookie_secure, request_id, date, close),
+            }
+            let location = "${base}/${pid}/change"
+            if action == "delete" {
+                match registry_delete_row(mut h.db, child_spec, cid, auth.actor, tenant) {
+                    .Ok(true) => {
+                        h.query_cache.clear()
+                        redirect_with_flash(mut tx, location, "${child_spec.verbose_name} #${cid} deleted.", h.cfg.cookie_secure, request_id, date, close)
                     },
-                    .Err(_) => redirect_with_flash(mut tx, "${base}/${pid}/change", "Invalid inline item fields.", h.cfg.cookie_secure, request_id, date, close),
+                    _ => redirect_with_flash(mut tx, location, "Could not delete related ${child_spec.verbose_name}.", h.cfg.cookie_secure, request_id, date, close),
                 }
                 return true
             }
+            let child_form = if action == "add" { model_add_defaults(child_spec).values } else { Map.new<str, str>() }
+            let form_keys = form.keys()
+            for i: u64 in 0..form_keys.len() {
+                let name = form_keys[i]
+                if form.lookup(name) is .Some(value) { child_form.insert(name.clone(), move value) }
+            }
+            child_form.insert(inl.fk_col.clone(), "${pid}")
+            let editing_id: Option<i64> = if action == "change" { .Some(cid) } else { .None }
+            match save_admin_model_form(mut h, child_spec, child_form, files, auth, editing_id) {
+                .Ok(id) => {
+                    h.query_cache.clear()
+                    let verb = if action == "add" { "added" } else { "updated" }
+                    redirect_with_flash(mut tx, location, "Related ${child_spec.verbose_name} #${id} ${verb}.", h.cfg.cookie_secure, request_id, date, close)
+                },
+                .Err(state) => redirect_with_flash(mut tx, location, inline_error_message(state), h.cfg.cookie_secure, request_id, date, close),
+            }
+            return true
         }
     }
 
@@ -299,7 +378,7 @@ fn handle_model_admin_route(
                 },
             }
             let fs = FormState.from_values(move existing)
-            let html_out = render_model_change_page(mut h.db, h.registry, spec, oid, auth.actor, auth.role, tenant, auth.csrf_token, flash_msg, fs, can_delete)
+            let html_out = render_model_change_page_for_actor(mut h.db, h.registry, spec, oid, auth, flash_msg, fs, can_delete)
             write_admin_html(mut tx, 200u16, html_out, had_flash, h.cfg.cookie_secure, request_id, date, close)
             return true
         }
@@ -315,22 +394,14 @@ fn handle_model_admin_route(
                     return true
                 },
             }
-            match validate_model_form(mut h.db, spec, form, tenant, .Some(oid)) {
-                .Ok(assigns) => match registry_update_row(mut h.db, spec, oid, move assigns, auth.actor, tenant) {
-                    .Ok(_) => {
-                        h.query_cache.clear()
-                        let _ = try record_audit(mut h.db, request_id, auth.actor, "admin.change_${spec.model_name}", spec.model.table, "${oid}", false, 303u16)
-                        redirect_with_flash(mut tx, "${base}/${oid}/change", "${spec.verbose_name} #${oid} saved.", h.cfg.cookie_secure, request_id, date, close)
-                    },
-                    .Err(em) => {
-                        let fs = FormState.from_values(form.clone())
-                        fs.non_field_errors.push(em)
-                        let html_out = render_model_change_page(mut h.db, h.registry, spec, oid, auth.actor, auth.role, tenant, auth.csrf_token, "", fs, can_delete)
-                        write_admin_html(mut tx, 400u16, html_out, had_flash, h.cfg.cookie_secure, request_id, date, close)
-                    },
+            match save_admin_model_form(mut h, spec, form, files, auth, .Some(oid)) {
+                .Ok(_) => {
+                    h.query_cache.clear()
+                    let _ = try record_audit(mut h.db, request_id, auth.actor, "admin.change_${spec.model_name}", spec.model.table, "${oid}", false, 303u16)
+                    redirect_with_flash(mut tx, "${base}/${oid}/change", "${spec.verbose_name} #${oid} saved.", h.cfg.cookie_secure, request_id, date, close)
                 },
                 .Err(fs) => {
-                    let html_out = render_model_change_page(mut h.db, h.registry, spec, oid, auth.actor, auth.role, tenant, auth.csrf_token, "", fs, can_delete)
+                    let html_out = render_model_change_page_for_actor(mut h.db, h.registry, spec, oid, auth, "", fs, can_delete)
                     write_admin_html(mut tx, 400u16, html_out, had_flash, h.cfg.cookie_secure, request_id, date, close)
                 },
             }
@@ -547,7 +618,14 @@ fn handle_admin_route(
             redirect_with_flash(mut tx, "/admin", "No file uploaded.", h.cfg.cookie_secure, request_id, date, close)
             return
         }
-        match save_uploaded_file(h.cfg.media_dir, uploaded_files[0]) {
+        let dir = match tenant_media_dir(h.cfg.media_dir, auth.tenant_id) {
+            .Ok(d) => move d,
+            .Err(e) => {
+                redirect_with_flash(mut tx, "/admin", "Upload failed: ${e}", h.cfg.cookie_secure, request_id, date, close)
+                return
+            },
+        }
+        match save_uploaded_file(dir, uploaded_files[0]) {
             .Ok(saved) => {
                 let _ = try record_audit(mut h.db, request_id, auth.actor, "admin.upload", "media", saved, false, 303u16)
                 redirect_with_flash(mut tx, "/admin", "Uploaded ${saved}.", h.cfg.cookie_secure, request_id, date, close)
@@ -561,14 +639,14 @@ fn handle_admin_route(
     if path == "/admin/projects" || path.starts_with("/admin/projects/") {
         let tail = if path == "/admin/projects" { "" } else { path[15u64..path.len()].clone() }
         let spec = workspace_projects_admin()
-        if handle_model_admin_route(mut h, spec, tail, m, query, form, multi, auth, flash_msg, had_flash, request_id, date, close, mut tx) {
+        if handle_model_admin_route(mut h, spec, tail, m, query, form, multi, uploaded_files.view_of(), auth, flash_msg, had_flash, request_id, date, close, mut tx) {
             return
         }
     }
     if path == "/admin/items" || path.starts_with("/admin/items/") {
         let tail = if path == "/admin/items" { "" } else { path[12u64..path.len()].clone() }
         let spec = workspace_items_admin()
-        if handle_model_admin_route(mut h, spec, tail, m, query, form, multi, auth, flash_msg, had_flash, request_id, date, close, mut tx) {
+        if handle_model_admin_route(mut h, spec, tail, m, query, form, multi, uploaded_files.view_of(), auth, flash_msg, had_flash, request_id, date, close, mut tx) {
             return
         }
     }
@@ -894,7 +972,7 @@ fn handle_admin_route(
     // Generic registered model routes: /admin/:app/:model/*
     if parse_app_model_tail(path) is .Some((app_lbl, model_nm, tail)) {
         if h.registry.find_model(app_lbl, model_nm) is .Some(spec) {
-            if handle_model_admin_route(mut h, spec, tail, m, query, form, multi, auth, flash_msg, had_flash, request_id, date, close, mut tx) {
+            if handle_model_admin_route(mut h, spec, tail, m, query, form, multi, uploaded_files.view_of(), auth, flash_msg, had_flash, request_id, date, close, mut tx) {
                 return
             }
         }

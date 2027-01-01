@@ -23,6 +23,15 @@ pub fn FormState.from_values(move values: Map<str, str>) -> FormState {
     }
 }
 
+fn model_add_defaults(spec: ModelAdminSpec) -> FormState {
+    let state = FormState.empty()
+    if spec.app_label == "workspace" && spec.model_name == "items" {
+        state.values.insert("status", "open")
+        state.values.insert("priority", "3")
+    }
+    move state
+}
+
 pub fn FormState.has_errors(fs: FormState) -> bool {
     !fs.field_errors.keys().is_empty() || !fs.non_field_errors.is_empty()
 }
@@ -62,12 +71,68 @@ pub fn validate_model_form(
     tenant_id: str,
     editing_id: Option<i64>,
 ) -> Result<Vec<transfusion_orm.Assignment>, FormState> needs { std.sys.Fs } {
+    match validate_model_form_uploads(mut db, spec, submitted, tenant_id, editing_id, []) {
+        .Ok((assigns, _)) => .Ok(move assigns),
+        .Err(state) => .Err(move state),
+    }
+}
+
+fn model_accepts_files(spec: ModelAdminSpec) -> bool {
+    for i: u64 in 0..spec.field_specs.len() {
+        if spec.field_specs[i].editable && (spec.field_specs[i].widget is .File) { return true }
+    }
+    false
+}
+
+fn validate_model_form_uploads(
+    mut db: bsqlite.Database,
+    spec: ModelAdminSpec,
+    submitted: Map<str, str>,
+    tenant_id: str,
+    editing_id: Option<i64>,
+    files: [UploadedFile],
+) -> Result<(Vec<transfusion_orm.Assignment>, FormState), FormState> needs { std.sys.Fs } {
+    let existing = Map.new<str, str>()
+    if model_accepts_files(spec) && editing_id is .Some(id) {
+        if registry_get_row(mut db, spec, id, tenant_id) is .Ok(.Some(row)) {
+            existing = move row
+        }
+    }
+    let uploads = Map.new<str, str>()
+    let upload_errors = Map.new<str, str>()
+    let file_messages = Vec.new<str>()
+    for i: u64 in 0..files.len() {
+        let name = files[i].field_name
+        let field = spec.find_field_spec(name)
+        if field is .Some(fs) && fs.editable && (fs.widget is .File) {
+            if uploads.lookup(name) is .Some(_) {
+                upload_errors.insert(name.clone(), "Choose only one file.")
+            } else {
+                uploads.insert(name.clone(), files[i].filename.clone())
+            }
+        } else {
+            file_messages.push("The form received an unexpected file.")
+        }
+    }
     let preserved = Map.new<str, str>()
     let normalized = Map.new<str, str>()
     for i: u64 in 0..spec.field_specs.len() {
         let fs = spec.field_specs[i]
         if !fs.editable { continue }
         let raw_opt = submitted.lookup(fs.name)
+        if fs.widget is .File {
+            let current = existing.lookup(fs.name) ?? ""
+            let sent = (raw_opt ?? "").trim()
+            if !sent.is_empty() && sent != current {
+                upload_errors.insert(fs.name.clone(), "Attach a file using multipart form data.")
+            }
+            preserved.insert(fs.name.clone(), current.clone())
+            let new_value = uploads.lookup(fs.name) ?? current
+            if !new_value.is_empty() {
+                normalized.insert(fs.name.clone(), move new_value)
+            }
+            continue
+        }
         if fs.widget is .Checkbox {
             let low = std.text.ascii_lower_str((raw_opt ?? "").trim())
             let on = low == "1" || low == "on" || low == "true" || low == "yes"
@@ -92,6 +157,13 @@ pub fn validate_model_form(
         state.field_errors.insert(iss.field, iss.message)
     }
 
+    let error_keys = upload_errors.keys()
+    for i: u64 in 0..error_keys.len() {
+        let name = error_keys[i]
+        state.field_errors.insert(name.clone(), upload_errors.lookup(name) ?? "Invalid upload.")
+    }
+    state.non_field_errors = move file_messages
+
     let assigns = Vec.new<transfusion_orm.Assignment>()
     for i: u64 in 0..spec.field_specs.len() {
         let fs = spec.field_specs[i]
@@ -99,6 +171,14 @@ pub fn validate_model_form(
         if state.field_errors.lookup(fs.name) is .Some(_) { continue }
         let .Some(orm_f) = spec.model.find_field(fs.name) else { continue }
         let raw_val = state.values.lookup(fs.name) ?? ""
+        if fs.widget is .File {
+            if vd.get_str(fs.name) is .Some(filename) {
+                assigns.push(transfusion_orm.Assignment { col: fs.name.clone(), val: .Text(move filename) })
+            } else if fs.nullable {
+                assigns.push(transfusion_orm.Assignment { col: fs.name.clone(), val: .Null })
+            }
+            continue
+        }
         if fs.nullable && raw_val.trim().is_empty() {
             assigns.push(transfusion_orm.Assignment { col: fs.name.clone(), val: .Null })
             continue
@@ -149,7 +229,7 @@ pub fn validate_model_form(
     if state.has_errors() {
         .Err(move state)
     } else {
-        .Ok(move assigns)
+        .Ok((move assigns, move state))
     }
 }
 
@@ -175,6 +255,21 @@ pub fn render_model_form_html(
     submit_label: str,
     cancel_url: str,
 ) -> str needs { std.sys.Fs } {
+    render_model_form_with_hidden_field(mut db, spec, form_id, action_url, csrf_token, state, tenant_id, submit_label, cancel_url, "")
+}
+
+fn render_model_form_with_hidden_field(
+    mut db: bsqlite.Database,
+    spec: ModelAdminSpec,
+    form_id: str,
+    action_url: str,
+    csrf_token: str,
+    state: FormState,
+    tenant_id: str,
+    submit_label: str,
+    cancel_url: str,
+    hidden_field: str,
+) -> str needs { std.sys.Fs } {
     let out = std.bytes.Bytes.new()
     if !state.non_field_errors.is_empty() {
         out.push_str("<div class=\"err\" role=\"alert\">")
@@ -187,20 +282,21 @@ pub fn render_model_form_html(
     if !state.field_errors.keys().is_empty() {
         out.push_str("<div class=\"err\" role=\"alert\">Please correct the highlighted errors below.</div>")
     }
-    out.push_str("<form id=\"${html.escape_attr(form_id)}\" method=\"post\" action=\"${html.escape_attr(action_url)}\" class=\"model-form\">")
+    let encoding = if model_accepts_files(spec) { " enctype=\"multipart/form-data\"" } else { "" }
+    out.push_str("<form id=\"${html.escape_attr(form_id)}\" method=\"post\" action=\"${html.escape_attr(action_url)}\" class=\"model-form\"${encoding}>")
     out.push_str("<input type=\"hidden\" name=\"csrf_token\" value=\"${html.escape_attr(csrf_token)}\">")
 
     for i: u64 in 0..spec.field_specs.len() {
         let fs = spec.field_specs[i]
-        if !fs.editable { continue }
+        if !fs.editable || fs.name == hidden_field { continue }
         let rule_opt = find_schema_rule(spec.schema, fs.name)
         let is_req = match rule_opt { .Some(r) => r.required, .None => false }
         let cur_val = state.values.lookup(fs.name) ?? ""
         let err_opt = state.field_errors.lookup(fs.name)
         let has_err = err_opt is .Some(_)
-        let id_attr = "f-${fs.name}"
-        let hint_id = "f-${fs.name}-hint"
-        let err_id = "f-${fs.name}-err"
+        let id_attr = "${html.escape_attr(form_id)}-${html.escape_attr(fs.name)}"
+        let hint_id = "${id_attr}-hint"
+        let err_id = "${id_attr}-err"
 
         let desc = std.bytes.Bytes.new()
         if !fs.help_text.is_empty() { desc.push_str(hint_id) }
@@ -231,7 +327,7 @@ pub fn render_model_form_html(
                 out.push_str("</div>")
             },
             .Select => {
-                if fs.choices.len() >= 2u64 && fs.choices.len() <= 5u64 {
+                if !fs.nullable && fs.choices.len() >= 2u64 && fs.choices.len() <= 5u64 {
                     out.push_str("<fieldset class=\"${wrap_cls} radio-group\"${aria_desc}><legend>${html.escape_text(fs.label)}${req_mark}</legend>")
                     if !fs.help_text.is_empty() {
                         out.push_str("<span id=\"${hint_id}\" class=\"hint\">${html.escape_text(fs.help_text)}</span>")
@@ -240,8 +336,8 @@ pub fn render_model_form_html(
                     for ci: u64 in 0..fs.choices.len() {
                         let ch = fs.choices[ci]
                         let rid = "${id_attr}-${ci}"
-                        let sel = cur_val == ch || (cur_val.is_empty() && ci == 0u64)
-                        out.push_str("<label class=\"radio-opt\" for=\"${rid}\"><input id=\"${rid}\" type=\"radio\" name=\"${html.escape_attr(fs.name)}\" value=\"${html.escape_attr(ch)}\"${if sel { " checked" } else { "" }}${aria_inv}><span>${html.escape_text(ch)}</span></label>")
+                        let sel = cur_val == ch || (!is_req && cur_val.is_empty() && ci == 0u64)
+                        out.push_str("<label class=\"radio-opt\" for=\"${rid}\"><input id=\"${rid}\" type=\"radio\" name=\"${html.escape_attr(fs.name)}\" value=\"${html.escape_attr(ch)}\"${if sel { " checked" } else { "" }}${req_attr}${aria_inv}><span>${html.escape_text(ch)}</span></label>")
                     }
                     out.push_str("</div>")
                     if err_opt is .Some(em) {
@@ -254,6 +350,9 @@ pub fn render_model_form_html(
                         out.push_str("<span id=\"${hint_id}\" class=\"hint\">${html.escape_text(fs.help_text)}</span>")
                     }
                     out.push_str("<select id=\"${id_attr}\" name=\"${html.escape_attr(fs.name)}\"${req_attr}${aria_desc}${aria_inv}>")
+                    if fs.nullable || is_req {
+                        out.push_str("<option value=\"\">${if fs.nullable { "-- None --" } else { "-- Select --" }}</option>")
+                    }
                     for ci: u64 in 0..fs.choices.len() {
                         let ch = fs.choices[ci]
                         let sel = if cur_val == ch { " selected" } else { "" }
@@ -276,13 +375,40 @@ pub fn render_model_form_html(
                 if fs.nullable {
                     let none_sel = if cur_val.is_empty() { " selected" } else { "" }
                     out.push_str("<option value=\"\"${none_sel}>-- None --</option>")
+                } else {
+                    out.push_str("<option value=\"\">-- Select --</option>")
                 }
+                let listed = false
                 for oi: u64 in 0..opts.len() {
                     let oid = "${opts[oi].0}"
-                    let sel = if cur_val == oid { " selected" } else { "" }
+                    let sel = if cur_val == oid {
+                        listed = true
+                        " selected"
+                    } else { "" }
                     out.push_str("<option value=\"${oid}\"${sel}>${html.escape_text(opts[oi].1)} (#${oid})</option>")
                 }
+                if !listed && !cur_val.is_empty() && !has_err {
+                    let id = std.num.parse_i64(cur_val) catch { _ => 0i64 }
+                    if fk_record_exists(mut db, fs.fk_table, id, tenant_id, fs.fk_tenant_scoped) {
+                        out.push_str("<option value=\"${id}\" selected>Current selection (#${id})</option>")
+                    }
+                }
                 out.push_str("</select>")
+                if err_opt is .Some(em) {
+                    out.push_str("<div id=\"${err_id}\" class=\"field-err\">Error: ${html.escape_text(em)}</div>")
+                }
+                out.push_str("</div>")
+            },
+            .File => {
+                out.push_str("<div class=\"${wrap_cls}\"><label for=\"${id_attr}\">${html.escape_text(fs.label)}${req_mark}</label>")
+                if !cur_val.is_empty() {
+                    out.push_str("<p class=\"hint\">Current file <a href=\"/media/${html.escape_attr(cur_val)}\">${html.escape_text(cur_val)}</a></p>")
+                }
+                if !fs.help_text.is_empty() {
+                    out.push_str("<span id=\"${hint_id}\" class=\"hint\">${html.escape_text(fs.help_text)}</span>")
+                }
+                let file_required = if cur_val.is_empty() { req_attr } else { "" }
+                out.push_str("<input id=\"${id_attr}\" type=\"file\" name=\"${html.escape_attr(fs.name)}\"${file_required}${aria_desc}${aria_inv}>")
                 if err_opt is .Some(em) {
                     out.push_str("<div id=\"${err_id}\" class=\"field-err\">Error: ${html.escape_text(em)}</div>")
                 }

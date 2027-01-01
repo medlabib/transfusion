@@ -37,7 +37,105 @@ fn title_label(snake: str) -> str {
     out.to_str() ?? snake.clone()
 }
 
+struct DeclarativeField {
+    name: str
+    kind: str
+    choices: Vec<str> = []
+    nullable: bool = false
+    fk_table: str = ""
+    fk_display: str = ""
+    fk_delete: str = ""
+}
+
+fn parse_declarative_fields(raw: str) -> Result<Vec<DeclarativeField>, str> {
+    let trimmed = raw.trim()
+    let entries = (if trimmed.is_empty() { "name:str" } else { trimmed }).split(",")
+    if entries.len() > MAX_SCAFFOLD_FIELDS {
+        return .Err("too many fields (max ${MAX_SCAFFOLD_FIELDS})")
+    }
+    let out = Vec.new<DeclarativeField>()
+    for i: u64 in 0..entries.len() {
+        let pair = entries[i].split(":")
+        if pair.len() != 2u64 {
+            return .Err("invalid field '${entries[i]}' (use name:type)")
+        }
+        let name = pair[0].trim()
+        let raw_kind = pair[1].trim()
+        let nullable = raw_kind.ends_with("?")
+        let kind = if nullable { raw_kind[0u64..raw_kind.len() - 1u64].trim() } else { raw_kind }
+        let field = DeclarativeField { name: name.clone(), kind: kind.clone(), nullable: nullable }
+        if kind.starts_with("fk(") && kind.ends_with(")") {
+            let args = kind[3u64..kind.len() - 1u64].clone().split("|")
+            if args.len() < 2u64 || args.len() > 3u64 {
+                return .Err("field '${name}' requires fk(table|display_column[|ON DELETE action])")
+            }
+            let table = args[0].trim()
+            let display = args[1].trim()
+            let policy = if args.len() == 3u64 { args[2].trim() } else { "RESTRICT" }
+            if !transfusion_orm.is_safe_ident(table) || table.starts_with("transfusion_") || table.starts_with("sqlite_") ||
+                !transfusion_orm.is_safe_ident(display) {
+                return .Err("field '${name}' has an invalid FK table or display column")
+            }
+            if !(policy == "RESTRICT" || policy == "NO ACTION" || policy == "CASCADE" || (nullable && policy == "SET NULL")) {
+                return .Err("field '${name}' has an invalid ON DELETE action (SET NULL requires a nullable field)")
+            }
+            field.kind = "fk"
+            field.fk_table = move table
+            field.fk_display = move display
+            field.fk_delete = move policy
+        } else if kind.starts_with("choices(") && kind.ends_with(")") {
+            let values = kind[8u64..kind.len() - 1u64].clone().split("|")
+            if values.len() > 32u64 {
+                return .Err("field '${name}' has too many choices (max 32)")
+            }
+            for j: u64 in 0..values.len() {
+                let value = values[j].trim()
+                if !is_valid_ident(value, 1u64, 64u64) || vec_contains_str(field.choices.view_of(), value) {
+                    return .Err("field '${name}' has an invalid or duplicate choice '${value}'")
+                }
+                field.choices.push(move value)
+            }
+            field.kind = "choices"
+        } else if kind != "file" && !is_allowed_field_type(kind) {
+            return .Err("unsupported field type '${kind}'")
+        }
+        if !is_valid_ident(name, 1u64, 41u64) || name == "tenant_id" || is_reserved_field(name) || is_reserved_keyword(name) {
+            return .Err("invalid or reserved field name '${name}'")
+        }
+        for j: u64 in 0..out.len() {
+            if out[j].name == name {
+                return .Err("duplicate field '${name}'")
+            }
+        }
+        if nullable && kind == "bool" {
+            return .Err("field '${name}' cannot use a nullable checkbox")
+        }
+        out.push(move field)
+    }
+    .Ok(move out)
+}
+
+fn declarative_choice_constraint(field: DeclarativeField) -> str {
+    if field.choices.is_empty() { return "" }
+    let out = std.bytes.Bytes.new()
+    out.push_str("${field.name} IN (")
+    for i: u64 in 0..field.choices.len() {
+        if i > 0u64 { out.push_str(", ") }
+        out.push_str("'${field.choices[i]}'")
+    }
+    out.push_str(")")
+    out.to_str() ?? ""
+}
+
 pub fn build_orm_model_from_fields(table: str, fields: [ScaffoldField], tenant_scoped: bool) -> Result<transfusion_orm.Model, str> {
+    let declarative = Vec.new<DeclarativeField>()
+    for i: u64 in 0..fields.len() {
+        declarative.push(DeclarativeField { name: fields[i].name.clone(), kind: fields[i].kind.clone() })
+    }
+    build_declarative_orm_model(table, declarative.view_of(), tenant_scoped)
+}
+
+fn build_declarative_orm_model(table: str, fields: [DeclarativeField], tenant_scoped: bool) -> Result<transfusion_orm.Model, str> {
     if !transfusion_orm.is_safe_ident(table) {
         return .Err("invalid table name '${table}'")
     }
@@ -49,22 +147,29 @@ pub fn build_orm_model_from_fields(table: str, fields: [ScaffoldField], tenant_s
     for i: u64 in 0..fields.len() {
         let sf = fields[i]
         let fkind: transfusion_orm.FieldKind = match sf.kind {
-            "int" => .Integer,
+            "int" | "fk" => .Integer,
             "bool" => .Bool,
             "float" => .Real,
             _ => .Text,
         }
-        let def_sql = match sf.kind {
-            "bool" => "0",
-            "int" => "0",
-            "float" => "0.0",
-            _ => "''",
+        let def_sql = if sf.nullable { "" } else {
+            match sf.kind {
+                "bool" | "int" => "0",
+                "float" => "0.0",
+                "fk" | "choices" | "file" => "",
+                _ => "''",
+            }
         }
         cols.push(transfusion_orm.Field {
             name: sf.name.clone(),
             kind: fkind,
             default_sql: def_sql,
             unique: sf.kind == "slug",
+            nullable: sf.nullable,
+            fk_table: sf.fk_table.clone(),
+            fk_col: if sf.kind == "fk" { "id" } else { "" },
+            fk_on_delete: sf.fk_delete.clone(),
+            check_sql: declarative_choice_constraint(sf),
         })
     }
     if tenant_scoped {
@@ -72,11 +177,44 @@ pub fn build_orm_model_from_fields(table: str, fields: [ScaffoldField], tenant_s
     }
     cols.push(transfusion_orm.Field { name: "created_at", kind: .Integer })
     cols.push(transfusion_orm.Field { name: "updated_at", kind: .Integer })
-    let m = transfusion_orm.Model { table: table.clone(), fields: move cols }
+    let m = transfusion_orm.Model {
+        table: table.clone(),
+        fields: move cols,
+        index_sql: if tenant_scoped { ["CREATE INDEX IF NOT EXISTS idx_${table}_tenant ON ${table}(tenant_id);"] } else { [] },
+    }
     if m.validate() is .Err(e) {
         return .Err(transfusion_orm.format_error(e))
     }
     .Ok(move m)
+}
+
+fn parse_declarative_inlines(raw: str) -> Result<Vec<InlineSpec>, str> {
+    let out = Vec.new<InlineSpec>()
+    if raw.trim().is_empty() { return .Ok(move out) }
+    let entries = raw.split(",")
+    if entries.len() > 16u64 { return .Err("too many inline declarations (max 16)") }
+    for i: u64 in 0..entries.len() {
+        let pair = entries[i].split(":")
+        if pair.len() != 2u64 { return .Err("invalid inline '${entries[i]}' (use app.model:fk_column)") }
+        let target = pair[0].trim().split(".")
+        let col = pair[1].trim()
+        if target.len() != 2u64 || !transfusion_orm.is_safe_ident(target[0]) ||
+            !transfusion_orm.is_safe_ident(target[1]) || !transfusion_orm.is_safe_ident(col) {
+            return .Err("invalid inline '${entries[i]}' (use app.model:fk_column)")
+        }
+        for j: u64 in 0..out.len() {
+            if out[j].child_app == target[0] && out[j].child_model == target[1] {
+                return .Err("duplicate inline '${target[0]}.${target[1]}'")
+            }
+        }
+        out.push(InlineSpec {
+            title: title_label(target[1]),
+            child_app: target[0].clone(),
+            child_model: target[1].clone(),
+            fk_col: move col,
+        })
+    }
+    .Ok(move out)
 }
 
 fn build_model_spec_from_manifest(app_dir_name: str, manifest: str) -> Result<ModelAdminSpec, str> {
@@ -89,12 +227,12 @@ fn build_model_spec_from_manifest(app_dir_name: str, manifest: str) -> Result<Mo
     if fields_raw.is_empty() {
         return .Err("app '${app_label}' has no declarative 'fields' entry in app.toml")
     }
-    let fields = parse_scaffold_fields(fields_raw)?
+    let fields = parse_declarative_fields(fields_raw)?
     let model_name_raw = extract_toml_str_val(manifest, "model")
     let model_name = if model_name_raw.is_empty() { app_label.clone() } else { model_name_raw }
     let table_raw = extract_toml_str_val(manifest, "table")
     let table_name = if table_raw.is_empty() { "${model_name}s" } else { table_raw }
-    let orm_model = build_orm_model_from_fields(table_name, fields.view_of(), true)?
+    let orm_model = build_declarative_orm_model(table_name, fields.view_of(), true)?
 
     let verbose_raw = extract_toml_str_val(manifest, "verbose_model")
     let verbose = if verbose_raw.is_empty() { title_label(model_name) } else { verbose_raw.clone() }
@@ -102,6 +240,7 @@ fn build_model_spec_from_manifest(app_dir_name: str, manifest: str) -> Result<Mo
     let plural = if plural_raw.is_empty() { "${verbose}s" } else { plural_raw }
 
     let rules = Vec.new<transfusion_schema.FieldRule>()
+    let inlines = parse_declarative_inlines(extract_toml_str_val(manifest, "inlines"))?
     let fspecs = Vec.new<AdminFieldSpec>()
     fspecs.push(AdminFieldSpec { name: "id", label: "ID", widget: .ReadOnly, editable: false, show_in_list: true })
     let primary_col = fields[0].name.clone()
@@ -117,12 +256,15 @@ fn build_model_spec_from_manifest(app_dir_name: str, manifest: str) -> Result<Mo
             "int" => transfusion_schema.FieldRule.int_field(sf.name, false, -9223372036854775807i64, 9223372036854775807i64),
             "float" => transfusion_schema.FieldRule.float_field(sf.name, false, -1.0e308, 1.0e308),
             "bool" => transfusion_schema.FieldRule.bool_field(sf.name, false, false),
-            "slug" => transfusion_schema.FieldRule.slug_field(sf.name, true, 64u64),
-            "email" => transfusion_schema.FieldRule.email_field(sf.name, true),
+            "fk" => transfusion_schema.FieldRule.int_field(sf.name, !sf.nullable, 1i64, 9223372036854775807i64),
+            "choices" => transfusion_schema.FieldRule.enum_field(sf.name, !sf.nullable, sf.choices.clone(), ""),
+            "file" => transfusion_schema.FieldRule.str_field(sf.name, !sf.nullable, 1u64, 128u64),
+            "slug" => transfusion_schema.FieldRule.slug_field(sf.name, !sf.nullable, 64u64),
+            "email" => transfusion_schema.FieldRule.email_field(sf.name, !sf.nullable),
             "url" => transfusion_schema.FieldRule.url_field(sf.name, false),
             "uuid" => transfusion_schema.FieldRule.uuid_field(sf.name, false),
             "text" => transfusion_schema.FieldRule.str_field(sf.name, false, 0u64, 32768u64),
-            _ => transfusion_schema.FieldRule.str_field(sf.name, true, 1u64, 240u64),
+            _ => transfusion_schema.FieldRule.str_field(sf.name, !sf.nullable, 1u64, 240u64),
         }
         rules.push(move rule)
         let widget: WidgetKind = match sf.kind {
@@ -134,6 +276,9 @@ fn build_model_spec_from_manifest(app_dir_name: str, manifest: str) -> Result<Mo
             "url" => .Url,
             "uuid" => .Uuid,
             "text" => .Textarea,
+            "fk" => .ForeignKey,
+            "choices" => .Select,
+            "file" => .File,
             _ => .Text,
         }
         let show_list = sf.kind != "text"
@@ -141,13 +286,17 @@ fn build_model_spec_from_manifest(app_dir_name: str, manifest: str) -> Result<Mo
             name: sf.name.clone(),
             label: lbl,
             widget: widget,
+            choices: sf.choices.clone(),
+            fk_table: sf.fk_table.clone(),
+            fk_display_col: sf.fk_display.clone(),
+            nullable: sf.nullable,
             show_in_list: show_list,
             unique: sf.kind == "slug",
         })
         if sf.kind == "str" || sf.kind == "text" || sf.kind == "slug" || sf.kind == "email" {
             auto_search.push(sf.name.clone())
         }
-        if sf.kind == "bool" {
+        if sf.kind == "bool" || sf.kind == "choices" || sf.kind == "fk" {
             auto_filters.push(sf.name.clone())
         }
         if sf.kind != "text" {
@@ -174,7 +323,7 @@ fn build_model_spec_from_manifest(app_dir_name: str, manifest: str) -> Result<Mo
         search_fields: move search_final,
         list_filter: move filter_final,
         sortable_fields: move auto_sorts,
-        inlines: [],
+        inlines: move inlines,
         tenant_scoped: true,
         builtin: false,
         has_timestamps: true,
@@ -235,6 +384,7 @@ pub fn load_apps_into_registry(raw_apps_dir: str, mut reg: AppRegistry) -> Vec<s
         }
     }
     sort_strings_asc(mut app_names)
+    let existing_models = reg.models.len()
     for i: u64 in 0..app_names.len() {
         let aname = app_names[i]
         let mpath = join_path(join_path(apps_dir, aname), "app.toml")
@@ -248,6 +398,15 @@ pub fn load_apps_into_registry(raw_apps_dir: str, mut reg: AppRegistry) -> Vec<s
                 }
             },
             .Err(e) => warnings.push("app '${aname}': ${e}"),
+        }
+    }
+    for i: u64 in existing_models..reg.models.len() {
+        let parent = reg.models[i]
+        for j: u64 in 0..parent.inlines.len() {
+            let inline = parent.inlines[j]
+            if inline_child_spec(reg, parent, inline) is .None {
+                warnings.push("app '${parent.app_label}': inline '${inline.child_app}.${inline.child_model}:${inline.fk_col}' has no matching child foreign key")
+            }
         }
     }
     move warnings
@@ -285,7 +444,7 @@ fn discover_app_migration_files(apps_dir: str) -> Vec<(str, str, str)> needs { s
         let sqls = Vec.new<str>()
         for j: u64 in 0..mlist.len() {
             let fnm = mlist[j].name
-            if fnm.ends_with(".sql") && !fnm.starts_with(".") {
+            if fnm.ends_with(".sql") && !fnm.ends_with(".down.sql") && !fnm.starts_with(".") {
                 sqls.push(fnm.clone())
             }
         }
@@ -300,35 +459,8 @@ fn discover_app_migration_files(apps_dir: str) -> Vec<(str, str, str)> needs { s
 }
 
 pub fn apply_app_migrations(mut db: bsqlite.Database, raw_apps_dir: str) -> Result<u64, str> needs { std.sys.Fs, std.sys.Clock } {
-    let t = raw_apps_dir.trim()
-    if t.is_empty() { return .Ok(0u64) }
-    let apps_dir = validate_safe_dir_path(t)?
-    let migs = discover_app_migration_files(apps_dir)
-    let applied: u64 = 0u64
-    let now = unix_now_s()
-    for i: u64 in 0..migs.len() {
-        let app_label = migs[i].0
-        let fname = migs[i].1
-        let fpath = migs[i].2
-        if app_migration_applied(mut db, app_label, fname) { continue }
-        let sql_text = read_bounded_file(fpath, MAX_APP_MIGRATION_BYTES)?
-        let checksum = body_sha256_hex(sql_text)
-        let ok = try {
-            db.transaction_immediate() { tx =>
-                let _ = tx.exec(sql_text)?
-                let _ = tx.exec_params(
-                    "INSERT INTO transfusion_app_migrations (app_label, name, checksum, applied_at) VALUES (?, ?, ?, ?)",
-                    [.Text(std.bytes.of_str(app_label)), .Text(std.bytes.of_str(fname)), .Text(std.bytes.of_str(checksum)), .Int(now)],
-                )?
-                true
-            }?
-        } catch { _ => false }
-        if !ok {
-            return .Err("failed applying migration ${app_label}/${fname}")
-        }
-        applied += 1u64
-    }
-    .Ok(applied)
+    if raw_apps_dir.trim().is_empty() { return .Ok(0u64) }
+    apply_migration_graph(mut db, raw_apps_dir)
 }
 
 pub fn migrate_all(mut db: bsqlite.Database, apps_dir: str) -> Result<(i64, u64), str> needs { std.sys.Fs, std.sys.Clock } {

@@ -1,0 +1,102 @@
+/// Native, bounded content-addressed static asset collection.
+namespace transfusion
+
+struct StaticAsset {
+    path: str
+    fingerprint: str
+    bytes: Vec<u8>
+}
+
+fn checked_asset_directory(raw: str) -> Result<str,str> needs { std.sys.Fs } {
+    let base = validate_safe_dir_path(raw)?
+    let cur = if base.starts_with("/") { "/" } else { "." }
+    let segments = base.split("/")
+    for i: u64 in 0..segments.len() {
+        if segments[i].is_empty() || segments[i] == "." { continue }
+        cur = join_path(cur, segments[i])
+        reject_if_symlink(cur)?
+    }
+    .Ok(base)
+}
+
+fn collect_asset_tree(source: str) -> Result<Vec<StaticAsset>,str> needs { std.sys.Fs } {
+    let root = checked_asset_directory(source)?
+    reject_if_symlink(root)?
+    let stack = Vec.new<(str,u64)>()
+    stack.push(("",0u64))
+    let assets = Vec.new<StaticAsset>()
+    let total: u64 = 0u64
+    let count: u64 = 0u64
+    while !stack.is_empty() {
+        let (base,depth) = stack.pop() catch { _ => break }
+        let dir = if base.is_empty() { root.clone() } else { check_no_symlinks_under(root,base)? }
+        let entries = std.sys.Fs.list(dir) catch { _ => return .Err("cannot read static directory '${dir}'") }
+        for i: u64 in 0..entries.len() {
+            count += 1u64
+            if count > 2048u64 { return .Err("static tree exceeds 2048 entries") }
+            let e = entries[i]
+            if e.name.starts_with(".") { continue }
+            if e.name == "__tf_hashed" || e.name == "static-manifest.json" { return .Err("reserved collectstatic output name '${e.name}'") }
+            let rel = if base.is_empty() { e.name.clone() } else { "${base}/${e.name}" }
+            let safe = validate_safe_rel_path(rel)?
+            let full = check_no_symlinks_under(root,safe)?
+            if e.kind is .Dir {
+                if depth >= 16u64 { return .Err("static directory depth exceeds 16") }
+                stack.push((safe,depth+1u64))
+            } else if e.kind is .File {
+                let bytes = match read_asset_bounded(full,MAX_STATIC_BYTES) {
+                    .Ok(b) => move b,
+                    .Err(_) => return .Err("cannot read bounded asset '${safe}'"),
+                }
+                total += bytes.len()
+                if assets.len() >= 512u64 || total > 64u64*1024u64*1024u64 { return .Err("static collection exceeds 512 files or 64 MiB") }
+                let digest = std.crypto.sha256(bytes.view_of())
+                let fingerprint = std.enc.hex_str(digest[..])
+                assets.push(StaticAsset {path:safe,fingerprint,bytes:move bytes})
+            } else { return .Err("unsupported or symlink asset '${safe}'") }
+        }
+    }
+    .Ok(move assets)
+}
+
+fn write_collected_asset(root: str, rel: str, bytes: [u8]) -> Result<(),str> needs { std.sys.Fs } {
+    let parts = rel.split("/")
+    let dir = root.clone()
+    for i: u64 in 0..parts.len()-1u64 {
+        dir = join_path(dir,parts[i])
+        reject_if_symlink(dir)?
+        std.sys.Fs.make_dir_all(dir) catch { _ => return .Err("cannot create '${dir}'") }
+    }
+    let full = join_path(dir,parts[parts.len()-1u64])
+    let fd = std.sys.Fs.open(full,.CreateNew) catch { _ => return .Err("cannot create '${full}'") }
+    defer { let _ = try std.sys.Fs.close(move fd) }
+    std.sys.Fs.write_all(fd,bytes) catch { _ => return .Err("cannot write '${full}'") }
+    .Ok(())
+}
+
+fn static_asset_order(a: StaticAsset, b: StaticAsset) -> std.Ordering { a.path.cmp(b.path) }
+
+/// Original paths continue to work. Hashed paths and a deterministic manifest
+/// are written alongside them, in a new output directory.
+pub fn collect_static(source: str, output: str) -> Result<u64,str> needs { std.sys.Fs } {
+    let dir = checked_asset_directory(output)?
+    ensure_safe_new_dir(dir)?
+    let assets = collect_asset_tree(source)?
+    assets.sort_by(static_asset_order)
+    std.sys.Fs.make_dir_all(dir) catch { _ => return .Err("cannot create output directory '${dir}'") }
+    let manifest = std.bytes.Bytes.new()
+    manifest.push_str("{\"version\":1,\"assets\":{")
+    for i: u64 in 0..assets.len() {
+        let a = assets[i]
+        let hash_path = "__tf_hashed/${a.fingerprint}/${a.path}"
+        write_collected_asset(dir,a.path,a.bytes.view_of())?
+        write_collected_asset(dir,hash_path,a.bytes.view_of())?
+        if i>0u64 { manifest.push_str(",") }
+        push_json_str(mut manifest,a.path)
+        manifest.push_str(":")
+        push_json_str(mut manifest,hash_path)
+    }
+    manifest.push_str("}}")
+    write_collected_asset(dir,"static-manifest.json",manifest.view_of())?
+    .Ok(assets.len())
+}

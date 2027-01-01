@@ -17,6 +17,7 @@ pub enum WidgetKind {
     Url
     Uuid
     ForeignKey
+    File
     ReadOnly
 }
 
@@ -273,6 +274,28 @@ pub fn AppRegistry.find_model(reg: AppRegistry, app_label: str, model_name: str)
     .None
 }
 
+fn inline_route_name(inl: InlineSpec) -> str {
+    if inl.child_app == "workspace" && inl.child_model == "items" { "items" }
+    else { "${inl.child_app}.${inl.child_model}" }
+}
+
+fn inline_child_spec(reg: AppRegistry, parent: ModelAdminSpec, inl: InlineSpec) -> Option<ModelAdminSpec> {
+    let .Some(child) = reg.find_model(inl.child_app, inl.child_model) else { return .None }
+    let .Some(fk) = child.model.find_field(inl.fk_col) else { return .None }
+    let .Some(form_field) = child.find_field_spec(inl.fk_col) else { return .None }
+    if fk.fk_table != parent.model.table || fk.fk_col != "id" ||
+        !(form_field.widget is .ForeignKey) || !form_field.editable ||
+        child.tenant_scoped != parent.tenant_scoped ||
+        form_field.fk_tenant_scoped != parent.tenant_scoped ||
+        form_field.fk_table != parent.model.table {
+        return .None
+    }
+    if !child.is_filterable(inl.fk_col) {
+        child.list_filter.push(inl.fk_col.clone())
+    }
+    .Some(move child)
+}
+
 pub fn AppRegistry.app_labels(reg: AppRegistry) -> Vec<str> {
     let out = Vec.new<str>()
     for i: u64 in 0..reg.models.len() {
@@ -344,7 +367,7 @@ pub fn registry_fk_options(
     }
     for i: u64 in 0..rs.len() {
         let .Some(row) = rs.get(i) else { continue }
-        out.push((cell_i64(row, 0u64), cell_str(row, 1u64)))
+        out.push((cell_i64(row, 0u64), format_row_cell(row, 1u64)))
     }
     move out
 }
@@ -571,17 +594,25 @@ pub fn registry_list_rows(
         if ids.is_empty() { continue }
         let target_fields = Vec.new<transfusion_orm.Field>()
         target_fields.push(transfusion_orm.Field { name: "id", kind: .Integer, primary_key: true })
-        target_fields.push(transfusion_orm.Field { name: fs.fk_display_col.clone(), kind: .Text })
-        if fs.fk_tenant_scoped {
+        if fs.fk_display_col != "id" {
+            target_fields.push(transfusion_orm.Field { name: fs.fk_display_col.clone(), kind: .Text })
+        }
+        if fs.fk_tenant_scoped && fs.fk_display_col != "tenant_id" {
             target_fields.push(transfusion_orm.Field { name: "tenant_id", kind: .Text })
         }
         let target_model = transfusion_orm.Model { table: fs.fk_table.clone(), fields: move target_fields }
-        let .Ok(stmt) = transfusion_orm.build_load_related_in(target_model, "id", move ids, ["id", fs.fk_display_col.clone()], .Sqlite) else { continue }
+        let fk_query = transfusion_orm.Query.from(target_model)
+            .select(["id", fs.fk_display_col.clone()])
+            .where_in("id", move ids)
+        if fs.fk_tenant_scoped {
+            fk_query = fk_query.for_tenant(tenant_id)
+        }
+        let .Ok(stmt) = fk_query.to_select_sql() else { continue }
         let fk_rs = query_orm_stmt(mut db, stmt) catch { _ => continue }
         let label_map = Map.new<str, str>()
         for ki: u64 in 0..fk_rs.len() {
             let .Some(frow) = fk_rs.get(ki) else { continue }
-            label_map.insert("${cell_i64(frow, 0u64)}", cell_str(frow, 1u64))
+            label_map.insert("${cell_i64(frow, 0u64)}", format_row_cell(frow, 1u64))
         }
         for ri: u64 in 0..rows.len() {
             if rows[ri].cells.lookup(fs.name) is .Some(raw_id) {

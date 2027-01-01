@@ -15,6 +15,21 @@ pub fn tenant_media_dir(raw_media_dir: str, tenant: str) -> Result<str, str> nee
     .Ok(dir)
 }
 
+fn read_asset_bounded(path: str, max_bytes: u64) -> Result<Vec<u8>,u16> needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch { _ => return .Err(404u16) }
+    defer { let _ = try std.sys.Fs.close(move fd) }
+    let st = std.sys.Fs.stat_fd(fd) catch { _ => return .Err(404u16) }
+    if !(st.kind is .File) { return .Err(404u16) }
+    if st.len > max_bytes { return .Err(413u16) }
+    let out = std.bytes.Bytes.new()
+    while out.len() <= max_bytes {
+        let n = std.sys.Fs.read_some_max(fd, mut out, max_bytes+1u64-out.len()) catch { _ => return .Err(404u16) }
+        if n == 0u64 { break }
+    }
+    if out.len() > max_bytes { return .Err(413u16) }
+    .Ok(out.view_of().to_vec())
+}
+
 // Only one range is supported. Return inclusive bounds, or none for invalid
 // ranges. Multiple ranges are ignored by the caller (full length response).
 fn asset_range(raw: str, size: u64) -> Option<(u64,u64)> {

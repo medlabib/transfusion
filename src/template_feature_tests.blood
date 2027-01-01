@@ -1,0 +1,71 @@
+namespace transfusion
+
+test "template nested objects, lists, and loop bindings render with autoescaping" {
+    let author = Map.new<str, TemplateValue>()
+    author.insert("name", .Text { value: "<Writer>" })
+    let post = Map.new<str, TemplateValue>()
+    post.insert("author", .Object { fields: move author })
+    post.insert("title", .Text { value: "News & notes" })
+    let posts = Vec.new<TemplateValue>()
+    posts.push(.Object { fields: move post })
+    let ctx = TemplateContext.new()
+    ctx.set("row", "outside")
+    ctx.set("legacy.dotted", "flat")
+    ctx.set_list("letters", ["a", "b"])
+    ctx.set_value("posts", .List { items: move posts })
+    ctx.set_value("none", .List { items: [] })
+
+    let rendered = render_template_str("{{ posts.0.author.name }}:{{ posts|length }}|{% for row in posts %}{{ row.title }}{% for row in letters %}{{ row }}{% endfor %}{{ row.author.name }}{% endfor %}|{{ row }}|{% for item in none %}bad{% empty %}empty{% endfor %}|{{ legacy.dotted }}|{{ posts.2.title }}", ctx)
+    assert rendered == .Ok("&lt;Writer&gt;:1|News &amp; notesab&lt;Writer&gt;|outside|empty|flat|")
+}
+
+test "template elif comparisons select the first matching branch and skip comments" {
+    let ctx = TemplateContext.new()
+    ctx.set_value("score", .Integer { value: 12i64 })
+    ctx.set("status", "a != b")
+    ctx.set_bool("ready", true)
+    ctx.set("count", "12")
+    let rendered = render_template_str("{% if score < 2 %}bad{# {% endif %} #}{% elif status=='a != b' %}{% if score >= 12 %}one{% elif ready %}bad{% endif %}{% elif ready %}bad{% else %}bad{% endif %}|{% if not ready %}bad{% elif score != 12 %}bad{% elif count == 12 %}two{% endif %}|{% if score <= 1 %}bad{% else %}three{% endif %}|{% if 'x' < 'y' %}four{% endif %}", ctx)
+    assert rendered == .Ok("one|two|three|four")
+    assert render_template_str("{% if score = 2 %}invalid{% endif %}", ctx) is .Err
+}
+
+test "template URL, static, and CSRF tags use context and encode dynamic values" {
+    let router = UrlRouter.new()
+    router.add("blog:detail", "GET", "/posts/<int:id>/<str:label>", .JsonView { status: 200u16, body: "{}" }, "", "public")
+    let ctx = TemplateContext.new()
+    ctx.set_router(router)
+    ctx.set_csrf_token("token\"<>&")
+    ctx.set("asset", "css/my style.css")
+    ctx.set_value("id", .Integer { value: 7i64 })
+    let rendered = render_template_str("{% url 'blog:detail' id 'café = tea' %}|{% url 'blog:detail' label='one & two' id=id %}|{% static asset %}|{% csrf_token %}", ctx)
+    assert rendered == .Ok("/posts/7/caf%C3%A9%20%3D%20tea|/posts/7/one%20%26%20two|/static/css/my%20style.css|<input type=\"hidden\" name=\"csrf_token\" value=\"token&quot;&lt;&gt;&amp;\">")
+    assert render_template_str("{% url 'blog:detail' 'bad' 'label' %}", ctx) is .Err
+    assert render_template_str("{% url 'absent' %}", ctx) is .Err
+    assert render_template_str("{% static '../private.txt' %}", ctx) is .Err
+    assert render_template_str("{% csrf_token %}", TemplateContext.new()) == .Ok("")
+}
+
+test "template block.super preserves parent markup and escapes parent values" {
+    provide { std.sys.Host } {
+        let base = "target/tmp_template_super"
+        let _ = try std.sys.Fs.remove_tree(base)
+        defer { let _ = try std.sys.Fs.remove_tree(base) }
+        std.sys.Fs.make_dir_all(base)?
+        let _ = write_text_file("${base}/base.html", "<main>{% block heading %}<h1>{{ title }}</h1>{% endblock heading %}</main>")
+        let _ = write_text_file("${base}/child.html", "{% extends 'base.html' %}{% block heading %}{{block.super}}<p>{{ title }}</p>{% endblock %}")
+        let _ = write_text_file("${base}/my style.css", "p{color:red}")
+        let ctx = TemplateContext.new()
+        ctx.set("title", "<example>")
+        assert render_template_file(base, "child.html", ctx) == .Ok("<main><h1>&lt;example&gt;</h1><p>&lt;example&gt;</p></main>")
+        assert resolve_static_file(base, "/static/my%20style.css") is .Ok((ct, _)) && ct == "text/css; charset=utf-8"
+        assert resolve_static_file(base, "/static/%2e%2e/private.txt") is .Err(400u16)
+        assert resolve_static_file(base, "/static/path%2fmy%20style.css") is .Err(400u16)
+    }
+}
+
+test "template output limit applies to trailing literal text" {
+    let large = std.bytes.Bytes.new()
+    for i: u64 in 0u64..524289u64 { large.push_byte('x') }
+    assert render_template_str(large.to_str() ?? "", TemplateContext.new()) is .Err
+}

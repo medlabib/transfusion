@@ -1,0 +1,73 @@
+/// Application values stored for a single authenticated browser session.
+namespace transfusion
+
+const SESSION_KEY_LIMIT: u64 = 128u64
+const SESSION_VALUE_LIMIT: u64 = 4096u64
+const SESSION_ENTRY_LIMIT: i64 = 64i64
+const LIVE_SESSION: str = "SELECT 1 FROM transfusion_sessions s JOIN transfusion_users u ON u.id = s.user_id WHERE s.token_hash = ? AND s.expires_at > ? AND u.is_active = 1"
+
+pub struct SessionBag {
+    priv session_hash: str
+}
+
+fn session_bag_for_auth(auth: AuthResult) -> Option<SessionBag> {
+    if !auth.ok || !auth.is_session || auth.session_hash.is_empty() { return .None }
+    .Some(SessionBag { session_hash: auth.session_hash.clone() })
+}
+
+fn valid_session_key(key: str) -> bool {
+    !key.trim().is_empty() && key.len() <= SESSION_KEY_LIMIT && !has_ctl_chars(key)
+}
+
+/// Returns no value for an absent key or an expired or revoked session.
+pub fn SessionBag.get(bag: SessionBag, mut db: bsqlite.Database, key: str) -> Result<Option<str>, str> needs { std.sys.Fs, std.sys.Clock } {
+    if !valid_session_key(key) { return .Err("invalid session key") }
+    let rs = db.query_params(
+        "SELECT value FROM transfusion_session_values WHERE session_hash = ? AND key = ? AND EXISTS (${LIVE_SESSION})",
+        [.Text(std.bytes.of_str(bag.session_hash)), .Text(std.bytes.of_str(key)), .Text(std.bytes.of_str(bag.session_hash)), .Int(unix_now_s())],
+    ) catch { _ => return .Err("database error reading session value") }
+    if rs.get(0u64) is .Some(row) { .Ok(.Some(cell_str(row, 0u64))) } else { .Ok(.None) }
+}
+
+/// Replaces a key or adds one within the per-session size limit.
+pub fn SessionBag.set(bag: SessionBag, mut db: bsqlite.Database, key: str, value: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock } {
+    if !valid_session_key(key) { return .Err("invalid session key") }
+    if value.len() > SESSION_VALUE_LIMIT { return .Err("session value exceeds 4096 bytes") }
+    db.transaction_immediate() { tx =>
+        let session = tx.query_params(
+            LIVE_SESSION,
+            [.Text(std.bytes.of_str(bag.session_hash)), .Int(unix_now_s())],
+        )?
+        if session.is_empty() { return .Err("session expired or revoked") }
+        let rows = tx.query_params(
+            "SELECT COUNT(*) FROM transfusion_session_values WHERE session_hash = ? AND key <> ?",
+            [.Text(std.bytes.of_str(bag.session_hash)), .Text(std.bytes.of_str(key))],
+        )?
+        if rows.get(0u64) is .Some(row) && cell_i64(row, 0u64) >= SESSION_ENTRY_LIMIT {
+            return .Err("session contains too many keys")
+        }
+        let _ = tx.exec_params(
+            "INSERT INTO transfusion_session_values (session_hash, key, value) VALUES (?, ?, ?) ON CONFLICT (session_hash, key) DO UPDATE SET value = excluded.value",
+            [.Text(std.bytes.of_str(bag.session_hash)), .Text(std.bytes.of_str(key)), .Text(std.bytes.of_str(value))],
+        )?
+        .Ok(())
+    } catch { _ => .Err("database error writing session value") }
+}
+
+pub fn SessionBag.remove(bag: SessionBag, mut db: bsqlite.Database, key: str) -> Result<bool, str> needs { std.sys.Fs, std.sys.Clock } {
+    if !valid_session_key(key) { return .Err("invalid session key") }
+    let n = db.exec_params(
+        "DELETE FROM transfusion_session_values WHERE session_hash = ? AND key = ? AND EXISTS (${LIVE_SESSION})",
+        [.Text(std.bytes.of_str(bag.session_hash)), .Text(std.bytes.of_str(key)), .Text(std.bytes.of_str(bag.session_hash)), .Int(unix_now_s())],
+    ) catch { _ => return .Err("database error removing session value") }
+    .Ok(n > 0i64)
+}
+
+/// Clears application data while keeping the authenticated session active.
+pub fn SessionBag.clear(bag: SessionBag, mut db: bsqlite.Database) -> Result<i64, str> needs { std.sys.Fs, std.sys.Clock } {
+    let n = db.exec_params(
+        "DELETE FROM transfusion_session_values WHERE session_hash = ? AND EXISTS (${LIVE_SESSION})",
+        [.Text(std.bytes.of_str(bag.session_hash)), .Text(std.bytes.of_str(bag.session_hash)), .Int(unix_now_s())],
+    ) catch { _ => return .Err("database error clearing session values") }
+    .Ok(n)
+}

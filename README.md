@@ -265,15 +265,21 @@ Blood's `pkg/tls` and `pkg/crypto` are unaudited (`transfusion probe` warns on s
 
 The HTTP reactor is single-threaded with a configurable connection limit (`TRANSFUSION_MAX_CONNECTIONS`, 1–1024, default 64). Chunked request bodies are supported with a 1 MiB decoded limit and a 1088 KiB total wire limit including framing.
 
-Declarative `apps/*/app.toml` manifests cover standard single-table CRUD models. Custom Blood models, views, and middleware wire in by compiling against `run_cli_with_registry` in [`src/main.blood`](src/main.blood).
+Declarative `apps/*/app.toml` manifests support scalar fields, nullable foreign keys, choices, file fields, and related inline admin rows. The native migration runner checks ordering, cross-app dependencies and checksums, and supports explicit reverse SQL. Compiled Blood apps can use `run_cli_with_views` for stateful handlers with a database and session context. See [declarative apps](docs/declarative-apps.md) and [compiled views](docs/compiled-views.md).
 
-Blood `0.0.30` exposes RSA, P-256, and P-384 ops on `crypto.Crypto` (unaudited) and an early pure `s3.sigv4` package, neither wired into Transfusion yet; it still lacks WebAuthn primitives, a WASM runtime, vector/HNSW packages, and a CPU/heap profiler. `bsqlite` FTS5 remains unverified at runtime. Tenant-scoped and narrowly scoped API keys are rejected with `403` on `/graphql` (use `/api/v1/*` or `/mcp`), and `mcp --stdio` cannot mint approval tokens.
+Blood `0.0.30` exposes RSA, P-256, and P-384 ops on `crypto.Crypto` (unaudited) and an early pure `s3.sigv4` package, neither wired into Transfusion yet; it still lacks WebAuthn primitives, a WASM runtime, vector/HNSW packages, and a CPU/heap profiler. `bsqlite` FTS5 remains unverified at runtime. GraphQL executes using the caller’s tenant and scopes. The MCP server can enforce destructive-tool approvals, and operators can mint tokens through the authenticated CLI. Resource subscriptions and live GraphQL subscription delivery remain open.
 
-Both package metadata and the runtime report `0.3.0-alpha`. `openapi_json()` lists all live routes but omits full per-response schemas on the newer routes.
+Both package metadata and the runtime report `0.3.0-alpha`. The OpenAPI export describes built-in operation responses with reusable schema components; arbitrary custom-route schemas must still be supplied by the application.
 
 ## Further reading
 
 - [MCP approval policy](docs/mcp-approvals.md)
+- [Django parity tracker](docs/django-parity.md)
+- [App migration dependencies and rollback](docs/app-migration-graph.md)
+- [Templates](docs/templates.md)
+- [Session data and user profiles](docs/sessions.md)
+- [Declarative fields and inlines](docs/declarative-apps.md)
+- [Compiled views and test client](docs/compiled-views.md)
 
 - [Live documentation site](https://medlabib.github.io/transfusion/docs/)
 - [Architecture and audit history](docs/architecture.md)

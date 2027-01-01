@@ -471,6 +471,21 @@ pub fn handle_request(
     close: bool,
     mut tx: std.bytes.Bytes,
 ) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    provide { RouteViews.Unconfigured } {
+        handle_request_with_views(mut h, head, rx, body_span, peer_key, date, close, mut tx)
+    }
+}
+
+pub fn handle_request_with_views(
+    mut h: TransfusionApp,
+    head: http.RequestHead,
+    rx: [u8],
+    body_span: std.bytes.Span,
+    peer_key: str,
+    date: [u8],
+    close: bool,
+    mut tx: std.bytes.Bytes,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, RouteViews } {
     let start_ns = std.sys.Clock.now()
     h.seq += 1u64
     let ctx = before_request_hook(rx, head, h.seq)
@@ -497,7 +512,7 @@ fn dispatch_request(
     date: [u8],
     close: bool,
     mut tx: std.bytes.Bytes,
-) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, RouteViews } {
     let request_id = ctx.request_id.clone()
     let (path, query) = target_path_query(rx, head)
     let m = head.method
@@ -602,6 +617,12 @@ fn dispatch_request(
                 write_json_response(mut tx, 503u16, error_envelope("jwt_disabled", "TRANSFUSION_JWT_SECRET (>=32 bytes) is not configured", "Set TRANSFUSION_JWT_SECRET to enable HS256 JWT issuance.", false, request_id), request_id, false, date, close)
                 return
             }
+            record_user_login(mut h.db, u.0) catch {
+                _ => {
+                    write_json_response(mut tx, 500u16, error_envelope("db_error", "could not record login", "Retry.", true, request_id), request_id, false, date, close)
+                    return
+                },
+            }
             let _ = try record_audit(mut h.db, request_id, u.1, "auth.jwt_issued", "jwt", "${u.0}", false, 200u16)
             if h.cfg.json_logs {
                 std.sys.Stdio.eprintln(transfusion_obs.format_log_with_trace(.Info, request_id, ctx.trace_id, ctx.span_id, "auth.jwt_issued", [("username", u.1.clone()), ("role", u.2.clone())], unix_now_s()))
@@ -632,9 +653,10 @@ fn dispatch_request(
         return
     }
 
-    if h.router.match_route(m_str, path) is .Some((pub_pat, pub_params)) {
+    let custom_route = h.router.match_route(m_str, path)
+    if custom_route is .Some((pub_pat, pub_params)) {
         if pub_pat.auth_policy == "public" {
-            dispatch_custom_router_route(mut h, pub_pat, pub_params, m_str, path, query, body_str, rx, head, auth, request_id, date, close, mut tx)
+            dispatch_custom_router_route(mut h, pub_pat, pub_params.clone(), m_str, path, query, body_str, rx, head, auth, request_id, date, close, mut tx)
             return
         }
     }
@@ -645,12 +667,7 @@ fn dispatch_request(
     }
 
     // Enforce CSRF on all cookie-session unsafe API calls (Bearer tokens are exempt).
-    if auth.is_session && is_unsafe_method(m) {
-        if !verify_csrf(auth.csrf_token, header_opt(rx, head, "X-CSRF-Token"), .None, header_opt(rx, head, "Host"), header_opt(rx, head, "Origin"), header_opt(rx, head, "Referer")) {
-            write_json_response(mut tx, 403u16, error_envelope("csrf_failed", "missing or invalid X-CSRF-Token", "Echo the csrf_token returned by /api/v1/auth/login in header 'X-CSRF-Token'.", false, request_id), request_id, false, date, close)
-            return
-        }
-    }
+    if !check_dispatch_csrf(auth, rx, head, body_str, custom_route is .Some(_), request_id, date, close, mut tx) { return }
 
     let privileged = auth.role == "admin" || auth.role == "agent"
 
@@ -1215,15 +1232,35 @@ fn dispatch_request(
         }
         return
     }
-    if h.router.match_route(m_str, path) is .Some((matched_pat, path_params)) {
-        if matched_pat.auth_policy == "admin" && auth.role != "admin" {
+    if custom_route is .Some((matched_pat, path_params)) {
+        if matched_pat.auth_policy == "admin" && (auth.role != "admin" || !has_scope(auth, "admin")) {
             write_json_response(mut tx, 403u16, error_envelope("forbidden", "admin role required", "Sign in as an admin account.", false, request_id), request_id, false, date, close)
             return
         }
-        dispatch_custom_router_route(mut h, matched_pat, path_params, m_str, path, query, body_str, rx, head, auth, request_id, date, close, mut tx)
+        dispatch_custom_router_route(mut h, matched_pat, path_params.clone(), m_str, path, query, body_str, rx, head, auth, request_id, date, close, mut tx)
         return
     }
     write_json_response(mut tx, 404u16, error_envelope("not_found", "no route for ${m_str} ${path}", "Inspect GET /.well-known/agent.json or GET /openapi.json.", false, request_id), request_id, false, date, close)
+}
+
+fn check_dispatch_csrf(
+    auth: AuthResult,
+    rx: [u8],
+    head: http.RequestHead,
+    body: str,
+    allow_form: bool,
+    request_id: str,
+    date: [u8],
+    close: bool,
+    mut tx: std.bytes.Bytes,
+) -> bool {
+    if !auth.is_session || !is_unsafe_method(head.method) { return true }
+    let form_token: Option<str> = if allow_form && media_type_is(rx, head, "application/x-www-form-urlencoded") {
+        parse_form_urlencoded(body).lookup("csrf_token")
+    } else { .None }
+    if verify_csrf(auth.csrf_token, header_opt(rx, head, "X-CSRF-Token"), form_token, header_opt(rx, head, "Host"), header_opt(rx, head, "Origin"), header_opt(rx, head, "Referer")) { return true }
+    write_json_response(mut tx, 403u16, error_envelope("csrf_failed", "missing or invalid CSRF token", "Echo the csrf_token returned by /api/v1/auth/login in header 'X-CSRF-Token'.", false, request_id), request_id, false, date, close)
+    false
 }
 
 fn dispatch_custom_router_route(
@@ -1241,7 +1278,8 @@ fn dispatch_custom_router_route(
     date: [u8],
     close: bool,
     mut tx: std.bytes.Bytes,
-) needs { std.sys.Fs } {
+) needs { std.sys.Fs, std.sys.Clock, RouteViews } {
+    if matched_pat.auth_policy == "public" && !check_dispatch_csrf(auth, rx, head, body_str, true, request_id, date, close, mut tx) { return }
     let form_map = if media_type_is(rx, head, "application/x-www-form-urlencoded") {
         parse_form_urlencoded(body_str)
     } else {
@@ -1278,23 +1316,28 @@ fn dispatch_custom_router_route(
     }
     let final_resp = match early {
         .Some(er) => move er,
-        .None => eval_route_handler(matched_pat.handler, mw_ctx.req, h.cfg.templates_dir),
+        .None => eval_route_handler(mut h, matched_pat.handler, mw_ctx.req, auth, request_id, m_str, media_type_is(rx, head, "application/json")),
     }
     for ai: u64 in 0..h.middleware.after.len() {
         let ahook = h.middleware.after[ai]
         ahook(mw_ctx.req, mut final_resp)
     }
     let out_hdrs = Vec.new<(str, str)>()
+    // Custom handlers can use authenticated identity or session values.
+    // Force private, non-cacheable responses, including middleware short circuits.
+    out_hdrs.push(("Cache-Control", "private, no-store"))
     for hi: u64 in 0..mw_ctx.extra_headers.len() {
+        if std.text.ascii_lower_str(mw_ctx.extra_headers[hi].0) == "cache-control" { continue }
         out_hdrs.push(mw_ctx.extra_headers[hi].clone())
     }
     for hi: u64 in 0..final_resp.headers.len() {
+        if std.text.ascii_lower_str(final_resp.headers[hi].0) == "cache-control" { continue }
         out_hdrs.push(final_resp.headers[hi].clone())
     }
     write_full_response(mut tx, final_resp.status, final_resp.content_type, final_resp.body, request_id, out_hdrs.view_of(), date, close)
 }
 
-fn eval_route_handler(handler: RouteHandlerKind, req: RouteRequest, templates_dir: str) -> RouteResponse needs { std.sys.Fs } {
+fn eval_route_handler(mut h: TransfusionApp, handler: RouteHandlerKind, req: RouteRequest, auth: AuthResult, request_id: str, method: str, json_body: bool) -> RouteResponse needs { std.sys.Fs, std.sys.Clock, RouteViews } {
     if handler is .PureView { func } {
         let out = func(req)
         return RouteResponse {
@@ -1304,6 +1347,47 @@ fn eval_route_handler(handler: RouteHandlerKind, req: RouteRequest, templates_di
             headers: out.headers.clone(),
         }
     }
+    if handler is .StatefulView { tag } {
+        let ctx = RouteViewContext {
+            config: RouteViewConfig {
+                require_auth: h.cfg.require_auth,
+                cookie_secure: h.cfg.cookie_secure,
+                templates_dir: h.cfg.templates_dir.clone(),
+                static_dir: h.cfg.static_dir.clone(),
+                media_dir: h.cfg.media_dir.clone(),
+            },
+            request_id: request_id.clone(),
+            authenticated: auth.ok,
+            actor: auth.actor.clone(),
+            role: auth.role.clone(),
+            tenant_id: auth.tenant_id.clone(),
+            scopes: auth.scopes.clone(),
+            session: session_bag_for_auth(auth),
+            csrf_token: if auth.is_session { .Some(auth.csrf_token.clone()) } else { .None },
+        }
+        let result = RouteViews.dispatch(tag, req, mut h.db, ctx)
+        h.query_cache.clear()
+        return move result
+    }
+    if handler is .ModelView { operation, app_label, model_name } {
+        let expected = operation.method()
+        if method != expected {
+            let response = model_view_error(405u16, "method_not_allowed", "method ${method} not allowed on ${req.path}", "Use ${expected}.", request_id)
+            response.headers.push(("Allow", expected.clone()))
+            return move response
+        }
+        let .Some(spec) = h.registry.find_model(app_label, model_name) else {
+            return model_view_error(404u16, "not_found", "model ${app_label}.${model_name} is not registered", "Check the route's model.", request_id)
+        }
+        let id = 0i64
+        if operation is .Detail || operation is .Update || operation is .Delete {
+            let .Some(parsed_id) = model_view_object_id(req.params.lookup("id") ?? "") else {
+                return model_view_error(404u16, "not_found", "invalid object ID", "Check the route's id parameter.", request_id)
+            }
+            id = parsed_id
+        }
+        return model_view_response(mut h, spec, operation, id, req.query, req.body, json_body, auth, request_id)
+    }
     if handler is .TemplateView { template_name, context } {
         let tctx = TemplateContext.new()
         for ci: u64 in 0..context.len() {
@@ -1311,7 +1395,9 @@ fn eval_route_handler(handler: RouteHandlerKind, req: RouteRequest, templates_di
         }
         tctx.set("actor", req.actor)
         tctx.set("role", req.role)
-        match render_template_file(templates_dir, template_name, tctx) {
+        tctx.set_router(h.router)
+        if auth.is_session { tctx.set_csrf_token(auth.csrf_token) }
+        match render_template_file(h.cfg.templates_dir, template_name, tctx) {
             .Ok(rendered) => { return RouteResponse.html(rendered) },
             .Err(em) => { return RouteResponse.text(500u16, "Template error: ${em}") },
         }
@@ -1392,157 +1478,131 @@ fn handle_generic_app_api(
     let rest = path[13u64..path.len()].clone()
     let segs = rest.split("/")
     if segs.len() != 2u64 && segs.len() != 3u64 { return false }
-    let app_lbl = segs[0].clone()
-    let model_nm = segs[1].clone()
-    let .Some(spec) = h.registry.find_model(app_lbl, model_nm) else { return false }
+    let .Some(spec) = h.registry.find_model(segs[0], segs[1]) else { return false }
+    let is_collection = segs.len() == 2u64
+    let id = 0i64
+    if !is_collection {
+        let .Some(parsed_id) = model_view_object_id(segs[2]) else { return false }
+        id = parsed_id
+    }
+    let operation: Option<ModelViewOperation> = if is_collection {
+        match m { .Get => .Some(.List), .Post => .Some(.Create), _ => .None }
+    } else {
+        match m { .Get => .Some(.Detail), .Patch => .Some(.Update), .Delete => .Some(.Delete), _ => .None }
+    }
+    let response = match operation {
+        .Some(op) => model_view_response(mut h, spec, op, id, query, body_str, media_type_is(rx, head, "application/json"), auth, request_id),
+        .None => model_view_error(405u16, "method_not_allowed", "method ${m_str} not allowed on ${path}", if is_collection { "Use GET or POST." } else { "Use GET, PATCH, or DELETE." }, request_id),
+    }
+    write_json_response(mut tx, response.status, response.body, request_id, false, date, close)
+    true
+}
+
+fn model_view_object_id(raw: str) -> Option<i64> {
+    if !is_ascii_digits(raw) { return .None }
+    let id = std.num.parse_i64(raw) catch { _ => return .None }
+    if id <= 0i64 { .None } else { .Some(id) }
+}
+
+fn model_view_error(status: u16, code: str, message: str, hint: str, request_id: str) -> RouteResponse {
+    RouteResponse.json(status, error_envelope(code, message, hint, status >= 500u16, request_id))
+}
+
+fn model_view_response(
+    mut h: TransfusionApp,
+    spec: ModelAdminSpec,
+    operation: ModelViewOperation,
+    id: i64,
+    query: str,
+    body: str,
+    json_body: bool,
+    auth: AuthResult,
+    request_id: str,
+) -> RouteResponse needs { std.sys.Fs, std.sys.Clock } {
+    let app_label = spec.app_label.clone()
+    let model_name = spec.model_name.clone()
     let tenant = auth.tenant_id.clone()
-
-    if segs.len() == 2u64 {
-        if m is .Get {
-            if !user_has_model_perm(mut h.db, auth, app_lbl, model_nm, "view") {
-                write_json_response(mut tx, 403u16, error_envelope("forbidden", "view permission required for ${app_lbl}.${model_nm}", "Request read scope and model permission.", false, request_id), request_id, false, date, close)
-                return true
-            }
-            let search = query_param_raw(query, "search")
-            let sort = query_param_raw(query, "sort")
-            let page = parse_page_param(query)
-            let filters = extract_filter_params(query)
-            let q_leg = query_param_raw(query, "q")
-            match registry_list_rows(mut h.db, spec, tenant, search, filters, sort, page, ADMIN_PAGE_SIZE, q_leg) {
-                .Ok(res) => write_json_response(mut tx, 200u16, registry_list_json(spec, res), request_id, false, date, close),
-                .Err(em) => write_json_response(mut tx, 400u16, error_envelope("invalid_query", em, "Check search/filter/sort parameters.", false, request_id), request_id, false, date, close),
-            }
-            return true
-        }
-        if m is .Post {
-            if !user_has_model_perm(mut h.db, auth, app_lbl, model_nm, "add") {
-                write_json_response(mut tx, 403u16, error_envelope("forbidden", "add permission required for ${app_lbl}.${model_nm}", "Request write scope and model permission.", false, request_id), request_id, false, date, close)
-                return true
-            }
-            if !media_type_is(rx, head, "application/json") {
-                write_json_response(mut tx, 415u16, error_envelope("unsupported_media_type", "Content-Type must be application/json", "Send 'Content-Type: application/json'.", false, request_id), request_id, false, date, close)
-                return true
-            }
-            let form_map = match decode_json_object_to_form(body_str, spec, .None) {
-                .Ok(fm) => move fm,
-                .Err(em) => {
-                    write_json_response(mut tx, 400u16, error_envelope("invalid_json", em, "Send a JSON object matching model fields.", false, request_id), request_id, false, date, close)
-                    return true
-                },
-            }
-            match validate_model_form(mut h.db, spec, form_map, tenant, .None) {
-                .Ok(assigns) => match registry_create_row(mut h.db, spec, move assigns, auth.actor, tenant) {
-                    .Ok(new_id) => {
-                        h.query_cache.clear()
-                        let _ = try record_audit(mut h.db, request_id, auth.actor, "apps.create_${model_nm}", spec.model.table, "${new_id}", false, 201u16)
-                        let created = registry_get_row(mut h.db, spec, new_id, tenant)
-                        let body = match created {
-                            .Ok(.Some(row)) => registry_row_json(spec, row),
-                            _ => "{\"id\":${new_id}}",
-                        }
-                        write_json_response(mut tx, 201u16, body, request_id, false, date, close)
-                    },
-                    .Err(em) => write_json_response(mut tx, 409u16, error_envelope("conflict", em, "Check unique or FK constraints.", false, request_id), request_id, false, date, close),
-                },
-                .Err(fs) => {
-                    let msg = "validation failed"
-                    let fkeys = fs.field_errors.keys()
-                    if fkeys.len() > 0u64 {
-                        msg = fs.field_errors.lookup(fkeys[0]) ?? "validation failed"
-                    }
-                    write_json_response(mut tx, 400u16, error_envelope("validation_error", msg, "Inspect field constraints.", false, request_id), request_id, false, date, close)
-                },
-            }
-            return true
-        }
-        write_json_response(mut tx, 405u16, error_envelope("method_not_allowed", "method ${m_str} not allowed on ${path}", "Use GET or POST.", false, request_id), request_id, false, date, close)
-        return true
+    let action = match operation {
+        .List | .Detail => "view",
+        .Create => "add",
+        .Update => "change",
+        .Delete => "delete",
     }
-
-    // segs.len() == 3 => /:id
-    if !is_ascii_digits(segs[2]) { return false }
-    let oid = std.num.parse_i64(segs[2]) catch { _ => return false }
-    if oid <= 0i64 { return false }
-    if m is .Get {
-        if !user_has_model_perm(mut h.db, auth, app_lbl, model_nm, "view") {
-            write_json_response(mut tx, 403u16, error_envelope("forbidden", "view permission required", "Request read scope and model permission.", false, request_id), request_id, false, date, close)
-            return true
-        }
-        match registry_get_row(mut h.db, spec, oid, tenant) {
-            .Ok(.Some(row)) => write_json_response(mut tx, 200u16, registry_row_json(spec, row), request_id, false, date, close),
-            .Ok(.None) => write_json_response(mut tx, 404u16, error_envelope("not_found", "${app_lbl}.${model_nm} #${oid} not found", "Check id.", false, request_id), request_id, false, date, close),
-            .Err(em) => write_json_response(mut tx, 500u16, error_envelope("db_error", em, "Retry.", true, request_id), request_id, false, date, close),
-        }
-        return true
+    if !user_has_model_perm(mut h.db, auth, app_label, model_name, action) {
+        return model_view_error(403u16, "forbidden", "${action} permission required for ${app_label}.${model_name}", "Request the corresponding scope and model permission.", request_id)
     }
-    if m is .Patch {
-        if !user_has_model_perm(mut h.db, auth, app_lbl, model_nm, "change") {
-            write_json_response(mut tx, 403u16, error_envelope("forbidden", "change permission required", "Request write scope and model permission.", false, request_id), request_id, false, date, close)
-            return true
+    if operation is .List {
+        let search = query_param_raw(query, "search")
+        let sort = query_param_raw(query, "sort")
+        let page = parse_page_param(query)
+        let filters = extract_filter_params(query)
+        let legacy = query_param_raw(query, "q")
+        return match registry_list_rows(mut h.db, spec, tenant, search, filters, sort, page, ADMIN_PAGE_SIZE, legacy) {
+            .Ok(result) => RouteResponse.json(200u16, registry_list_json(spec, result)),
+            .Err(error) => model_view_error(400u16, "invalid_query", error, "Check search/filter/sort parameters.", request_id),
         }
-        if !media_type_is(rx, head, "application/json") {
-            write_json_response(mut tx, 415u16, error_envelope("unsupported_media_type", "Content-Type must be application/json", "Send 'Content-Type: application/json'.", false, request_id), request_id, false, date, close)
-            return true
-        }
-        let existing = match registry_get_row(mut h.db, spec, oid, tenant) {
-            .Ok(.Some(row)) => move row,
-            .Ok(.None) => {
-                write_json_response(mut tx, 404u16, error_envelope("not_found", "${app_lbl}.${model_nm} #${oid} not found", "Check id.", false, request_id), request_id, false, date, close)
-                return true
-            },
-            .Err(em) => {
-                write_json_response(mut tx, 500u16, error_envelope("db_error", em, "Retry.", true, request_id), request_id, false, date, close)
-                return true
-            },
-        }
-        let merged = match decode_json_object_to_form(body_str, spec, .Some(existing)) {
-            .Ok(fm) => move fm,
-            .Err(em) => {
-                write_json_response(mut tx, 400u16, error_envelope("invalid_json", em, "Send a JSON object.", false, request_id), request_id, false, date, close)
-                return true
-            },
-        }
-        match validate_model_form(mut h.db, spec, merged, tenant, .Some(oid)) {
-            .Ok(assigns) => match registry_update_row(mut h.db, spec, oid, move assigns, auth.actor, tenant) {
-                .Ok(_) => {
-                    h.query_cache.clear()
-                    let _ = try record_audit(mut h.db, request_id, auth.actor, "apps.update_${model_nm}", spec.model.table, "${oid}", false, 200u16)
-                    let updated = registry_get_row(mut h.db, spec, oid, tenant)
-                    let body = match updated {
-                        .Ok(.Some(row)) => registry_row_json(spec, row),
-                        _ => "{\"id\":${oid}}",
-                    }
-                    write_json_response(mut tx, 200u16, body, request_id, false, date, close)
-                },
-                .Err(em) => write_json_response(mut tx, 409u16, error_envelope("conflict", em, "Check constraints.", false, request_id), request_id, false, date, close),
-            },
-            .Err(fs) => {
-                let msg = "validation failed"
-                let fkeys = fs.field_errors.keys()
-                if fkeys.len() > 0u64 {
-                    msg = fs.field_errors.lookup(fkeys[0]) ?? "validation failed"
-                }
-                write_json_response(mut tx, 400u16, error_envelope("validation_error", msg, "Inspect field constraints.", false, request_id), request_id, false, date, close)
-            },
-        }
-        return true
     }
-    if m is .Delete {
-        if !user_has_model_perm(mut h.db, auth, app_lbl, model_nm, "delete") {
-            write_json_response(mut tx, 403u16, error_envelope("forbidden", "delete permission required", "Request delete scope and model permission.", false, request_id), request_id, false, date, close)
-            return true
-        }
-        match registry_delete_row(mut h.db, spec, oid, auth.actor, tenant) {
+    let missing = "${app_label}.${model_name} #${id} not found"
+    if operation is .Delete {
+        return match registry_delete_row(mut h.db, spec, id, auth.actor, tenant) {
             .Ok(true) => {
                 h.query_cache.clear()
-                let _ = try record_audit(mut h.db, request_id, auth.actor, "apps.delete_${model_nm}", spec.model.table, "${oid}", false, 200u16)
-                write_json_response(mut tx, 200u16, "{\"deleted\":true,\"id\":${oid}}", request_id, false, date, close)
+                let _ = try record_audit(mut h.db, request_id, auth.actor, "apps.delete_${model_name}", spec.model.table, "${id}", false, 200u16)
+                RouteResponse.json(200u16, "{\"deleted\":true,\"id\":${id}}")
             },
-            .Ok(false) => write_json_response(mut tx, 404u16, error_envelope("not_found", "${app_lbl}.${model_nm} #${oid} not found", "Check id.", false, request_id), request_id, false, date, close),
-            .Err(em) => write_json_response(mut tx, 409u16, error_envelope("conflict", em, "Cannot delete due to constraint.", false, request_id), request_id, false, date, close),
+            .Ok(false) => model_view_error(404u16, "not_found", missing, "Check id.", request_id),
+            .Err(error) => model_view_error(409u16, "conflict", error, "Cannot delete due to constraint.", request_id),
         }
-        return true
     }
-    write_json_response(mut tx, 405u16, error_envelope("method_not_allowed", "method ${m_str} not allowed on ${path}", "Use GET, PATCH, or DELETE.", false, request_id), request_id, false, date, close)
-    true
+    let creating = operation is .Create
+    if !(operation is .Detail) && !json_body {
+        return model_view_error(415u16, "unsupported_media_type", "Content-Type must be application/json", "Send 'Content-Type: application/json'.", request_id)
+    }
+    let existing: Option<Map<str, str>> = if creating {
+        .None
+    } else {
+        match registry_get_row(mut h.db, spec, id, tenant) {
+            .Ok(.Some(row)) => .Some(move row),
+            .Ok(.None) => return model_view_error(404u16, "not_found", missing, "Check id.", request_id),
+            .Err(error) => return model_view_error(500u16, "db_error", error, "Retry.", request_id),
+        }
+    }
+    if operation is .Detail {
+        let .Some(row) = existing else { return model_view_error(404u16, "not_found", missing, "Check id.", request_id) }
+        return RouteResponse.json(200u16, registry_row_json(spec, row))
+    }
+    let form = match decode_json_object_to_form(body, spec, existing) {
+        .Ok(values) => move values,
+        .Err(error) => return model_view_error(400u16, "invalid_json", error, "Send a JSON object matching model fields.", request_id),
+    }
+    let existing_id: Option<i64> = if creating { .None } else { .Some(id) }
+    let assignments = match validate_model_form(mut h.db, spec, form, tenant, existing_id) {
+        .Ok(values) => move values,
+        .Err(state) => {
+            let message = "validation failed"
+            let fields = state.field_errors.keys()
+            if !fields.is_empty() { message = state.field_errors.lookup(fields[0]) ?? "validation failed" }
+            return model_view_error(400u16, "validation_error", message, "Inspect field constraints.", request_id)
+        },
+    }
+    let object_id = id
+    if creating {
+        match registry_create_row(mut h.db, spec, move assignments, auth.actor, tenant) {
+            .Ok(created) => { object_id = created },
+            .Err(error) => return model_view_error(409u16, "conflict", error, "Check unique or FK constraints.", request_id),
+        }
+    } else {
+        if registry_update_row(mut h.db, spec, id, move assignments, auth.actor, tenant) is .Err(error) {
+            return model_view_error(409u16, "conflict", error, "Check constraints.", request_id)
+        }
+    }
+    h.query_cache.clear()
+    let status = if creating { 201u16 } else { 200u16 }
+    let verb = if creating { "create" } else { "update" }
+    let _ = try record_audit(mut h.db, request_id, auth.actor, "apps.${verb}_${model_name}", spec.model.table, "${object_id}", false, status)
+    let result = match registry_get_row(mut h.db, spec, object_id, tenant) {
+        .Ok(.Some(row)) => registry_row_json(spec, row),
+        _ => "{\"id\":${object_id}}",
+    }
+    RouteResponse.json(status, result)
 }

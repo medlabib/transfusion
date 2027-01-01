@@ -1,0 +1,80 @@
+/// In-process HTTP client for testing the live request dispatcher without sockets.
+namespace transfusion
+
+pub struct TestClient {
+    pub peer_key: str = "ip:127.0.0.1"
+}
+
+pub struct TestResponse {
+    pub status: u16
+    pub headers: Vec<(str, str)>
+    pub body: Vec<u8>
+}
+
+pub fn TestResponse.header(response: TestResponse, name: str) -> Option<str> {
+    let normalized = std.text.ascii_lower_str(name)
+    for i: u64 in 0..response.headers.len() {
+        if response.headers[i].0 == normalized { return .Some(response.headers[i].1.clone()) }
+    }
+    .None
+}
+
+pub fn TestResponse.text(response: TestResponse) -> Option<str> {
+    .Some(std.text.from_utf8_slice(response.body.view_of()) catch { _ => return .None })
+}
+
+pub fn TestClient.request(
+    client: TestClient,
+    mut app: TransfusionApp,
+    method: str,
+    target: str,
+    headers: [(str, str)],
+    body: [u8],
+) -> Result<TestResponse, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, RouteViews } {
+    let limits = http.ConnLimits { max_head: MAX_HEAD_BYTES, max_headers: 64u64, max_body: 1048576u64 }
+    if has_ctl_chars(method) || has_ctl_chars(target) { return .Err("invalid request line") }
+    let input = std.bytes.Bytes.new()
+    let verb = std.text.ascii_upper_str(method)
+    input.push_str("${verb} ${target} HTTP/1.1\r\n")
+    let has_host = false
+    for i: u64 in 0..headers.len() {
+        let (name, value) = headers[i]
+        if name.is_empty() || name.contains(":") || has_ctl_chars(name) || has_ctl_chars(value) {
+            return .Err("invalid request header")
+        }
+        let normalized = std.text.ascii_lower_str(name)
+        if normalized == "host" { has_host = true }
+        if normalized == "content-length" || normalized == "transfer-encoding" {
+            return .Err("the in-process client sets request framing")
+        }
+        input.push_str("${name}: ${value}\r\n")
+    }
+    if !has_host { input.push_str("Host: localhost\r\n") }
+    input.push_str("Content-Length: ${body.len()}\r\n\r\n")
+    let head_end = input.len()
+    if head_end > limits.max_head || body.len() > limits.max_body { return .Err("request exceeds HTTP limits") }
+    input.push_bytes(body)
+
+    let rx = input.view_of()
+    let head = http.parse_head(rx, head_end, limits) catch { _ => return .Err("malformed HTTP request") }
+    let span = std.bytes.Span { off: head_end.to_u32(), len: head.content_length.to_u32() }
+    let date: [u8] = "Thu, 01 Jan 1970 00:00:00 GMT"
+    let tx = std.bytes.Bytes.new()
+    if check_request_head(mut app, head, rx, client.peer_key, date, mut tx) {
+        handle_request_with_views(mut app, head, rx, span, client.peer_key, date, true, mut tx)
+    }
+    parse_test_response(tx.view_of())
+}
+
+fn parse_test_response(raw: [u8]) -> Result<TestResponse, str> {
+    let .Some(body_offset) = find_header_end_from(raw, 0u64) else { return .Err("incomplete HTTP response") }
+    let head = std.text.from_utf8_slice(raw[0u64..body_offset - 4u64]) catch { _ => return .Err("invalid HTTP response header") }
+    let lines = head.split("\r\n")
+    let headers = Vec.new<(str, str)>()
+    for i: u64 in 1u64..lines.len() {
+        let line = lines[i]
+        let colon = line.find(":") catch { _ => return .Err("invalid HTTP response header") }
+        headers.push((std.text.ascii_lower_str(line[0u64..colon].clone()), line[colon + 1u64..line.len()].trim().clone()))
+    }
+    .Ok(TestResponse { status: parse_response_status(raw), headers: move headers, body: raw[body_offset..raw.len()].to_vec() })
+}

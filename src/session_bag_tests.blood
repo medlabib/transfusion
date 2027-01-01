@@ -1,0 +1,94 @@
+namespace transfusion
+
+fn test_session_bag(info: SessionInfo) -> Option<SessionBag> {
+    session_bag_for_auth(AuthResult {
+        ok: true, actor: info.username.clone(), role: info.role.clone(), is_session: true,
+        csrf_token: info.csrf_token.clone(), session_hash: info.token_hash.clone(), scopes: "*", tenant_id: "default",
+    })
+}
+
+test "session bag persists and isolates values within active sessions" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let db = bsqlite.Database.open_writer("/session_values.db", "")?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("PRAGMA foreign_keys=ON")?
+        assert migrate(mut db)? == SCHEMA_VERSION
+        let .Ok(id) = create_user(mut db, "session-user", "valid-password", "user") else { assert false; return }
+        let .Some((token_a, _)) = create_session(mut db, id, "session-user", "user", 3600i64) else { assert false; return }
+        let .Some((token_b, _)) = create_session(mut db, id, "session-user", "user", 3600i64) else { assert false; return }
+        let .Some(a) = lookup_session(mut db, token_a) else { assert false; return }
+        let .Some(b) = lookup_session(mut db, token_b) else { assert false; return }
+        let .Some(bag_a) = test_session_bag(a) else { assert false; return }
+        let .Some(bag_b) = test_session_bag(b) else { assert false; return }
+        assert session_bag_for_auth(deny_auth()) is .None
+
+        assert bag_a.set(mut db, "cart", "alpha") is .Ok
+        assert bag_b.get(mut db, "cart") == .Ok(.None)
+        assert bag_b.set(mut db, "cart", "beta") is .Ok
+        assert bag_a.set(mut db, "cart", "") is .Ok
+        assert bag_a.get(mut db, "cart") == .Ok(.Some(""))
+        assert bag_a.remove(mut db, "cart") == .Ok(true)
+        assert bag_a.remove(mut db, "cart") == .Ok(false)
+        assert bag_a.get(mut db, "cart") == .Ok(.None)
+        assert bag_b.get(mut db, "cart") == .Ok(.Some("beta"))
+        assert bag_b.clear(mut db) == .Ok(1i64)
+        assert lookup_session(mut db, token_b) is .Some
+
+        assert bag_a.set(mut db, "", "invalid") is .Err
+        for i: u64 in 0u64..64u64 { assert bag_a.set(mut db, "key-${i}", "value") is .Ok }
+        assert bag_a.set(mut db, "excess", "invalid") is .Err
+        assert bag_a.set(mut db, "key-0", "replacement") is .Ok
+        assert bag_a.get(mut db, "key-0") == .Ok(.Some("replacement"))
+
+        let _ = db.exec_params("UPDATE transfusion_sessions SET expires_at = 0 WHERE token_hash = ?", [.Text(std.bytes.of_str(a.token_hash))])?
+        assert bag_a.get(mut db, "key-0") == .Ok(.None)
+        assert bag_a.set(mut db, "key-0", "expired") is .Err
+        assert prune_sessions(mut db)? == 1i64
+        assert count_table(mut db, "transfusion_session_values") == 0i64
+
+        assert bag_b.set(mut db, "cart", "re-created") is .Ok
+        delete_session(mut db, b.token_hash)
+        assert bag_b.set(mut db, "cart", "revoked") is .Err
+        assert count_table(mut db, "transfusion_session_values") == 0i64
+    }
+}
+
+test "session schema v8 rolls back and preserves v7 users and sessions" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let db = bsqlite.Database.open_writer("/session_profiles.db", "")?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("PRAGMA foreign_keys=ON")?
+        let _ = migrate(mut db)?
+        assert rollback_migration(mut db, 7i64)? == 1i64
+        let .Ok(id) = create_user(mut db, "profile-user", "valid-password", "user") else { assert false; return }
+        let _ = db.exec_params(
+            "INSERT INTO transfusion_sessions (token_hash, user_id, username, role, csrf_token, expires_at, created_at) VALUES (?, ?, 'profile-user', 'user', 'old-token', ?, ?)",
+            [.Text(std.bytes.of_str("old-session-hash")), .Int(id), .Int(unix_now_s() + 3600i64), .Int(unix_now_s())],
+        )?
+        assert migrate(mut db)? == 1i64
+        let .Some(empty) = get_user_profile(mut db, id)? else { assert false; return }
+        assert empty.email == "" && empty.first_name == "" && empty.last_name == "" && empty.last_login is .None
+
+        assert update_user_profile(mut db, id, "not-email", "First", "Last") is .Err
+        assert update_user_profile(mut db, id, "user@example.org", "First", "Last") is .Ok
+        let .Some((new_token, _)) = create_session(mut db, id, "profile-user", "user", 3600i64) else { assert false; return }
+        let .Some(profile) = get_user_profile(mut db, id)? else { assert false; return }
+        assert profile.email == "user@example.org" && profile.first_name == "First" && profile.last_name == "Last"
+        assert profile.last_login is .Some(t) && t > 0i64
+        assert update_user_profile(mut db, id, "", "Updated", "") is .Ok
+        let .Some(updated) = get_user_profile(mut db, id)? else { assert false; return }
+        assert updated.email == "" && updated.first_name == "Updated" && updated.last_login == profile.last_login
+        assert get_user_by_id(mut db, id) is .Some(user) && user.2 == "user"
+        assert lookup_session(mut db, new_token) is .Some
+        assert count_table(mut db, "transfusion_sessions") == 2i64
+
+        assert rollback_migration(mut db, 7i64)? == 1i64
+        assert current_schema_version(mut db)? == 7i64
+        assert count_table(mut db, "transfusion_users") == 1i64
+        assert count_table(mut db, "transfusion_sessions") == 2i64
+        assert db.query("SELECT name FROM sqlite_master WHERE name IN ('transfusion_session_values', 'transfusion_user_profiles')")?.is_empty()
+        assert db.query("PRAGMA foreign_key_check")?.is_empty()
+        assert migrate(mut db)? == 1i64
+        assert get_user_profile(mut db, id)? is .Some(reset) && reset.last_login is .None
+    }
+}

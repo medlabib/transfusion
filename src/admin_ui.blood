@@ -678,7 +678,26 @@ pub fn render_model_change_page(
     form_state: FormState,
     can_delete: bool,
 ) -> str needs { std.sys.Fs } {
+    let auth = AuthResult {
+        ok: true, actor: user_name.clone(), role: role.clone(), is_session: true,
+        csrf_token: csrf_token.clone(), tenant_id: tenant_id.clone(), session_hash: "",
+    }
+    render_model_change_page_for_actor(mut db, reg, spec, id, auth, flash_msg, form_state, can_delete)
+}
+
+fn render_model_change_page_for_actor(
+    mut db: bsqlite.Database,
+    reg: AppRegistry,
+    spec: ModelAdminSpec,
+    id: i64,
+    auth: AuthResult,
+    flash_msg: str,
+    form_state: FormState,
+    can_delete: bool,
+) -> str needs { std.sys.Fs } {
     let base = spec.admin_base_url()
+    let tenant_id = auth.tenant_id
+    let csrf_token = auth.csrf_token
     let title_val = registry_row_repr(spec, form_state.values)
     let out = std.bytes.Bytes.new()
     push_breadcrumbs(mut out, [("/admin", "Home"), ("", spec.app_label.clone()), (base.clone(), spec.verbose_plural.clone()), ("", title_val.clone())])
@@ -694,45 +713,56 @@ pub fn render_model_change_page(
 
     for ii: u64 in 0..spec.inlines.len() {
         let inl = spec.inlines[ii]
-        let .Some(child_spec) = reg.find_model(inl.child_app, inl.child_model) else { continue }
-        let child_base = child_spec.admin_base_url()
-        let f_map = Map.new<str, str>()
-        f_map.insert(inl.fk_col.clone(), "${id}")
-        let child_rows = registry_list_rows(mut db, child_spec, tenant_id, "", f_map, "id", 1u64, 50u64, "")
+        let .Some(child_spec) = inline_child_spec(reg, spec, inl) else { continue }
+        let can_view_child = user_has_model_perm(mut db, auth, inl.child_app, inl.child_model, "view")
+        let can_add_child = user_has_model_perm(mut db, auth, inl.child_app, inl.child_model, "add")
+        let can_change_child = user_has_model_perm(mut db, auth, inl.child_app, inl.child_model, "change")
+        let can_delete_child = user_has_model_perm(mut db, auth, inl.child_app, inl.child_model, "delete")
+        if !can_view_child && !can_add_child && !can_change_child && !can_delete_child { continue }
+        let inline_base = "${base}/${id}/inlines/${inline_route_name(inl)}"
         out.push_str("<section class=\"inline-card\"><h2>${html.escape_text(inl.title)}</h2>")
-        if child_rows is .Ok(cres) {
-            if cres.rows.is_empty() {
-                out.push_str("<p class=\"empty\">No related ${html.escape_text(child_spec.verbose_plural)} yet.</p>")
-            } else {
-                push_table_open(mut out, "inl-${ii}-cap", "${inl.title} (${cres.total})")
-                out.push_str("<thead><tr><th scope=\"col\">ID</th><th scope=\"col\">${html.escape_text(child_spec.primary_display_col)}</th><th scope=\"col\">Status</th><th scope=\"col\">Actions</th></tr></thead><tbody>")
-                for ci: u64 in 0..cres.rows.len() {
-                    let crow = cres.rows[ci]
-                    let cdisp = registry_row_repr(child_spec, crow.cells)
-                    let cst = crow.cells.lookup("status") ?? ""
-                    out.push_str("<tr><td data-label=\"ID\" class=\"mono\">${crow.id}</td><td data-label=\"Name\"><a href=\"${html.escape_attr(child_base)}/${crow.id}/change\">${html.escape_text(cdisp)}</a></td><td data-label=\"Status\">")
-                    if !cst.is_empty() {
-                        out.push_str("<span class=\"badge ${html.escape_attr(cst)}\">${html.escape_text(cst)}</span>")
+        if can_view_child || can_change_child || can_delete_child {
+            let f_map = Map.new<str, str>()
+            f_map.insert(inl.fk_col.clone(), "${id}")
+            match registry_list_rows(mut db, child_spec, tenant_id, "", f_map, "id", 1u64, 50u64, "") {
+                .Ok(cres) => {
+                    if cres.rows.is_empty() {
+                        out.push_str("<p class=\"empty\">No related ${html.escape_text(child_spec.verbose_plural)} yet.</p>")
                     } else {
-                        out.push_str("-")
+                        let child_base = child_spec.admin_base_url()
+                        out.push_str("<ul class=\"action-list\">")
+                        for ci: u64 in 0..cres.rows.len() {
+                            let child = cres.rows[ci]
+                            let label = registry_row_repr(child_spec, child.cells)
+                            out.push_str("<li><a href=\"${html.escape_attr(child_base)}/${child.id}/change\">${html.escape_text(label)}</a>")
+                            if can_change_child {
+                                out.push_str("<details><summary>Edit ${html.escape_text(label)}</summary>")
+                                let child_state = FormState.from_values(child.cells.clone())
+                                let action_url = "${inline_base}/${child.id}/change"
+                                out.push_str(render_model_form_with_hidden_field(mut db, child_spec, "inl-${ii}-${child.id}", action_url, csrf_token, child_state, tenant_id, "Save changes", "", inl.fk_col))
+                                out.push_str("</details>")
+                            }
+                            if can_delete_child {
+                                out.push_str("<details><summary>Delete ${html.escape_text(label)}</summary>")
+                                out.push_str("<form method=\"post\" action=\"${html.escape_attr(inline_base)}/${child.id}/delete\"><input type=\"hidden\" name=\"csrf_token\" value=\"${html.escape_attr(csrf_token)}\">")
+                                out.push_str("<button type=\"submit\" class=\"danger small\">Confirm delete</button></form></details>")
+                            }
+                            out.push_str("</li>")
+                        }
+                        out.push_str("</ul>")
                     }
-                    out.push_str("</td><td data-label=\"Actions\"><a class=\"btn ghost small\" href=\"${html.escape_attr(child_base)}/${crow.id}/change\">Edit</a></td></tr>")
-                }
-                out.push_str("</tbody></table></div>")
+                },
+                .Err(_) => out.push_str("<p class=\"err\">Could not load related records.</p>"),
             }
         }
-        // Quick inline add form for child records bound to this parent FK.
-        if inl.child_app == "workspace" && inl.child_model == "items" {
-            out.push_str("<h3 style=\"margin-top:16px\">Add related item</h3><form method=\"post\" action=\"${html.escape_attr(base)}/${id}/inlines/items/add\" class=\"form-grid\">")
-            out.push_str("<input type=\"hidden\" name=\"csrf_token\" value=\"${html.escape_attr(csrf_token)}\">")
-            out.push_str("<div class=\"field\"><label for=\"inl-title-${ii}\">Title</label><input id=\"inl-title-${ii}\" name=\"title\" required></div>")
-            out.push_str("<div class=\"field\"><label for=\"inl-status-${ii}\">Status</label><select id=\"inl-status-${ii}\" name=\"status\"><option value=\"open\">open</option><option value=\"in_progress\">in_progress</option><option value=\"done\">done</option></select></div>")
-            out.push_str("<div class=\"field\"><label for=\"inl-prio-${ii}\">Priority</label><input id=\"inl-prio-${ii}\" name=\"priority\" type=\"number\" min=\"1\" max=\"5\" value=\"3\"></div>")
-            out.push_str("<div><button type=\"submit\" class=\"small\">Add item</button></div></form>")
+        if can_add_child {
+            out.push_str("<h3>Add ${html.escape_text(child_spec.verbose_name)}</h3>")
+            let defaults = model_add_defaults(child_spec)
+            out.push_str(render_model_form_with_hidden_field(mut db, child_spec, "inl-${ii}-add", "${inline_base}/add", csrf_token, defaults, tenant_id, "Add ${child_spec.verbose_name}", "", inl.fk_col))
         }
         out.push_str("</section>")
     }
-    page_layout_with_registry(reg, "Edit ${spec.verbose_name}", base, user_name, role, csrf_token, flash_msg, out.to_str() ?? "")
+    page_layout_with_registry(reg, "Edit ${spec.verbose_name}", base, auth.actor, auth.role, csrf_token, flash_msg, out.to_str() ?? "")
 }
 
 pub fn render_model_delete_confirm_page(

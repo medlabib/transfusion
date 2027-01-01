@@ -75,7 +75,7 @@ test "P4 migration v6 -> v5 -> v6 and v3 -> v2 round-trip preserves rows and FK 
         defer bsqlite.Database.close(move db)
         let _ = db.exec("PRAGMA foreign_keys=ON;")?
 
-        assert migrate(mut db)? == 7i64
+        assert migrate(mut db)? == SCHEMA_VERSION
         assert migrate(mut db)? == 0i64
         assert current_schema_version(mut db)? == SCHEMA_VERSION
         assert table_has_column(mut db, "projects", "tenant_id")?
@@ -87,15 +87,15 @@ test "P4 migration v6 -> v5 -> v6 and v3 -> v2 round-trip preserves rows and FK 
         assert it.status == 201u16
 
         assert (try rollback_migration(mut db, -1i64)) is .Err
-        assert (try rollback_migration(mut db, 8i64)) is .Err
+        assert (try rollback_migration(mut db, SCHEMA_VERSION + 1i64)) is .Err
 
-        assert rollback_migration(mut db, 5i64)? == 2i64
+        assert rollback_migration(mut db, 5i64)? == SCHEMA_VERSION - 5i64
         assert current_schema_version(mut db)? == 5i64
         assert rollback_migration(mut db, 5i64)? == 0i64
         assert projects_get(mut db, 1i64, "r2").status == 200u16
 
-        assert migrate(mut db)? == 2i64
-        assert current_schema_version(mut db)? == 7i64
+        assert migrate(mut db)? == SCHEMA_VERSION - 5i64
+        assert current_schema_version(mut db)? == SCHEMA_VERSION
         assert projects_get(mut db, 1i64, "r3").body.contains("keep-me")
         assert items_get(mut db, 1i64, "ri2").body.contains("\"project_id\":1")
         let fk_chk = db.query("PRAGMA foreign_key_check")?
@@ -111,10 +111,10 @@ test "P4 migration v6 -> v5 -> v6 and v3 -> v2 round-trip preserves rows and FK 
         let db2 = bsqlite.Database.open_writer("/wb_mig2.db", "")?
         defer bsqlite.Database.close(move db2)
         let _ = db2.exec("PRAGMA foreign_keys=ON;")?
-        assert migrate(mut db2)? == 7i64
+        assert migrate(mut db2)? == SCHEMA_VERSION
         assert projects_create(mut db2, "{\"name\":\"P\",\"slug\":\"p\"}", false, "p1").status == 201u16
         assert items_create(mut db2, "{\"title\":\"Survives\",\"project_id\":1}", false, "i1").status == 201u16
-        assert rollback_migration(mut db2, 2i64)? == 5i64
+        assert rollback_migration(mut db2, 2i64)? == SCHEMA_VERSION - 2i64
         assert !table_has_column(mut db2, "items", "project_id")?
         assert count_table(mut db2, "items") == 1i64
         assert db2.query("PRAGMA foreign_key_check")?.is_empty()
@@ -128,7 +128,7 @@ test "P5 scoped API keys, revocation, expiry, REST idempotency namespacing, and 
             let _ = db.exec("PRAGMA foreign_keys=ON;")?
             migrate(mut db)?
         }) {
-            .Ok(v) => assert v == 7i64,
+            .Ok(v) => assert v == SCHEMA_VERSION,
             .Err(e) => { bsqlite.Database.close(move db); fail e },
         }
 
@@ -223,7 +223,7 @@ test "P7 outbox atomicity, rollback on dedup conflict, stale lease recovery, DLQ
         let db = bsqlite.Database.open_writer("/wb_outbox.db", "")?
         defer bsqlite.Database.close(move db)
         let _ = db.exec("PRAGMA foreign_keys=ON;")?
-        assert migrate(mut db)? == 7i64
+        assert migrate(mut db)? == SCHEMA_VERSION
 
         // 2xx mutation writes outbox atomically; 4xx mutation writes none.
         let bad = run_resource_tx(mut db, "items", "create", 0i64, "{\"title\":\"Orphan\",\"project_id\":999}", false, "a", "create_item", "POST", "/api/v1/items", "", "", "ro0")
@@ -325,7 +325,7 @@ test "P11 MCP project tools, idempotency_key, scopes, and approval gate + P10 re
             let _ = db.exec("PRAGMA foreign_keys=ON;")?
             migrate(mut db)?
         }) {
-            .Ok(v) => assert v == 7i64,
+            .Ok(v) => assert v == SCHEMA_VERSION,
             .Err(e) => { bsqlite.Database.close(move db); fail e },
         }
 
@@ -394,7 +394,7 @@ test "P11 MCP project tools, idempotency_key, scopes, and approval gate + P10 re
         assert ready_ok.starts_with("HTTP/1.1 200")
         assert ready_ok.contains("traceparent: ${tp}\r\n")
         let rb = response_body(ready_ok)
-        assert json_str_field(rb, "db") == "ok" && json_i64_field(rb, "schema_version") == 7i64
+        assert json_str_field(rb, "db") == "ok" && json_i64_field(rb, "schema_version") == SCHEMA_VERSION
         assert rb.contains("\"pending_jobs\":") && rb.contains("\"pending_outbox\":")
 
         let ready_bad_tp = dispatch_raw(mut app, "GET /ready HTTP/1.1\r\nHost: 127.0.0.1\r\ntraceparent: 00-INVALID\r\n\r\n")
@@ -438,7 +438,7 @@ test "security audit regressions: Host validation, URL redaction, err sanitize, 
             let _ = db.exec("PRAGMA foreign_keys=ON;")?
             migrate(mut db)?
         }) {
-            .Ok(v) => assert v == 7i64,
+            .Ok(v) => assert v == SCHEMA_VERSION,
             .Err(e) => { bsqlite.Database.close(move db); fail e },
         }
         // Tenant-scoped admin key cannot call global MCP tools/resources.

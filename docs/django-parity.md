@@ -6,7 +6,23 @@
 
 PR #3 closed the core workflow gaps between Transfusion and Django (ModelAdmin CRUD, `ModelForm`, groups and model permissions, declarative `apps/`, URL routing, middleware, auto-escaping templates, safe static serving, and CSRF-protected multipart uploads). This document tracks what already works and every gap that remains before full Django parity.
 
-## What already works today
+## Current native implementation status
+
+This is still a pre-alpha framework, not a drop-in Django replacement. The sections below retain the original PR #3 baseline and remaining-gap descriptions for comparison.
+
+| Area | Implemented since PR #3 | Still open |
+| --- | --- | --- |
+| Data model | Rich declarative foreign keys, nullable fields, choices, file fields, related admin CRUD; dialect-aware ORM CRUD | Typed model hydration, many-to-many, one-to-one, deeper relations, composite declarative constraints, remaining field types and query expressions |
+| Migrations | [Dependency graph, checksum validation, explicit rollback](app-migration-graph.md); fail-safe generation when a diff needs a manual migration | Squashing, automatic destructive SQLite rebuild planning, data migration hooks |
+| Views and tests | [Stateful compiled views, namespaced URL reversal, generic JSON CRUD and in-process HTTP test client](compiled-views.md) | Full dispatch table ownership, arbitrary converters, HTML generic class-based views |
+| Templates | [Nested typed context, object lists, comparisons, elif, URL/static/CSRF tags, block.super](templates.md) | Custom tags/filters, context processors, compiled cache, multi-level inheritance refinements |
+| Media and assets | [Tenant-specific authenticated downloads, multipart model files, generic related admin edit/delete](declarative-apps.md); ETags, single-byte ranges, chunked HTTP requests, hashed static collection | Streaming responses, compression, atomic multi-row formsets, file lifecycle/storage backends |
+| Sessions and users | [Schema v8 session bags and user profiles](sessions.md) | Swappable user models, staff/superuser split, account recovery, MFA, pluggable authentication, queued messages and email/localization |
+| Development and runtime | Auto-restarting native dev watcher, native TLS keepalive, configurable reactor capacity, GraphQL tenant/scope checks, MCP approval policy | Live Postgres adapter, background dispatch, realtime transport, gRPC/Connect, proxy trust, storage/search, profiling, WASM |
+
+See the linked feature guides for exact APIs and limitations. Maintain the same migration directory for every command operating on a database with registered app migrations, e.g. `transfusion createsuperuser --apps-dir apps --db db.sqlite ...`. Applied migrations that disappear from disk are treated as drift, not silently skipped.
+
+## PR #3 baseline: what already worked
 
 | Django concept | Transfusion module | Current scope |
 | --- | --- | --- |
@@ -18,7 +34,7 @@ PR #3 closed the core workflow gaps between Transfusion and Django (ModelAdmin C
 | Declarative apps and CLI | [`src/apps_loader.blood`](../src/apps_loader.blood), [`src/manage.blood`](../src/manage.blood), [`src/main.blood`](../src/main.blood) | `startproject`, `startapp --fields`, `makemigrations` backed by `diff_models` and `.snapshot.spec`, `migrate_all`, `showmigrations --apps-dir`, reserved table prefix rejection, generic `/admin/:app/:model/*` and `/api/v1/apps/:app/:model/*`, and `run_cli_with_registry` for compiled Blood apps. |
 | Routing, middleware, templates, static, uploads | [`src/web_framework.blood`](../src/web_framework.blood), [`src/router_dispatch.blood`](../src/router_dispatch.blood) | Composable `UrlRouter` (`include`, `match_route`, `reverse`, `<int:>`, `<slug:>`, `<str:>`), pure `MiddlewareStack` (`use_before`/`use_after`), auto-escaping template engine (`{{ var }}`, filters `safe`/`upper`/`lower`/`default`/`length`, `{% extends %}`, `{% block %}`, `{% include %}`, `{% if %}`/`{% else %}`, `{% for %}`/`{% empty %}`), safe `/static/*` resolver (no symlinks/dotfiles/traversal, 2 MiB cap), binary-safe `multipart/form-data` parsing, and opt-in CSRF-protected `/admin/upload`. |
 
-## Remaining gaps
+## Original gap inventory (PR #3 baseline)
 
 ### 1. ORM and migrations
 
@@ -60,7 +76,7 @@ PR #3 closed the core workflow gaps between Transfusion and Django (ModelAdmin C
 - [ ] **In-process test client**: No Django-style `Client()` helper for dispatching requests in-process during unit tests; E2E tests currently spawn a local `transfusion serve` subprocess.
 - [ ] **Concurrency, realtime, and proxy headers**: The server runs in a single-process, single-threaded `std.sys.Poll` reactor (`MAX_CONNS = 64`) with no ASGI/WebSocket/SSE server, no background loop inside `serve` for outbound webhook dispatch (currently invoked via `transfusion webhooks dispatch`), and no trusted `X-Forwarded-For` handling behind reverse proxies.
 
-## Suggested priority roadmap
+## Original suggested priority roadmap
 
 ### Phase A: Highest day-to-day Django impact (no Blood stdlib blockers)
 

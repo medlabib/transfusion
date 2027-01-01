@@ -39,3 +39,23 @@ def test_static_etag_head_and_range(tmp_path):
         finally:
             proc.terminate()
             proc.wait(timeout=10)
+
+
+def test_collectstatic_fingerprints_without_mutating_source(tmp_path):
+    import hashlib
+    import json
+    source = tmp_path / "src-assets"
+    source.mkdir()
+    (source / "css").mkdir()
+    body = b"body{color:red}"
+    (source / "css" / "site.css").write_bytes(body)
+    output = tmp_path / "collected"
+    args = [str(BIN.resolve()), "collectstatic", "--static-dir", str(source), "--out", str(output)]
+    subprocess.run(args, cwd=tmp_path, env=clean_env(), check=True, capture_output=True, timeout=10)
+    manifest = json.loads((output / "static-manifest.json").read_text())
+    fingerprint = manifest["assets"]["css/site.css"]
+    assert fingerprint == f"__tf_hashed/{hashlib.sha256(body).hexdigest()}/css/site.css"
+    assert (output / fingerprint).read_bytes() == body
+    assert (output / "css/site.css").read_bytes() == body
+    assert (source / "css/site.css").read_bytes() == body
+    assert subprocess.run(args, cwd=tmp_path, env=clean_env(), capture_output=True).returncode != 0

@@ -1,0 +1,108 @@
+namespace transfusion
+
+layer RouteViews.Tests: RouteViews needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    fn dispatch(tag: str, req: RouteRequest, mut db: bsqlite.Database, ctx: RouteViewContext) -> RouteResponse {
+        if tag != "visits" { return RouteResponse.text(404u16, "unknown view") }
+        if req.method == "POST" {
+            let random = std.sys.Random.bytes(8u64) catch { _ => return RouteResponse.text(500u16, "random unavailable") }
+            let key = std.enc.hex_str(random.view_of())
+            let _ = db.exec_params("INSERT INTO visits (key, created) VALUES (?, ?)", [.Text(std.bytes.of_str(key)), .Int(unix_now_s())]) catch { _ => return RouteResponse.text(500u16, "cannot write") }
+            if ctx.session is .Some(session) {
+                if session.set(mut db, "visit", "saved") is .Err(_) { return RouteResponse.text(500u16, "cannot write session") }
+            }
+        }
+        let auth = if ctx.csrf_token is .Some(_) { "session" } else if ctx.authenticated { "bearer" } else { "anonymous" }
+        let marker = ""
+        if ctx.session is .Some(session) && session.get(mut db, "visit") is .Ok(.Some(value)) { marker = value.clone() }
+        let rows = db.query("SELECT COUNT(*) FROM visits") catch { _ => return RouteResponse.text(500u16, "cannot read") }
+        let .Some(row) = rows.get(0u64) else { return RouteResponse.text(500u16, "missing count") }
+        let count = cell_i64(row, 0u64)
+        RouteResponse.text(200u16, "${ctx.actor}:${auth}:${ctx.config.require_auth}:${count}:${marker}")
+    }
+}
+
+fn view_after(req: RouteRequest, mut resp: RouteResponse) {
+    resp.headers.push(("X-View-Path", req.path.clone()))
+}
+
+test "stateful views borrow the live database and enforce session CSRF" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, RouteViews.Tests } {
+        let cfg = default_config()
+        cfg.api_key = "test-master"
+        let router = UrlRouter.new()
+        router.add("count", "GET", "/visits", .StatefulView { tag: "visits" }, "", "auth")
+        router.add("visit", "POST", "/visits", .StatefulView { tag: "visits" }, "", "auth")
+        router.add("public_visit", "POST", "/public-visit", .StatefulView { tag: "visits" }, "", "public")
+        let middleware = MiddlewareStack.new()
+        middleware.use_after(view_after)
+        let db = bsqlite.Database.open_writer("/view-test.db", "")?
+        let app = TransfusionApp.new_with(move db, move cfg, default_app_registry(), move router, move middleware)?
+        defer TransfusionApp.close(move app)
+        let _ = migrate(mut app.db)?
+        let _ = app.db.exec("CREATE TABLE visits (key TEXT PRIMARY KEY, created INTEGER NOT NULL)")?
+        let .Ok(uid) = create_user(mut app.db, "reader", "reader-test-pass", "user") else { assert false; return }
+        let .Some((session, csrf)) = create_session(mut app.db, uid, "reader", "user", 3600i64) else { assert false; return }
+        let cookie = "${SESSION_COOKIE}=${session}"
+        let client = TestClient {}
+
+        let .Ok(anonymous) = client.request(mut app, "GET", "/visits", [], "") else { assert false; return }
+        assert anonymous.status == 401u16
+        let .Ok(bearer) = client.request(mut app, "GET", "/visits", [("Authorization", "Bearer test-master")], "") else { assert false; return }
+        assert bearer.status == 200u16 && bearer.text() == .Some("api_key:bearer:true:0:")
+        assert bearer.header("X-View-Path") == .Some("/visits")
+        let .Ok(blocked) = client.request(mut app, "POST", "/public-visit", [("Cookie", cookie.clone())], "") else { assert false; return }
+        assert blocked.status == 403u16
+        let .Ok(cross_origin) = client.request(mut app, "POST", "/visits", [("Cookie", cookie.clone()), ("X-CSRF-Token", csrf.clone()), ("Origin", "https://other.example")], "") else { assert false; return }
+        assert cross_origin.status == 403u16
+        let .Ok(accepted) = client.request(mut app, "POST", "/visits", [("Cookie", cookie.clone()), ("Content-Type", "application/x-www-form-urlencoded")], "csrf_token=${csrf}") else { assert false; return }
+        assert accepted.status == 200u16 && accepted.text() == .Some("reader:session:true:1:saved")
+        let .Ok(count) = client.request(mut app, "GET", "/visits", [("Cookie", cookie.clone())], "") else { assert false; return }
+        assert count.status == 200u16 && count.text() == .Some("reader:session:true:1:saved")
+    }
+}
+
+test "namespaced generic views reuse the authenticated model API" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, RouteViews.Unconfigured } {
+        let cfg = default_config()
+        cfg.api_key = "test-master"
+        let projects = UrlRouter.new()
+        projects.add_model_view("list", "/", "workspace", "projects", .List)
+        projects.add_model_view("create", "/", "workspace", "projects", .Create)
+        projects.add_model_view("detail", "/<int:id>", "workspace", "projects", .Detail)
+        projects.add_model_view("update", "/<int:id>", "workspace", "projects", .Update)
+        projects.add_model_view("delete", "/<int:id>", "workspace", "projects", .Delete)
+        let tracker = UrlRouter.new()
+        tracker.include_namespaced("/projects", "projects", projects)
+        let router = UrlRouter.new()
+        router.include_namespaced("/tracker", "tracker", tracker)
+        let .Some(path) = router.reverse("tracker:projects:detail", [("id", "1")]) else { assert false; return }
+        assert path == "/tracker/projects/1"
+        assert router.reverse("detail", [("id", "1")]) is .None
+        assert router.reverse("tracker:projects:detail", [("id", "../1")]) is .None
+        assert router.reverse("tracker:projects:detail", [("id", "invalid")]) is .None
+        let db = bsqlite.Database.open_writer("/generic-views.db", "")?
+        let app = TransfusionApp.new_with(move db, move cfg, default_app_registry(), move router, MiddlewareStack.new())?
+        defer TransfusionApp.close(move app)
+        let _ = migrate(mut app.db)?
+        let .Ok((_, reader)) = create_api_key(mut app.db, "reader", "agent", "read", "second", 3600i64) else { assert false; return }
+        let client = TestClient {}
+        let write_headers = [("Authorization", "Bearer test-master"), ("Content-Type", "application/json")]
+
+        let .Ok(created) = client.request(mut app, "POST", "/tracker/projects", write_headers, "{\"name\":\"Tracker\",\"slug\":\"tracker\"}") else { assert false; return }
+        assert created.status == 201u16 && (created.text() ?? "").contains("tracker")
+        let .Ok(list) = client.request(mut app, "GET", "/tracker/projects?search=Tracker", write_headers, "") else { assert false; return }
+        assert list.status == 200u16 && (list.text() ?? "").contains("Tracker")
+        let .Ok(detail) = client.request(mut app, "GET", path, write_headers, "") else { assert false; return }
+        assert detail.status == 200u16
+        let .Ok(other_tenant) = client.request(mut app, "GET", path, [("Authorization", "Bearer ${reader}")], "") else { assert false; return }
+        assert other_tenant.status == 404u16
+        let .Ok(denied) = client.request(mut app, "DELETE", path, [("Authorization", "Bearer ${reader}")], "") else { assert false; return }
+        assert denied.status == 403u16
+        let .Ok(updated) = client.request(mut app, "PATCH", path, write_headers, "{\"name\":\"Renamed\"}") else { assert false; return }
+        assert updated.status == 200u16 && (updated.text() ?? "").contains("Renamed")
+        let .Ok(deleted) = client.request(mut app, "DELETE", path, write_headers, "") else { assert false; return }
+        assert deleted.status == 200u16
+        let .Ok(missing) = client.request(mut app, "GET", path, write_headers, "") else { assert false; return }
+        assert missing.status == 404u16
+    }
+}

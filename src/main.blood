@@ -293,7 +293,7 @@ fn run_mcp_stdio(mut db: bsqlite.Database, cfg: TransfusionConfig, approval_acto
 }
 
 fn usage() -> str {
-    "transfusion ${VERSION} - agent-first batteries-included backend in Blood\n\nCommands:\n  serve [--host H] [--port P] [--db PATH] [--apps-dir D] [--static-dir D] [--templates-dir D] [--media-dir D] [--dev] [--tls-cert CERT --tls-key KEY]\n  dev [--host H] [--port P] [--db PATH] [--watch PATH] [--check-once]\n  redis-serve [--host H] [--port P] [--aof PATH]\n  probe [--db-url URL] [--redis-url URL]\n  startproject <dir>\n  startapp <name> [--fields f1:type,f2:type] [--out DIR]\n  apps list [--dir DIR]\n  makemigrations <app> [--fields f1:type,f2:type] [--name LABEL] [--out DIR]\n  showmigrations [--db PATH] [--apps-dir D]\n  new <dir>\n  scaffold model <name> [--fields f1:type,f2:type] [--out DIR] [--stdout]\n  config check\n  migrate [--db PATH] [--apps-dir D]\n  check [--deploy] [--db PATH]\n  dumpdata [--db PATH]\n  loaddata [--db PATH] [--file PATH]\n  fixtures load [--db PATH] [--file PATH]\n  createsuperuser --username U [--password P] [--role admin|user|agent] [--db PATH]\n  changepassword --username U [--password P] [--db PATH]\n  jobs list|run [--db PATH]\n  webhooks dispatch [--db PATH]\n  routes | showurls\n  schema graphql|openapi|json|agent|asyncapi|proto\n  sdk ts\n  mcp --stdio [--db PATH]\n  mcp approve <approval-id> --action <delete_item|delete_project> --target-id <id> [--db PATH]\n  manage <command> [args...]\n  doctor\n"
+    "transfusion ${VERSION} - agent-first batteries-included backend in Blood\n\nCommands:\n  serve [--host H] [--port P] [--db PATH] [--apps-dir D] [--static-dir D] [--templates-dir D] [--media-dir D] [--dev] [--tls-cert CERT --tls-key KEY]\n  dev [--host H] [--port P] [--db PATH] [--watch PATH] [--check-once]\n  redis-serve [--host H] [--port P] [--aof PATH]\n  probe [--db-url URL] [--redis-url URL]\n  startproject <dir>\n  startapp <name> [--fields f1:type,f2:type] [--out DIR]\n  apps list [--dir DIR]\n  makemigrations <app> [--fields f1:type,f2:type] [--name LABEL] [--out DIR]\n  showmigrations [--db PATH] [--apps-dir D]\n  collectstatic [--static-dir D] [--out D]\n  new <dir>\n  scaffold model <name> [--fields f1:type,f2:type] [--out DIR] [--stdout]\n  config check\n  migrate [--db PATH] [--apps-dir D]\n  migrate <app> <target|zero> [--db PATH] [--apps-dir D]\n  check [--deploy] [--db PATH]\n  dumpdata [--db PATH]\n  loaddata [--db PATH] [--file PATH]\n  fixtures load [--db PATH] [--file PATH]\n  createsuperuser --username U [--password P] [--role admin|user|agent] [--db PATH]\n  changepassword --username U [--password P] [--db PATH]\n  jobs list|run [--db PATH]\n  webhooks dispatch [--db PATH]\n  routes | showurls\n  schema graphql|openapi|json|agent|asyncapi|proto\n  sdk ts\n  mcp --stdio [--db PATH]\n  mcp approve <approval-id> --action <delete_item|delete_project> --target-id <id> [--db PATH]\n  manage <command> [args...]\n  doctor\n"
 }
 
 fn fail_exit(msg: str) needs { std.sys.Stdio, std.sys.Process } {
@@ -306,7 +306,7 @@ fn run_serve_with(
     move reg: AppRegistry,
     move router: UrlRouter,
     move mw: MiddlewareStack,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process, std.sys.Env, std.os.Libc } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process, std.sys.Env, std.os.Libc, RouteViews } {
     if cfg.require_auth && cfg.api_key.is_empty() {
         fail_exit("TRANSFUSION_API_KEY is required when require_auth=true (pass --dev for local unauthenticated mode)")
     }
@@ -394,6 +394,16 @@ pub fn run_cli_with_registry(
     move router: UrlRouter,
     move mw: MiddlewareStack,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Dns, std.sys.TlsRoots, std.os.Libc } {
+    provide { RouteViews.Unconfigured } {
+        run_cli_with_views(move reg, move router, move mw)
+    }
+}
+
+pub fn run_cli_with_views(
+    move reg: AppRegistry,
+    move router: UrlRouter,
+    move mw: MiddlewareStack,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Dns, std.sys.TlsRoots, std.os.Libc, RouteViews } {
         let args = collect_args()
         if args.len() > 0u64 && args[0] == "manage" {
             let shifted = Vec.new<str>()
@@ -625,7 +635,7 @@ pub fn run_cli_with_registry(
                 fail_exit("unexpected argument for ${cmd}: ${flags.arg2}")
                 return
             }
-        } else if cmd != "mcp" && !flags.subcmd.is_empty() {
+        } else if cmd != "mcp" && cmd != "migrate" && !flags.subcmd.is_empty() {
             fail_exit("unexpected argument for ${cmd}: ${flags.subcmd}")
             return
         }
@@ -826,7 +836,22 @@ pub fn run_cli_with_registry(
                     .Err(_) => fail_exit("could not open database ${cfg.db_path}"),
                 }
             },
-            "migrate" => {
+             "migrate" => {
+                if !flags.subcmd.is_empty() {
+                    if flags.arg2.is_empty() { fail_exit("use migrate <app> <target migration number|zero>"); return }
+                    match (try open_db(cfg.db_path)) {
+                        .Ok(db) => {
+                            let result = rollback_app_graph(mut db, cfg.apps_dir, flags.subcmd, flags.arg2)
+                            bsqlite.Database.close(move db)
+                            match result {
+                                .Ok(n) => println_out("rolled back: ${n} app migration(s)"),
+                                .Err(e) => fail_exit(e),
+                            }
+                        },
+                        .Err(_) => fail_exit("could not open database ${cfg.db_path}"),
+                    }
+                    return
+                }
                 match (try open_db(cfg.db_path)) {
                     .Ok(db) => {
                         let ok = match migrate_all(mut db, cfg.apps_dir) {
@@ -868,6 +893,13 @@ pub fn run_cli_with_registry(
                         }
                     },
                     .Err(_) => fail_exit("could not open database ${cfg.db_path}"),
+                }
+            },
+            "collectstatic" => {
+                let out = if flags.out_dir == "." { "collected-static" } else { flags.out_dir }
+                match collect_static(cfg.static_dir,out) {
+                    .Ok(n) => println_out("collected ${n} static asset(s) into ${out}"),
+                    .Err(e) => fail_exit(e),
                 }
             },
             "showmigrations" => {

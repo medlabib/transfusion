@@ -6,7 +6,7 @@ Transfusion is pre-alpha software and is not intended for production use. Only t
 
 | Version | Supported |
 | --- | --- |
-| `0.3.0-alpha` (`package.blood` lists `0.3.0`) / `main` | Best-effort fixes only |
+| `0.3.0-alpha` / `main` | Best-effort fixes only |
 | Earlier tags | No |
 
 ## Implemented security controls

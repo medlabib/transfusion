@@ -178,7 +178,7 @@ fn queue_err(mut s: ConnSlot, status: u16, code: str, msg: str, hint: str, date:
     s.deadline_ns = now_ns + CONN_TIMEOUT_NS
 }
 
-fn process_slot_rx(mut s: ConnSlot, mut app: TransfusionApp, max_body: u64, limits: http.ConnLimits, date: [u8], now_ns: u64) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+fn process_slot_rx(mut s: ConnSlot, mut app: TransfusionApp, max_body: u64, limits: http.ConnLimits, date: [u8], now_ns: u64) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, RouteViews } {
     loop {
         if s.has_tx { return true }
         if !s.reading_req && !s.rx.is_empty() {
@@ -258,7 +258,7 @@ fn process_slot_rx(mut s: ConnSlot, mut app: TransfusionApp, max_body: u64, limi
         }
         let body_span = std.bytes.Span { off: head_end.to_u32(), len: head.content_length.to_u32() }
         let close = !head.keep_alive
-        handle_request(mut app, head, s.rx.view_of(), body_span, s.peer_key, date, close, mut s.tx)
+        handle_request_with_views(mut app, head, s.rx.view_of(), body_span, s.peer_key, date, close, mut s.tx)
         consume_request(mut s.rx, need)
         s.progress = RequestProgress {}
         s.scan_from = 0u64
@@ -302,7 +302,7 @@ fn begin_drain(
 
 /// Non-blocking std.sys.Poll server supporting up to 64 concurrent keep-alive sockets,
 /// absolute per-phase deadlines, peer-IP rate limiting, listener backpressure, and job ticking.
-pub fn serve_transfusion(listener: std.os.Fd, mut app: TransfusionApp, max_body: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc } fails { std.sys.IoError } {
+pub fn serve_transfusion(listener: std.os.Fd, mut app: TransfusionApp, max_body: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc, RouteViews } fails { std.sys.IoError } {
     provide { std.sys.Signals.Live } {
         let safe_max_body = if max_body > std.u32.MAX.to_u64() { std.u32.MAX.to_u64() } else { max_body }
         let limits = http.ConnLimits { max_head: MAX_HEAD_BYTES, max_headers: 64u64, max_body: safe_max_body }
@@ -554,7 +554,7 @@ fn process_tls_slot(
     date: [u8],
     now_ns: u64,
     mut poller: std.sys.Poller,
-) -> Option<TlsConnSlot> needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+) -> Option<TlsConnSlot> needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, RouteViews } {
     let TlsConnSlot { id, fd, peer_key, rx_enc, tx_enc, sent, plain, tx_plain, scan_from, progress, state, deadline_ns, reading_req, close_after_tx, has_tx } = s
     let cur_state = move state
 
@@ -869,7 +869,7 @@ fn process_tls_slot(
         }
         let body_span = std.bytes.Span { off: head_end.to_u32(), len: head.content_length.to_u32() }
         let close = !head.keep_alive
-        handle_request(mut app, head, plain.view_of(), body_span, peer_key, date, close, mut tx_plain)
+        handle_request_with_views(mut app, head, plain.view_of(), body_span, peer_key, date, close, mut tx_plain)
         consume_request(mut plain, need)
         let next_state = match cur_state {
             .Open { sess } => {
@@ -908,7 +908,7 @@ fn process_tls_slot(
 
 /// Non-blocking opt-in TLS 1.3 server using std.sys.Poll and Blood's pkg/tls
 /// (unaudited; recommended for local dev/testing only).
-pub fn serve_transfusion_tls(listener: std.os.Fd, mut app: TransfusionApp, cert_path: str, key_path: str, max_body: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc } fails { std.sys.IoError, tls.ServerConfigError } {
+pub fn serve_transfusion_tls(listener: std.os.Fd, mut app: TransfusionApp, cert_path: str, key_path: str, max_body: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc, RouteViews } fails { std.sys.IoError, tls.ServerConfigError } {
     provide { std.sys.Signals.Live } {
         let chain_pem = std.sys.Fs.read(cert_path)?
         let key_pem = std.sys.Fs.read(key_path)?

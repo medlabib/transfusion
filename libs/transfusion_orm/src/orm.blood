@@ -374,6 +374,11 @@ pub fn Model.add_column_sql(m: Model, f: Field, dialect: Dialect) -> Result<str,
         out.push_str(" DEFAULT ")
         out.push_str(f.default_sql)
     }
+    if !f.check_sql.is_empty() {
+        out.push_str(" CHECK (")
+        out.push_str(f.check_sql)
+        out.push_str(")")
+    }
     if !f.fk_table.is_empty() && !f.fk_col.is_empty() {
         let _ = require_ident(f.fk_table)?
         let _ = require_ident(f.fk_col)?
@@ -412,6 +417,10 @@ pub fn diff_models(old_m: Model, new_m: Model, dialect: Dialect) -> Result<Schem
             .Some(of) => {
                 if !(of.kind == nf.kind) {
                     warnings.push("column '${nf.name}' changed type (manual table rebuild required)")
+                } else if of.nullable != nf.nullable || of.check_sql != nf.check_sql ||
+                    of.fk_table != nf.fk_table || of.fk_col != nf.fk_col ||
+                    (!nf.fk_table.is_empty() && of.fk_on_delete != nf.fk_on_delete) {
+                    warnings.push("column '${nf.name}' changed constraints (manual table rebuild required)")
                 }
             },
         }

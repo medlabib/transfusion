@@ -1,5 +1,6 @@
 """Live TCP, HTTPS/TLS, Admin UI, CSRF, RBAC, ORM, sessions, jobs, cache, rate-limit, and MCP E2E tests."""
 from __future__ import annotations
+import errno
 
 import hashlib
 import http.cookiejar
@@ -78,7 +79,12 @@ def jreq(*args, **kwargs) -> tuple[int, dict[str, str], dict]:
 def raw_http(port: int, payload: bytes) -> bytes:
     with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
         sock.sendall(payload)
-        sock.shutdown(socket.SHUT_WR)
+        # Oversized requests may already have been rejected and closed.
+        try:
+            sock.shutdown(socket.SHUT_WR)
+        except OSError as err:
+            if err.errno not in (errno.ENOTCONN, errno.EPIPE, errno.ECONNRESET):
+                raise
         chunks = []
         while True:
             data = sock.recv(4096)
@@ -141,7 +147,7 @@ def test_cli_exit_codes_config_precedence_users_and_jobs():
         assert subprocess.run([str(BIN), "check", "--db", db], cwd=tmp, env=env, capture_output=True, text=True).returncode != 0
 
         m1 = subprocess.run([str(BIN), "migrate", "--db", db], cwd=tmp, env=env, capture_output=True, text=True, check=True)
-        assert "migrated: 7 core, 0 app applied" in m1.stdout
+        assert "migrated: 8 core, 0 app applied" in m1.stdout
         m2 = subprocess.run([str(BIN), "migrate", "--db", db], cwd=tmp, env=env, capture_output=True, text=True, check=True)
         assert "migrated: 0 core, 0 app applied" in m2.stdout
         chk = subprocess.run([str(BIN), "check", "--db", db], cwd=tmp, env=env, capture_output=True, text=True, check=True)
@@ -201,7 +207,7 @@ def test_live_http_full_batteries_admin_csrf_rbac_and_poll_concurrency():
 
             tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
             st, r_hdrs, body = jreq(base, "GET", "/ready", headers={"traceparent": tp})
-            assert st == 200 and body["schema_version"] == 7 and "pending_jobs" in body and "pending_outbox" in body
+            assert st == 200 and body["schema_version"] == 8 and "pending_jobs" in body and "pending_outbox" in body
             assert r_hdrs.get("traceparent") == tp
             st, b_hdrs, _ = jreq(base, "GET", "/ready", headers={"traceparent": "00-INVALID"})
             assert st == 200 and "traceparent" not in b_hdrs
@@ -1378,8 +1384,8 @@ def test_django_admin_crud_groups_custom_apps_and_static():
         subprocess.run([BIN, "manage", "migrate", "--db", db_path, "--apps-dir", apps_dir], env=env, capture_output=True, text=True, check=True)
         sm = subprocess.run([BIN, "manage", "showmigrations", "--db", db_path, "--apps-dir", apps_dir], env=env, capture_output=True, text=True, check=True)
         assert "[X] 0001_initial.sql" in sm.stdout and "[X] 0002_auto.sql" in sm.stdout
-        subprocess.run([BIN, "createsuperuser", "--username", "admin", "--password", "admin-pass-99", "--role", "admin", "--db", db_path], env=env, capture_output=True, text=True, check=True)
-        subprocess.run([BIN, "createsuperuser", "--username", "alice", "--password", "alice-pass-99", "--role", "user", "--db", db_path], env=env, capture_output=True, text=True, check=True)
+        subprocess.run([BIN, "createsuperuser", "--username", "admin", "--password", "admin-pass-99", "--role", "admin", "--db", db_path, "--apps-dir", apps_dir], env=env, capture_output=True, text=True, check=True)
+        subprocess.run([BIN, "createsuperuser", "--username", "alice", "--password", "alice-pass-99", "--role", "user", "--db", db_path, "--apps-dir", apps_dir], env=env, capture_output=True, text=True, check=True)
 
         proc = subprocess.Popen(
             [
@@ -1497,9 +1503,10 @@ def test_django_admin_crud_groups_custom_apps_and_static():
             ).encode()
             st_mp_ok, _, mp_html = req(base, "POST", "/admin/upload", mp_ok, {"Content-Type": "multipart/form-data; boundary=MPBND"}, opener=opener)
             assert st_mp_ok == 200 and "Uploaded" in mp_html
-            saved_files = os.listdir(media_dir)
+            tenant_dir = os.path.join(media_dir, "tenant-" + hashlib.sha256(b"default").hexdigest())
+            saved_files = os.listdir(tenant_dir)
             assert len(saved_files) == 1 and saved_files[0].endswith("_note.txt")
-            with open(os.path.join(media_dir, saved_files[0]), "rb") as f:
+            with open(os.path.join(tenant_dir, saved_files[0]), "rb") as f:
                 assert f.read() == b"hello-upload"
         finally:
             proc.terminate()

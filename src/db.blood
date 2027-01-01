@@ -1,7 +1,7 @@
 /// SQLite (bsqlite) database lifecycle, ORM-driven migrations, audit log, idempotency store, and TTL pruning.
 namespace transfusion
 
-pub const SCHEMA_VERSION: i64 = 7i64
+pub const SCHEMA_VERSION: i64 = 8i64
 
 pub fn open_db(path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Random } fails { bsqlite.Error } {
     let key = std.crypto.SipKey.random() catch { _ => fail bsqlite.Error.UnseededRandom }
@@ -61,7 +61,7 @@ fn is_allowed_table(table: str) -> bool {
         | "transfusion_api_keys" | "transfusion_outbox" | "transfusion_webhooks" | "transfusion_approvals"
         | "transfusion_groups" | "transfusion_group_permissions" | "transfusion_user_groups"
         | "transfusion_user_permissions" | "transfusion_app_migrations" | "transfusion_admin_log"
-        | "transfusion_model_snapshots" => true,
+        | "transfusion_model_snapshots" | "transfusion_session_values" | "transfusion_user_profiles" => true,
         _ => false,
     }
 }
@@ -197,6 +197,19 @@ pub fn migrate(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs, std.sys.Cloc
             )?
             applied += 1i64
         }
+        if ver < 8i64 {
+            let _ = tx.exec(
+                "CREATE TABLE transfusion_session_values (session_hash TEXT NOT NULL REFERENCES transfusion_sessions(token_hash) ON DELETE CASCADE, key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY (session_hash, key));"
+            )?
+            let _ = tx.exec(
+                "CREATE TABLE transfusion_user_profiles (user_id INTEGER PRIMARY KEY REFERENCES transfusion_users(id) ON DELETE CASCADE, email TEXT NOT NULL DEFAULT '', first_name TEXT NOT NULL DEFAULT '', last_name TEXT NOT NULL DEFAULT '', last_login INTEGER);"
+            )?
+            let _ = tx.exec_params(
+                "INSERT INTO transfusion_migrations (version, name, applied_at) VALUES (?, ?, ?)",
+                [.Int(8i64), .Text(std.bytes.of_str("008_session_values_and_user_profiles")), .Int(now)],
+            )?
+            applied += 1i64
+        }
         applied
     }?
 }
@@ -211,6 +224,11 @@ pub fn rollback_migration(mut db: bsqlite.Database, target_version: i64) -> i64 
         let cur = current_schema_version(mut tx)?
         if target_version >= cur { return 0i64 }
         let rolled: i64 = 0i64
+        if cur >= 8i64 && target_version < 8i64 {
+            let _ = tx.exec("DROP TABLE transfusion_session_values; DROP TABLE transfusion_user_profiles;")?
+            let _ = tx.exec("DELETE FROM transfusion_migrations WHERE version = 8")?
+            rolled += 1i64
+        }
         if cur >= 7i64 && target_version < 7i64 {
             let _ = tx.exec("DROP INDEX IF EXISTS idx_admin_log_obj; DROP TABLE IF EXISTS transfusion_model_snapshots; DROP TABLE IF EXISTS transfusion_admin_log; DROP TABLE IF EXISTS transfusion_app_migrations; DROP TABLE IF EXISTS transfusion_user_permissions; DROP TABLE IF EXISTS transfusion_user_groups; DROP TABLE IF EXISTS transfusion_group_permissions; DROP TABLE IF EXISTS transfusion_groups;")?
             let _ = tx.exec("DELETE FROM transfusion_migrations WHERE version = 7")?
