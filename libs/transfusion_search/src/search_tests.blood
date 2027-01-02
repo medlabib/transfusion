@@ -1,0 +1,36 @@
+namespace transfusion_search
+
+test "exact cosine similarity validates finite nonzero equal-length vectors" {
+    let same = cosine_similarity([1.0, 2.0, 3.0], [2.0, 4.0, 6.0])
+    assert same is .Ok(s) && s > 0.999999
+    let ortho = cosine_similarity([1.0, 0.0], [0.0, 1.0])
+    assert ortho is .Ok(o) && o > -0.000001 && o < 0.000001
+    let opp = cosine_similarity([1.0, 0.0], [-1.0, 0.0])
+    assert opp is .Ok(p) && p < -0.999999
+    assert (cosine_similarity([], [])) is .Err(_)
+    assert (cosine_similarity([0.0, 0.0], [1.0, 0.0])) is .Err(_)
+    assert (cosine_similarity([1.0], [1.0, 2.0])) is .Err(_)
+    assert (cosine_similarity([std.f64.NAN, 1.0], [1.0, 1.0])) is .Err(_)
+    assert (cosine_similarity([std.f64.INFINITY, 1.0], [1.0, 1.0])) is .Err(_)
+}
+
+test "rank_cosine enforces tenant filter and deterministic tie-breaking" {
+    let docs: Vec<SearchDoc> = [
+        SearchDoc { id: "doc-b", tenant_id: "t1", vector: [1.0, 1.0] },
+        SearchDoc { id: "doc-other", tenant_id: "t2", vector: [1.0, 0.0] },
+        SearchDoc { id: "doc-a", tenant_id: "t1", vector: [1.0, 1.0] },
+        SearchDoc { id: "doc-top", tenant_id: "t1", vector: [1.0, 0.0] },
+        SearchDoc { id: "doc-neg", tenant_id: "t1", vector: [-1.0, 0.0] },
+    ]
+    let ranked = rank_cosine(docs.view_of(), "t1", [1.0, 0.0], 3u64)
+    assert ranked is .Ok(_)
+    if ranked is .Ok(hits) {
+        assert hits.len() == 3u64
+        assert hits[0].id == "doc-top"
+        assert hits[1].id == "doc-a"
+        assert hits[2].id == "doc-b"
+    }
+    assert (rank_cosine(docs.view_of(), "", [1.0, 0.0], 2u64)) is .Err(_)
+    assert (rank_cosine(docs.view_of(), "t1", [1.0, 0.0], 0u64)) is .Err(_)
+    assert (rank_cosine(docs.view_of(), "t1", [1.0, 0.0], MAX_TOP_K + 1u64)) is .Err(_)
+}

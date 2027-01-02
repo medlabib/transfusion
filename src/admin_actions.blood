@@ -1,0 +1,148 @@
+/// Opt-in registered admin bulk actions (CSV and JSON exports).
+/// Enforces bounded selection, tenant isolation, view permission, and CSV formula neutralization.
+namespace transfusion
+
+pub const MAX_EXPORT_CELL_BYTES: u64 = 16384u64
+
+fn is_csv_formula_prefix(s: str) -> bool {
+    if s.is_empty() { return false }
+    let c = s.byte(0u64)
+    c == '=' || c == '+' || c == '-' || c == '@' || c == '\t' || c == '\r'
+}
+
+/// Neutralizes spreadsheet formula injection (CWE-1236) and RFC-4180 quotes a CSV cell.
+pub fn csv_escape_cell(raw: str) -> str {
+    let safe_src = if raw.len() > MAX_EXPORT_CELL_BYTES {
+        raw[0u64..MAX_EXPORT_CELL_BYTES].clone()
+    } else {
+        raw.clone()
+    }
+    let neutralized = if is_csv_formula_prefix(safe_src) {
+        "'${safe_src}"
+    } else {
+        safe_src
+    }
+    let needs_quote = false
+    let b: [u8] = neutralized
+    for i: u64 in 0..b.len() {
+        let c = b[i]
+        if c == ',' || c == '"' || c == '\n' || c == '\r' {
+            needs_quote = true
+            break
+        }
+    }
+    if !needs_quote { return neutralized }
+    let out = std.bytes.Bytes.new()
+    out.push_byte('"')
+    for i: u64 in 0..b.len() {
+        if b[i] == '"' {
+            out.push_byte('"')
+            out.push_byte('"')
+        } else {
+            out.push_byte(b[i])
+        }
+    }
+    out.push_byte('"')
+    out.to_str() ?? "\"\""
+}
+
+pub fn spec_allows_bulk_action(spec: ModelAdminSpec, action: str) -> bool {
+    for i: u64 in 0..spec.bulk_actions.len() {
+        if spec.bulk_actions[i] == action { return true }
+    }
+    false
+}
+
+pub fn bulk_action_label(action: str) -> str {
+    match action {
+        "export_csv" => "Export selected as CSV",
+        "export_json" => "Export selected as JSON",
+        _ => action.clone(),
+    }
+}
+
+fn export_columns(spec: ModelAdminSpec) -> Vec<str> {
+    let cols = Vec.new<str>()
+    for i: u64 in 0..spec.field_specs.len() {
+        let fs = spec.field_specs[i]
+        if fs.widget is .File { continue }
+        cols.push(fs.name.clone())
+    }
+    move cols
+}
+
+fn load_selected_export_rows(
+    mut db: bsqlite.Database,
+    spec: ModelAdminSpec,
+    ids: [i64],
+    tenant_id: str,
+) -> Result<Vec<Map<str, str>>, str> needs { std.sys.Fs } {
+    if ids.is_empty() { return .Err("No rows selected.") }
+    if ids.len() > MAX_BULK_IDS { return .Err("Selection exceeds ${MAX_BULK_IDS} rows.") }
+    let out = Vec.new<Map<str, str>>()
+    for i: u64 in 0..ids.len() {
+        if ids[i] <= 0i64 { continue }
+        match registry_get_row(mut db, spec, ids[i], tenant_id) {
+            .Ok(.Some(row)) => out.push(move row),
+            .Ok(.None) => {},
+            .Err(e) => return .Err(move e),
+        }
+    }
+    if out.is_empty() { return .Err("No accessible rows matched the selection.") }
+    .Ok(move out)
+}
+
+pub fn export_selected_csv(
+    mut db: bsqlite.Database,
+    spec: ModelAdminSpec,
+    ids: [i64],
+    tenant_id: str,
+) -> Result<(str, str), str> needs { std.sys.Fs } {
+    let rows = load_selected_export_rows(mut db, spec, ids, tenant_id)?
+    let cols = export_columns(spec)
+    let out = std.bytes.Bytes.new()
+    for ci: u64 in 0..cols.len() {
+        if ci > 0u64 { out.push_byte(',') }
+        out.push_str(csv_escape_cell(cols[ci]))
+    }
+    out.push_str("\r\n")
+    for ri: u64 in 0..rows.len() {
+        let row = rows[ri]
+        for ci: u64 in 0..cols.len() {
+            if ci > 0u64 { out.push_byte(',') }
+            let val = row.lookup(cols[ci]) ?? ""
+            out.push_str(csv_escape_cell(val))
+        }
+        out.push_str("\r\n")
+    }
+    let filename = "${spec.app_label}_${spec.model_name}_export.csv"
+    .Ok((move filename, out.to_str() ?? ""))
+}
+
+pub fn export_selected_json(
+    mut db: bsqlite.Database,
+    spec: ModelAdminSpec,
+    ids: [i64],
+    tenant_id: str,
+) -> Result<(str, str), str> needs { std.sys.Fs } {
+    let rows = load_selected_export_rows(mut db, spec, ids, tenant_id)?
+    let cols = export_columns(spec)
+    let out = std.bytes.Bytes.new()
+    out.push_str("[")
+    for ri: u64 in 0..rows.len() {
+        if ri > 0u64 { out.push_str(",") }
+        let row = rows[ri]
+        out.push_str("{")
+        for ci: u64 in 0..cols.len() {
+            if ci > 0u64 { out.push_str(",") }
+            push_json_str(mut out, cols[ci])
+            out.push_str(":")
+            let val = row.lookup(cols[ci]) ?? ""
+            push_json_str(mut out, val)
+        }
+        out.push_str("}")
+    }
+    out.push_str("]")
+    let filename = "${spec.app_label}_${spec.model_name}_export.json"
+    .Ok((move filename, out.to_str() ?? "[]"))
+}

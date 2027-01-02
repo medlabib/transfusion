@@ -1,0 +1,135 @@
+/// Pure, bounded exact cosine similarity search with tenant isolation.
+/// Not an approximate index (HNSW) or persistent vector database.
+namespace transfusion_search
+
+/// Maximum total f64 cells scanned in a single query (4,194,304 * 8 B = 32 MiB).
+pub const MAX_FLOAT_CELLS: u64 = 4194304u64
+/// Maximum number of ranked results returned by a query.
+pub const MAX_TOP_K: u64 = 1000u64
+
+pub struct SearchDoc {
+    pub id: str
+    pub tenant_id: str
+    pub vector: Vec<f64>
+}
+
+pub struct SearchHit {
+    pub id: str
+    pub score: f64
+}
+
+fn validate_nonzero_finite(v: [f64], label: str) -> Result<f64, str> {
+    if v.is_empty() {
+        return .Err("${label} vector cannot be empty")
+    }
+    let norm_sq: f64 = 0.0
+    for i: u64 in 0..v.len() {
+        let x = v[i]
+        if !std.f64.is_finite(x) {
+            return .Err("${label} vector contains non-finite value")
+        }
+        norm_sq = norm_sq + x * x
+    }
+    if !std.f64.is_finite(norm_sq) || norm_sq <= 0.0 {
+        return .Err("${label} vector must have finite positive norm")
+    }
+    let norm = std.f64.sqrt(norm_sq)
+    if !std.f64.is_finite(norm) || norm <= 0.0 {
+        return .Err("${label} vector norm is invalid")
+    }
+    .Ok(norm)
+}
+
+/// Computes exact cosine similarity between two finite, nonzero vectors of equal dimension.
+pub fn cosine_similarity(a: [f64], b: [f64]) -> Result<f64, str> {
+    if a.len() != b.len() {
+        return .Err("vector dimension mismatch (${a.len()} vs ${b.len()})")
+    }
+    let norm_a = validate_nonzero_finite(a, "left")?
+    let norm_b = validate_nonzero_finite(b, "right")?
+    let dot: f64 = 0.0
+    for i: u64 in 0..a.len() {
+        dot = dot + a[i] * b[i]
+    }
+    if !std.f64.is_finite(dot) {
+        return .Err("cosine dot product overflowed")
+    }
+    let score = dot / (norm_a * norm_b)
+    if !std.f64.is_finite(score) {
+        return .Err("cosine similarity is non-finite")
+    }
+    .Ok(std.f64.clamp(score, -1.0, 1.0))
+}
+
+fn hit_comes_before(a: SearchHit, b: SearchHit) -> bool {
+    if a.score > b.score { return true }
+    if a.score < b.score { return false }
+    a.id < b.id
+}
+
+fn insert_hit_bounded(mut hits: Vec<SearchHit>, move candidate: SearchHit, top_k: u64) {
+    let idx: u64 = hits.len()
+    for i: u64 in 0..hits.len() {
+        if hit_comes_before(candidate, hits[i]) {
+            idx = i
+            break
+        }
+    }
+    if idx >= top_k { return }
+    hits.push(move candidate)
+    let j = hits.len() - 1u64
+    while j > idx {
+        let prev = hits[j - 1u64].clone()
+        let cur = hits[j].clone()
+        hits[j - 1u64] = move cur
+        hits[j] = move prev
+        j -= 1u64
+    }
+    if hits.len() > top_k {
+        let _ = try hits.pop()
+    }
+}
+
+/// Ranks documents belonging to `tenant_id` by exact cosine similarity to `query`.
+/// Tie-breaks deterministically by ascending `id`. Enforces the 32 MiB float-cell bound.
+pub fn rank_cosine(
+    docs: [SearchDoc],
+    tenant_id: str,
+    query: [f64],
+    top_k: u64,
+) -> Result<Vec<SearchHit>, str> {
+    if tenant_id.is_empty() {
+        return .Err("tenant_id cannot be empty")
+    }
+    if top_k == 0u64 || top_k > MAX_TOP_K {
+        return .Err("top_k must be between 1 and ${MAX_TOP_K}")
+    }
+    let query_norm = validate_nonzero_finite(query, "query")?
+    let dim = query.len()
+    let total_cells: u64 = dim
+    let hits = Vec.new<SearchHit>()
+    for i: u64 in 0..docs.len() {
+        let doc = docs[i]
+        if doc.vector.len() != dim {
+            return .Err("document '${doc.id}' dimension mismatch (${doc.vector.len()} vs ${dim})")
+        }
+        if total_cells > MAX_FLOAT_CELLS || doc.vector.len() > MAX_FLOAT_CELLS - total_cells {
+            return .Err("search corpus exceeds ${MAX_FLOAT_CELLS} float-cell bound (32 MiB)")
+        }
+        total_cells = total_cells + doc.vector.len()
+        if doc.tenant_id != tenant_id {
+            continue
+        }
+        let doc_norm = validate_nonzero_finite(doc.vector.view_of(), "document '${doc.id}'")?
+        let dot: f64 = 0.0
+        for d: u64 in 0..dim {
+            dot = dot + query[d] * doc.vector[d]
+        }
+        if !std.f64.is_finite(dot) {
+            return .Err("cosine dot product overflowed for document '${doc.id}'")
+        }
+        let score = std.f64.clamp(dot / (query_norm * doc_norm), -1.0, 1.0)
+        insert_hit_bounded(mut hits, SearchHit { id: doc.id.clone(), score: score }, top_k)
+    }
+    .Ok(move hits)
+}

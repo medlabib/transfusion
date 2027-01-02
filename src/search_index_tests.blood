@@ -1,0 +1,48 @@
+namespace transfusion
+
+test "fts5 search index supports atomic upsert, phrase escaping, tenant isolation, and delete" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let db = bsqlite.Database.open_writer("/fts_test.db", "")?
+        defer bsqlite.Database.close(move db)
+
+        assert ensure_search_index(mut db) is .Ok(_)
+        assert index_search_document(mut db, "tenant-a", "blog", "post-1", "Hello Blood", "Native backend framework in Blood.") is .Ok(_)
+        assert index_search_document(mut db, "tenant-a", "blog", "post-2", "Quote \"Test\"", "Literal OR NOT NEAR operators inside phrase.") is .Ok(_)
+        assert index_search_document(mut db, "tenant-b", "blog", "post-1", "Hello Blood", "Secret tenant B document.") is .Ok(_)
+        assert index_search_document(mut db, "tenant-a", "docs", "doc-1", "Hello Blood", "Different scope.") is .Ok(_)
+
+        // Re-indexing replaces the previous document atomically instead of duplicating.
+        assert index_search_document(mut db, "tenant-a", "blog", "post-1", "Hello Blood Updated", "Native backend framework with FTS5.") is .Ok(_)
+
+        let hits_r = search_documents(mut db, "tenant-a", "blog", "Hello Blood", 10u64)
+        assert hits_r is .Ok(_)
+        if hits_r is .Ok(hits) {
+            assert hits.len() == 1u64
+            assert hits[0].doc_id == "post-1"
+            assert hits[0].title == "Hello Blood Updated"
+        }
+
+        // FTS5 operators and quotes are escaped as a literal phrase.
+        let lit_r = search_documents(mut db, "tenant-a", "blog", "OR NOT NEAR", 10u64)
+        assert lit_r is .Ok(_)
+        if lit_r is .Ok(hits) {
+            assert hits.len() == 1u64
+            assert hits[0].doc_id == "post-2"
+        }
+
+        // Tenant isolation and delete.
+        assert delete_search_document(mut db, "tenant-a", "blog", "post-1") is .Ok(_)
+        let after_del = search_documents(mut db, "tenant-a", "blog", "Hello Blood", 10u64)
+        if after_del is .Ok(hits) {
+            assert hits.is_empty()
+        } else {
+            assert false
+        }
+        let tenant_b = search_documents(mut db, "tenant-b", "blog", "Hello Blood", 10u64)
+        if tenant_b is .Ok(hits) {
+            assert hits.len() == 1u64
+        } else {
+            assert false
+        }
+    }
+}

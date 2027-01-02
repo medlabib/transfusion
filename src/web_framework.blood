@@ -1085,6 +1085,37 @@ fn extract_disp_param(disp: str, param: str) -> Option<str> {
     .None
 }
 
+fn is_boundary_line_end(raw: [u8], after_delim: u64) -> bool {
+    if after_delim == raw.len() { return true }
+    if after_delim + 2u64 <= raw.len() && raw[after_delim] == '-' && raw[after_delim + 1u64] == '-' {
+        let p = after_delim + 2u64
+        while p < raw.len() && (raw[p] == ' ' || raw[p] == '\t') { p += 1u64 }
+        return p == raw.len() || (p + 2u64 <= raw.len() && raw[p] == '\r' && raw[p + 1u64] == '\n')
+    }
+    let p = after_delim
+    while p < raw.len() && (raw[p] == ' ' || raw[p] == '\t') { p += 1u64 }
+    p + 2u64 <= raw.len() && raw[p] == '\r' && raw[p + 1u64] == '\n'
+}
+
+fn find_multipart_boundary(raw: [u8], delim: [u8], from: u64, require_leading_crlf: bool) -> Option<u64> {
+    let search = from
+    while search + delim.len() <= raw.len() {
+        let .Some(idx) = find_bytes_from(raw, delim, search) else {
+            return .None
+        }
+        let leading_ok = if require_leading_crlf {
+            idx >= from + 2u64 && raw[idx - 2u64] == '\r' && raw[idx - 1u64] == '\n'
+        } else {
+            idx == 0u64 || (idx >= 2u64 && raw[idx - 2u64] == '\r' && raw[idx - 1u64] == '\n')
+        }
+        if leading_ok && is_boundary_line_end(raw, idx + delim.len()) {
+            return .Some(idx)
+        }
+        search = idx + 1u64
+    }
+    .None
+}
+
 pub fn parse_multipart_form(
     content_type: str,
     raw_body: [u8],
@@ -1102,7 +1133,7 @@ pub fn parse_multipart_form(
     let files = Vec.new<UploadedFile>()
     let part_count: u64 = 0u64
 
-    let .Some(first) = find_bytes_from(raw_body, delim, 0u64) else {
+    let .Some(first) = find_multipart_boundary(raw_body, delim, 0u64, false) else {
         return .Err("multipart boundary not found in body")
     }
     let pos = first + delim.len()
@@ -1111,8 +1142,13 @@ pub fn parse_multipart_form(
         if raw_body[pos] == '-' && raw_body[pos + 1u64] == '-' {
             break
         }
-        if raw_body[pos] == '\r' && raw_body[pos + 1u64] == '\n' {
+        while pos < raw_body.len() && (raw_body[pos] == ' ' || raw_body[pos] == '\t') {
+            pos += 1u64
+        }
+        if pos + 2u64 <= raw_body.len() && raw_body[pos] == '\r' && raw_body[pos + 1u64] == '\n' {
             pos += 2u64
+        } else {
+            return .Err("malformed multipart boundary line")
         }
         let .Some(hdr_end) = find_bytes_from(raw_body, crlf2, pos) else {
             return .Err("malformed multipart headers")
@@ -1121,13 +1157,10 @@ pub fn parse_multipart_form(
             _ => return .Err("non-utf8 multipart headers"),
         }
         let body_start = hdr_end + 4u64
-        let .Some(next_b) = find_bytes_from(raw_body, delim, body_start) else {
+        let .Some(next_b) = find_multipart_boundary(raw_body, delim, body_start, true) else {
             return .Err("unterminated multipart body")
         }
-        let body_end = next_b
-        if body_end >= body_start + 2u64 && raw_body[body_end - 2u64] == '\r' && raw_body[body_end - 1u64] == '\n' {
-            body_end -= 2u64
-        }
+        let body_end = next_b - 2u64
         part_count += 1u64
         if part_count > max_parts {
             return .Err("multipart exceeded max_parts (${max_parts})")

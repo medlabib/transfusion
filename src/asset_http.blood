@@ -2,14 +2,7 @@
 namespace transfusion
 
 pub fn tenant_media_dir(raw_media_dir: str, tenant: str) -> Result<str, str> needs { std.sys.Fs } {
-    let base = validate_safe_dir_path(raw_media_dir)?
-    let cur = if base.starts_with("/") { "/" } else { "." }
-    let segments = base.split("/")
-    for i: u64 in 0..segments.len() {
-        if segments[i].is_empty() || segments[i] == "." { continue }
-        cur = join_path(cur, segments[i])
-        reject_if_symlink(cur)?
-    }
+    let base = checked_root_dir_no_symlinks(raw_media_dir)?
     let dir = join_path(base, "tenant-${body_sha256_hex(tenant)}")
     reject_if_symlink(dir)?
     .Ok(dir)

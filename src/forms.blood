@@ -84,6 +84,13 @@ fn model_accepts_files(spec: ModelAdminSpec) -> bool {
     false
 }
 
+pub fn is_readonly_field(spec: ModelAdminSpec, name: str) -> bool {
+    for i: u64 in 0..spec.readonly_fields.len() {
+        if spec.readonly_fields[i] == name { return true }
+    }
+    false
+}
+
 fn validate_model_form_uploads(
     mut db: bsqlite.Database,
     spec: ModelAdminSpec,
@@ -93,7 +100,7 @@ fn validate_model_form_uploads(
     files: [UploadedFile],
 ) -> Result<(Vec<transfusion_orm.Assignment>, FormState), FormState> needs { std.sys.Fs } {
     let existing = Map.new<str, str>()
-    if model_accepts_files(spec) && editing_id is .Some(id) {
+    if (model_accepts_files(spec) || !spec.readonly_fields.is_empty()) && editing_id is .Some(id) {
         if registry_get_row(mut db, spec, id, tenant_id) is .Ok(.Some(row)) {
             existing = move row
         }
@@ -119,6 +126,14 @@ fn validate_model_form_uploads(
     for i: u64 in 0..spec.field_specs.len() {
         let fs = spec.field_specs[i]
         if !fs.editable { continue }
+        if is_readonly_field(spec, fs.name) && editing_id is .Some(_) {
+            let current = existing.lookup(fs.name) ?? ""
+            preserved.insert(fs.name.clone(), current.clone())
+            if !current.is_empty() || !fs.nullable {
+                normalized.insert(fs.name.clone(), move current)
+            }
+            continue
+        }
         let raw_opt = submitted.lookup(fs.name)
         if fs.widget is .File {
             let current = existing.lookup(fs.name) ?? ""
@@ -288,7 +303,13 @@ fn render_model_form_with_hidden_field(
 
     for i: u64 in 0..spec.field_specs.len() {
         let fs = spec.field_specs[i]
-        if !fs.editable || fs.name == hidden_field { continue }
+        if fs.name == hidden_field { continue }
+        if !fs.editable { continue }
+        if is_readonly_field(spec, fs.name) {
+            let ro_val = state.values.lookup(fs.name) ?? ""
+            out.push_str("<div class=\"form-row\"><span class=\"label\">${html.escape_text(fs.label)}</span><div class=\"mono\">${if ro_val.is_empty() { "&mdash;" } else { html.escape_text(ro_val) }}</div></div>")
+            continue
+        }
         let rule_opt = find_schema_rule(spec.schema, fs.name)
         let is_req = match rule_opt { .Some(r) => r.required, .None => false }
         let cur_val = state.values.lookup(fs.name) ?? ""

@@ -45,6 +45,11 @@ pub struct InlineSpec {
     pub fk_col: str
 }
 
+pub struct AdminFieldset {
+    pub title: str
+    pub fields: Vec<str>
+}
+
 pub struct ModelAdminSpec {
     pub app_label: str
     pub model_name: str
@@ -58,6 +63,9 @@ pub struct ModelAdminSpec {
     pub list_filter: Vec<str>
     pub sortable_fields: Vec<str>
     pub inlines: Vec<InlineSpec>
+    pub readonly_fields: Vec<str> = []
+    pub fieldsets: Vec<AdminFieldset> = []
+    pub bulk_actions: Vec<str> = []
     pub tenant_scoped: bool = true
     pub builtin: bool = false
     pub has_timestamps: bool = true

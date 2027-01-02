@@ -1434,26 +1434,32 @@ fn decode_json_object_to_form(body_json: str, spec: ModelAdminSpec, base: Option
         let fs = spec.field_specs[i]
         if !fs.editable { continue }
         let .Some(orm_f) = spec.model.find_field(fs.name) else { continue }
+        let fc_opt = cur.get_field(fs.name) catch { _ => return .Err("invalid JSON field '${fs.name}'") }
+        let .Some(fc) = fc_opt else { continue }
+        let fk = fc.kind() catch { _ => return .Err("invalid JSON field '${fs.name}'") }
+        if fk is .Null {
+            if fs.nullable {
+                out.insert(fs.name.clone(), "")
+                continue
+            }
+            return .Err("field '${fs.name}' cannot be null")
+        }
         match orm_f.kind {
             .Integer => {
-                if (try cur.opt_i64(fs.name)) is .Ok(.Some(n)) {
-                    out.insert(fs.name.clone(), "${n}")
-                }
+                let n = fc.as_i64() catch { _ => return .Err("field '${fs.name}' must be an integer") }
+                out.insert(fs.name.clone(), "${n}")
             },
             .Bool => {
-                if (try cur.opt_bool(fs.name)) is .Ok(.Some(bv)) {
-                    out.insert(fs.name.clone(), if bv { "true" } else { "false" })
-                }
+                let bv = fc.as_bool() catch { _ => return .Err("field '${fs.name}' must be a boolean") }
+                out.insert(fs.name.clone(), if bv { "true" } else { "false" })
             },
             .Real => {
-                if (try cur.opt_f64(fs.name)) is .Ok(.Some(xv)) {
-                    out.insert(fs.name.clone(), "${xv}")
-                }
+                let xv = fc.as_f64() catch { _ => return .Err("field '${fs.name}' must be a number") }
+                out.insert(fs.name.clone(), "${xv}")
             },
             _ => {
-                if (try cur.opt_str(fs.name)) is .Ok(.Some(sv)) {
-                    out.insert(fs.name.clone(), move sv)
-                }
+                let sv = fc.as_str() catch { _ => return .Err("field '${fs.name}' must be a string") }
+                out.insert(fs.name.clone(), move sv)
             },
         }
     }

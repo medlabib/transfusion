@@ -267,6 +267,37 @@ fn handle_model_admin_route(
     // Bulk action POST /action
     if m is .Post && tail == "/action" {
         let act = form.lookup("action") ?? ""
+        if act == "export_csv" || act == "export_json" {
+            if !spec_allows_bulk_action(spec, act) {
+                redirect_with_flash(mut tx, base, "Action not enabled for this model.", h.cfg.cookie_secure, request_id, date, close)
+                return true
+            }
+            if !can_view {
+                write_html_response(mut tx, 403u16, "<h1>403 Forbidden</h1><p>Missing view permission.</p>", request_id, [], date, close)
+                return true
+            }
+            let ids = parse_selected_ids(multi)
+            if act == "export_csv" {
+                match export_selected_csv(mut h.db, spec, ids.view_of(), tenant) {
+                    .Ok((fname, csv_body)) => {
+                        let _ = try record_audit(mut h.db, request_id, auth.actor, "admin.export_csv_${spec.model_name}", spec.model.table, "${ids.len()}", false, 200u16)
+                        let b: [u8] = csv_body
+                        write_asset_bytes(mut tx, 200u16, "text/csv; charset=utf-8", b, false, request_id, [("Content-Disposition", "attachment; filename=\"${fname}\""), ("Cache-Control", "private, no-store")], date, close)
+                    },
+                    .Err(em) => redirect_with_flash(mut tx, base, "Export failed: ${em}", h.cfg.cookie_secure, request_id, date, close),
+                }
+            } else {
+                match export_selected_json(mut h.db, spec, ids.view_of(), tenant) {
+                    .Ok((fname, json_body)) => {
+                        let _ = try record_audit(mut h.db, request_id, auth.actor, "admin.export_json_${spec.model_name}", spec.model.table, "${ids.len()}", false, 200u16)
+                        let b: [u8] = json_body
+                        write_asset_bytes(mut tx, 200u16, "application/json; charset=utf-8", b, false, request_id, [("Content-Disposition", "attachment; filename=\"${fname}\""), ("Cache-Control", "private, no-store")], date, close)
+                    },
+                    .Err(em) => redirect_with_flash(mut tx, base, "Export failed: ${em}", h.cfg.cookie_secure, request_id, date, close),
+                }
+            }
+            return true
+        }
         if act != "delete_selected" {
             redirect_with_flash(mut tx, base, "Select an action first.", h.cfg.cookie_secure, request_id, date, close)
             return true

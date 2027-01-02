@@ -308,6 +308,15 @@ fn build_model_spec_from_manifest(app_dir_name: str, manifest: str) -> Result<Mo
 
     let custom_search = parse_csv_idents(extract_toml_str_val(manifest, "search_fields"))
     let custom_filters = parse_csv_idents(extract_toml_str_val(manifest, "list_filter"))
+    let custom_readonly = parse_csv_idents(extract_toml_str_val(manifest, "readonly_fields"))
+    let raw_actions = parse_csv_idents(extract_toml_str_val(manifest, "actions"))
+    let safe_actions = Vec.new<str>()
+    for ai: u64 in 0..raw_actions.len() {
+        let act = raw_actions[ai]
+        if act == "export_csv" || act == "export_json" {
+            safe_actions.push(act.clone())
+        }
+    }
     let search_final = if custom_search.is_empty() { move auto_search } else { move custom_search }
     let filter_final = if custom_filters.is_empty() { move auto_filters } else { move custom_filters }
 
@@ -324,6 +333,8 @@ fn build_model_spec_from_manifest(app_dir_name: str, manifest: str) -> Result<Mo
         list_filter: move filter_final,
         sortable_fields: move auto_sorts,
         inlines: move inlines,
+        readonly_fields: move custom_readonly,
+        bulk_actions: move safe_actions,
         tenant_scoped: true,
         builtin: false,
         has_timestamps: true,

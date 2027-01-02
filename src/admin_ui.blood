@@ -494,17 +494,25 @@ pub fn render_model_changelist(
         out.push_str("<div class=\"changelist-grid\"><div>")
     }
 
+    let has_bulk_bar = can_delete || !spec.bulk_actions.is_empty()
     // Separate bulk action form (checkboxes bind via form="bulk-action-form" so zero nested <form> tags).
-    if can_delete {
+    if has_bulk_bar {
         out.push_str("<form id=\"bulk-action-form\" method=\"post\" action=\"${html.escape_attr(base)}/action\" class=\"bulk-bar\">")
         out.push_str("<input type=\"hidden\" name=\"csrf_token\" value=\"${html.escape_attr(csrf_token)}\">")
-        out.push_str("<label for=\"bulk-act\" class=\"label\">Action</label><select id=\"bulk-act\" name=\"action\"><option value=\"\">Choose action...</option><option value=\"delete_selected\">Delete selected ${html.escape_text(spec.verbose_plural)}</option></select>")
-        out.push_str("<button type=\"submit\" class=\"ghost small\">Go</button></form>")
+        out.push_str("<label for=\"bulk-act\" class=\"label\">Action</label><select id=\"bulk-act\" name=\"action\"><option value=\"\">Choose action...</option>")
+        if can_delete {
+            out.push_str("<option value=\"delete_selected\">Delete selected ${html.escape_text(spec.verbose_plural)}</option>")
+        }
+        for ai: u64 in 0..spec.bulk_actions.len() {
+            let act = spec.bulk_actions[ai]
+            out.push_str("<option value=\"${html.escape_attr(act)}\">${html.escape_text(bulk_action_label(act))}</option>")
+        }
+        out.push_str("</select><button type=\"submit\" class=\"ghost small\">Go</button></form>")
     }
 
     push_table_open(mut out, "cl-tbl-cap", "${spec.verbose_plural} (${list_res.total} total)")
     out.push_str("<thead><tr>")
-    if can_delete {
+    if has_bulk_bar {
         out.push_str("<th scope=\"col\" class=\"check-cell\"><span class=\"sr-only\">Select</span></th>")
     }
     let sort_desc = sort.starts_with("-")
@@ -534,13 +542,13 @@ pub fn render_model_changelist(
     out.push_str("<th scope=\"col\">Actions</th></tr></thead><tbody>")
 
     if list_res.rows.is_empty() {
-        let span = list_cols.len() + 1u64 + (if can_delete { 1u64 } else { 0u64 })
+        let span = list_cols.len() + 1u64 + (if has_bulk_bar { 1u64 } else { 0u64 })
         out.push_str("<tr><td colspan=\"${span}\" class=\"empty\">No matching ${html.escape_text(spec.verbose_plural)}.</td></tr>")
     }
     for ri: u64 in 0..list_res.rows.len() {
         let row = list_res.rows[ri]
         out.push_str("<tr>")
-        if can_delete {
+        if has_bulk_bar {
             out.push_str("<td data-label=\"Select\" class=\"check-cell\"><input type=\"checkbox\" form=\"bulk-action-form\" name=\"selected_ids\" value=\"${row.id}\" aria-label=\"Select ${html.escape_attr(spec.verbose_name)} ${row.id}\"></td>")
         }
         for ci: u64 in 0..list_cols.len() {

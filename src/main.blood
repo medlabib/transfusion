@@ -23,6 +23,7 @@ struct CliFlags {
     pub watch_path: str
     pub db_url: str
     pub redis_url: str
+    pub apps_fixtures: bool
 }
 
 fn collect_args() -> Vec<str> needs { std.sys.Env } {
@@ -67,6 +68,7 @@ fn apply_cli_overrides(mut cfg: TransfusionConfig, args: [str]) -> Result<CliFla
         watch_path: ".",
         db_url: "",
         redis_url: "",
+        apps_fixtures: false,
     }
     let i: u64 = 1u64
     while i < args.len() {
@@ -79,6 +81,9 @@ fn apply_cli_overrides(mut cfg: TransfusionConfig, args: [str]) -> Result<CliFla
             i += 1u64
         } else if a == "--stdout" {
             flags.to_stdout = true
+            i += 1u64
+        } else if a == "--apps" || a == "--app-fixtures" {
+            flags.apps_fixtures = true
             i += 1u64
         } else if a == "--check-once" {
             flags.check_once = true
@@ -320,7 +325,12 @@ fn run_serve_with(
         std.sys.Stdio.eprintln("warning: cookie_secure=false on non-loopback host ${cfg.host}; enable behind TLS")
     }
     if detect_db_kind(cfg.database_url) is .Postgres {
-        std.sys.Stdio.eprintln("warning: postgres driver is compile-verified only; serve uses SQLite at ${cfg.db_path}")
+        fail_exit("PostgreSQL runtime serve is not yet implemented; refusing silent SQLite fallback for DATABASE_URL (use `transfusion probe` to test Postgres connectivity or configure a SQLite path)")
+        return
+    }
+    if static_media_roots_overlap(cfg.static_dir, cfg.media_dir) {
+        fail_exit("static_dir and media_dir must not overlap (private uploads must never be inside static_dir)")
+        return
     }
     let addr = parse_ipv4(cfg.host) catch {
         _ => {
@@ -690,6 +700,10 @@ pub fn run_cli_with_views(
                     fail_exit(format_config_error(err))
                     return
                 }
+                if static_media_roots_overlap(cfg.static_dir, cfg.media_dir) {
+                    fail_exit("static_dir and media_dir must not overlap (private uploads must never be inside static_dir)")
+                    return
+                }
                 let tls_any = !cfg.tls_cert.is_empty() || !cfg.tls_key.is_empty()
                 if tls_any && (cfg.tls_cert.is_empty() || cfg.tls_key.is_empty()) {
                     fail_exit("both --tls-cert and --tls-key are required when TLS is configured")
@@ -914,7 +928,13 @@ pub fn run_cli_with_views(
             "dumpdata" => {
                 match (try open_db(cfg.db_path)) {
                     .Ok(db) => {
-                        let res = dump_data_json(mut db)
+                        let res = if flags.apps_fixtures {
+                            let fx_reg = AppRegistry.new()
+                            let _ = load_apps_into_registry(cfg.apps_dir, mut fx_reg)
+                            dump_registered_app_fixtures_json(mut db, fx_reg)
+                        } else {
+                            dump_data_json(mut db)
+                        }
                         bsqlite.Database.close(move db)
                         match res {
                             .Ok(json) => println_out(json),
@@ -933,11 +953,22 @@ pub fn run_cli_with_views(
                             return
                         }
                         ensure_default_jobs(mut db)
-                        let res = load_fixtures_from_path(mut db, flags.file)
-                        bsqlite.Database.close(move db)
-                        match res {
-                            .Ok(sum) => println_out(fixture_summary_json(sum)),
-                            .Err(msg) => fail_exit(msg),
+                        if flags.apps_fixtures {
+                            let fx_reg = AppRegistry.new()
+                            let _ = load_apps_into_registry(cfg.apps_dir, mut fx_reg)
+                            let res = load_registered_app_fixtures_from_path(mut db, fx_reg, flags.file)
+                            bsqlite.Database.close(move db)
+                            match res {
+                                .Ok(sum) => println_out(app_fixture_summary_json(sum)),
+                                .Err(msg) => fail_exit(msg),
+                            }
+                        } else {
+                            let res = load_fixtures_from_path(mut db, flags.file)
+                            bsqlite.Database.close(move db)
+                            match res {
+                                .Ok(sum) => println_out(fixture_summary_json(sum)),
+                                .Err(msg) => fail_exit(msg),
+                            }
                         }
                     },
                     .Err(_) => fail_exit("could not open database ${cfg.db_path}"),

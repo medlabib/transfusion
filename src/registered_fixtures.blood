@@ -1,0 +1,271 @@
+/// Transactional typed default-tenant fixture export/import for registered custom app models.
+/// Never exports account credentials, sessions, API keys, or webhook secrets.
+namespace transfusion
+
+pub const MAX_APP_FIXTURE_ROWS: u64 = 500u64
+pub const MAX_APP_FIXTURE_BYTES: u64 = 262144u64
+
+pub struct AppFixtureSummary {
+    pub inserted: u64
+    pub skipped: u64
+}
+
+fn is_exportable_app_model(spec: ModelAdminSpec) -> bool {
+    !spec.builtin && spec.app_label != "workspace" && spec.app_label != "auth"
+}
+
+fn fixture_natural_key_matches(
+    mut db: bsqlite.Database,
+    spec: ModelAdminSpec,
+    row: Map<str, str>,
+    tenant_id: str,
+) -> bool needs { std.sys.Fs } {
+    let has_tenant = spec.tenant_scoped && spec.model.has_field("tenant_id")
+    // Check declared unique single-column fields first for idempotent skip.
+    for i: u64 in 0..spec.field_specs.len() {
+        let fs = spec.field_specs[i]
+        if !fs.unique || !fs.editable { continue }
+        let .Some(val) = row.lookup(fs.name) else { continue }
+        if val.is_empty() { continue }
+        if !transfusion_orm.is_safe_ident(spec.model.table) || !transfusion_orm.is_safe_ident(fs.name) { continue }
+        let rs = if has_tenant {
+            db.query_params(
+                "SELECT 1 FROM ${spec.model.table} WHERE ${fs.name} = ? AND tenant_id = ? LIMIT 1",
+                [.Text(std.bytes.of_str(val)), .Text(std.bytes.of_str(tenant_id))],
+            ) catch { _ => continue }
+        } else {
+            db.query_params(
+                "SELECT 1 FROM ${spec.model.table} WHERE ${fs.name} = ? LIMIT 1",
+                [.Text(std.bytes.of_str(val))],
+            ) catch { _ => continue }
+        }
+        if !rs.is_empty() { return true }
+    }
+    false
+}
+
+/// Exports default-tenant records for all registered non-builtin custom app models as typed JSON.
+pub fn dump_registered_app_fixtures_json(
+    mut db: bsqlite.Database,
+    reg: AppRegistry,
+) -> Result<str, str> needs { std.sys.Fs } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"format\":\"transfusion_app_fixtures_v1\",\"records\":[")
+    let emitted: u64 = 0u64
+    for mi: u64 in 0..reg.models.len() {
+        let spec = reg.models[mi]
+        if !is_exportable_app_model(spec) { continue }
+        let remaining = if emitted >= MAX_APP_FIXTURE_ROWS { 0u64 } else { MAX_APP_FIXTURE_ROWS - emitted }
+        if remaining == 0u64 { return .Err("registered fixtures exceed ${MAX_APP_FIXTURE_ROWS} row cap") }
+        let res = registry_list_rows(mut db, spec, "default", "", Map.new<str, str>(), "id", 1u64, remaining, "")?
+        for ri: u64 in 0..res.rows.len() {
+            if emitted > 0u64 { out.push_str(",") }
+            let row = res.rows[ri]
+            out.push_str("{\"app\":")
+            push_json_str(mut out, spec.app_label)
+            out.push_str(",\"model\":")
+            push_json_str(mut out, spec.model_name)
+            out.push_str(",\"data\":{")
+            let col_count: u64 = 0u64
+            for fi: u64 in 0..spec.field_specs.len() {
+                let fs = spec.field_specs[fi]
+                if !fs.editable || fs.widget is .File { continue }
+                let val_opt = row.cells.lookup(fs.name)
+                if fs.nullable && (val_opt ?? "").is_empty() {
+                    if col_count > 0u64 { out.push_str(",") }
+                    push_json_str(mut out, fs.name)
+                    out.push_str(":null")
+                    col_count += 1u64
+                    continue
+                }
+                let val = val_opt ?? ""
+                if col_count > 0u64 { out.push_str(",") }
+                push_json_str(mut out, fs.name)
+                out.push_str(":")
+                match spec.model.find_field(fs.name) {
+                    .Some(orm_f) => match orm_f.kind {
+                        .Integer => {
+                            let n = std.num.parse_i64(val) catch { _ => 0i64 }
+                            out.push_i64(n)
+                        },
+                        .Bool => {
+                            let low = std.text.ascii_lower_str(val.trim())
+                            out.push_str(if low == "1" || low == "true" { "true" } else { "false" })
+                        },
+                        .Real => {
+                            let f = std.num.parse_f64(val) catch { _ => 0.0 }
+                            if std.f64.is_finite(f) { out.push_str("${f}") } else { out.push_str("0") }
+                        },
+                        _ => push_json_str(mut out, val),
+                    },
+                    .None => push_json_str(mut out, val),
+                }
+                col_count += 1u64
+            }
+            out.push_str("}}")
+            emitted += 1u64
+            if out.len() > MAX_APP_FIXTURE_BYTES {
+                return .Err("registered fixtures exceed ${MAX_APP_FIXTURE_BYTES} byte limit")
+            }
+        }
+    }
+    out.push_str("]}")
+    .Ok(out.to_str() ?? "{\"format\":\"transfusion_app_fixtures_v1\",\"records\":[]}")
+}
+
+fn decode_fixture_record_map(data_cur: std.json.Cursor, spec: ModelAdminSpec) -> Result<Map<str, str>, str> {
+    let dk = data_cur.kind() catch { _ => return .Err("fixture data must be a JSON object") }
+    if !(dk is .Object) { return .Err("fixture data must be a JSON object") }
+    let out = Map.new<str, str>()
+    for fi: u64 in 0..spec.field_specs.len() {
+        let fs = spec.field_specs[fi]
+        if !fs.editable || fs.widget is .File { continue }
+        let fc_opt = data_cur.get_field(fs.name) catch { _ => return .Err("invalid fixture field '${fs.name}'") }
+        let .Some(fc) = fc_opt else { continue }
+        let fk = fc.kind() catch { _ => return .Err("invalid fixture field '${fs.name}'") }
+        if fk is .Null {
+            if fs.nullable {
+                out.insert(fs.name.clone(), "")
+                continue
+            }
+            return .Err("fixture field '${fs.name}' cannot be null")
+        }
+        match spec.model.find_field(fs.name) {
+            .Some(orm_f) => match orm_f.kind {
+                .Integer => {
+                    let n = fc.as_i64() catch { _ => return .Err("fixture field '${fs.name}' must be an integer") }
+                    out.insert(fs.name.clone(), "${n}")
+                },
+                .Bool => {
+                    let b = fc.as_bool() catch { _ => return .Err("fixture field '${fs.name}' must be a boolean") }
+                    out.insert(fs.name.clone(), if b { "true" } else { "false" })
+                },
+                .Real => {
+                    let x = fc.as_f64() catch { _ => return .Err("fixture field '${fs.name}' must be a number") }
+                    out.insert(fs.name.clone(), "${x}")
+                },
+                _ => {
+                    let s = fc.as_str() catch { _ => return .Err("fixture field '${fs.name}' must be a string") }
+                    out.insert(fs.name.clone(), move s)
+                },
+            },
+            .None => {},
+        }
+    }
+    .Ok(move out)
+}
+
+/// Imports registered custom app fixture records atomically into the default tenant.
+/// Validates schema types and FK references; skips records whose declared unique fields already exist.
+pub fn load_registered_app_fixtures_json(
+    mut db: bsqlite.Database,
+    reg: AppRegistry,
+    raw_json: str,
+) -> Result<AppFixtureSummary, str> needs { std.sys.Fs, std.sys.Clock } {
+    if raw_json.len() > MAX_APP_FIXTURE_BYTES {
+        return .Err("fixtures payload exceeds ${MAX_APP_FIXTURE_BYTES} byte limit")
+    }
+    let bytes: [u8] = raw_json
+    let root = std.json.Cursor.new(bytes)
+    let rk = root.kind() catch { _ => return .Err("invalid fixtures JSON") }
+    if !(rk is .Object) { return .Err("fixtures JSON must be an object") }
+    let fmt = root.opt_str("format") catch { _ => return .Err("invalid format field") }
+    if !(fmt is .Some("transfusion_app_fixtures_v1")) {
+        return .Err("expected format 'transfusion_app_fixtures_v1'")
+    }
+    let rec_arr_opt = root.opt_field("records") catch { _ => return .Err("invalid records field") }
+    let .Some(rec_arr) = rec_arr_opt else { return .Err("missing records array") }
+    let ak = rec_arr.kind() catch { _ => return .Err("records must be an array") }
+    if !(ak is .Array) { return .Err("records must be an array") }
+
+    let inserted: u64 = 0u64
+    let skipped: u64 = 0u64
+    let err_msg = ""
+    let ok = db.transaction_immediate() { tx =>
+        let scan = rec_arr
+        let seen: u64 = 0u64
+        while (scan.next_elem() catch { _ => { err_msg = "malformed record element"; fail bsqlite.Error.Usage } }) is .Some(item) {
+            seen += 1u64
+            if seen > MAX_APP_FIXTURE_ROWS {
+                err_msg = "fixtures exceed ${MAX_APP_FIXTURE_ROWS} row cap"
+                fail bsqlite.Error.Usage
+            }
+            let app_s = (item.opt_str("app") catch { _ => .None }) ?? ""
+            let model_s = (item.opt_str("model") catch { _ => .None }) ?? ""
+            let .Some(spec) = reg.find_model(app_s, model_s) else {
+                err_msg = "unknown registered model '${app_s}.${model_s}'"
+                fail bsqlite.Error.Usage
+            }
+            if !is_exportable_app_model(spec) {
+                err_msg = "refusing fixture import into builtin model '${app_s}.${model_s}'"
+                fail bsqlite.Error.Usage
+            }
+            let data_opt = item.opt_field("data") catch { _ => .None }
+            let .Some(data_cur) = data_opt else {
+                err_msg = "fixture record missing data object"
+                fail bsqlite.Error.Usage
+            }
+            let vals = match decode_fixture_record_map(data_cur, spec) {
+                .Ok(v) => move v,
+                .Err(e) => { err_msg = move e; fail bsqlite.Error.Usage },
+            }
+            if fixture_natural_key_matches(mut tx, spec, vals, "default") {
+                skipped += 1u64
+                continue
+            }
+            let assigns = match validate_model_form(mut tx, spec, vals, "default", .None) {
+                .Ok(a) => move a,
+                .Err(st) => {
+                    let ks = st.field_errors.keys()
+                    err_msg = if !ks.is_empty() {
+                        "${app_s}.${model_s}.${ks[0]}: ${st.field_errors.lookup(ks[0]) ?? "invalid"}"
+                    } else if !st.non_field_errors.is_empty() {
+                        st.non_field_errors[0].clone()
+                    } else {
+                        "fixture validation failed for ${app_s}.${model_s}"
+                    }
+                    fail bsqlite.Error.Usage
+                },
+            }
+            if registry_create_row(mut tx, spec, move assigns, "fixtures", "default") is .Err(e) {
+                err_msg = move e
+                fail bsqlite.Error.Usage
+            }
+            inserted += 1u64
+        }
+        true
+    } catch {
+        _ => return .Err(if err_msg.is_empty() { "registered fixtures transaction rolled back" } else { move err_msg }),
+    }
+    if !ok { return .Err("registered fixtures transaction failed") }
+    .Ok(AppFixtureSummary { inserted: inserted, skipped: skipped })
+}
+
+pub fn app_fixture_summary_json(s: AppFixtureSummary) -> str {
+    "{\"format\":\"transfusion_app_fixtures_v1\",\"inserted\":${s.inserted},\"skipped\":${s.skipped}}"
+}
+
+pub fn load_registered_app_fixtures_from_path(
+    mut db: bsqlite.Database,
+    reg: AppRegistry,
+    raw_path: str,
+) -> Result<AppFixtureSummary, str> needs { std.sys.Fs, std.sys.Clock } {
+    if raw_path.trim().is_empty() {
+        return .Err("provide --file PATH for registered app fixtures")
+    }
+    let path = validate_safe_dir_path(raw_path)?
+    let lst = std.sys.Fs.lstat(path) catch {
+        _ => return .Err("cannot inspect fixtures file '${path}'"),
+    }
+    if lst.kind is .Symlink {
+        return .Err("refusing symlink fixtures path '${path}'")
+    }
+    if !(lst.kind is .File) {
+        return .Err("fixtures path '${path}' is not a regular file")
+    }
+    if lst.len > MAX_APP_FIXTURE_BYTES {
+        return .Err("fixtures file '${path}' exceeds ${MAX_APP_FIXTURE_BYTES} byte limit")
+    }
+    let text = read_bounded_file(path, MAX_APP_FIXTURE_BYTES)?
+    load_registered_app_fixtures_json(mut db, reg, text)
+}

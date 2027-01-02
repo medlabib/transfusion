@@ -100,6 +100,69 @@ fn reject_if_symlink(path: str) -> Result<(), str> needs { std.sys.Fs } {
     }
 }
 
+/// Walks every segment of a configured root directory and rejects symlinks,
+/// except macOS APFS system root aliases (/var, /tmp, /etc -> /private/<name>).
+fn checked_root_dir_no_symlinks(raw: str) -> Result<str, str> needs { std.sys.Fs } {
+    let base = validate_safe_dir_path(raw)?
+    let cur = if base.starts_with("/") { "/" } else { "." }
+    let segments = base.split("/")
+    for i: u64 in 0..segments.len() {
+        let seg = segments[i]
+        if seg.is_empty() || seg == "." { continue }
+        let next = join_path(cur, seg)
+        match (try std.sys.Fs.lstat(next)) {
+            .Ok(st) => {
+                if st.kind is .Symlink {
+                    let is_os_alias = next == "/var" || next == "/tmp" || next == "/etc"
+                    if is_os_alias {
+                        let resolved = std.path.resolve(next) catch { _ => return .Err("refusing symlink path '${next}'") }
+                        if resolved == "/private${next}" {
+                            cur = move resolved
+                            continue
+                        }
+                    }
+                    return .Err("refusing symlink path '${next}'")
+                }
+                cur = move next
+            },
+            .Err(std.sys.IoError { kind, .. }) => {
+                if kind is .NotFound {
+                    cur = move next
+                } else {
+                    return .Err("cannot inspect '${next}'")
+                }
+            },
+        }
+    }
+    .Ok(move cur)
+}
+
+fn normalize_root_for_overlap(raw: str) -> str needs { std.sys.Fs } {
+    let p = strip_trailing_slashes(raw.trim())
+    if p.is_empty() { return "" }
+    let resolved = std.path.resolve(p) catch { _ => std.path.normalize(p) }
+    let clean = strip_trailing_slashes(resolved)
+    if clean.is_empty() { "/" } else { clean }
+}
+
+fn path_is_within(child: str, parent: str) -> bool {
+    if child == parent { return true }
+    if parent == "/" { return child.starts_with("/") }
+    if !child.starts_with(parent) { return false }
+    child.len() > parent.len() && child.byte(parent.len()) == '/'
+}
+
+/// Returns true if static_dir and media_dir refer to the same tree or one contains the other.
+pub fn static_media_roots_overlap(static_raw: str, media_raw: str) -> bool needs { std.sys.Fs } {
+    let s = static_raw.trim()
+    let m = media_raw.trim()
+    if s.is_empty() || m.is_empty() { return false }
+    let sn = normalize_root_for_overlap(s)
+    let mn = normalize_root_for_overlap(m)
+    if sn.is_empty() || mn.is_empty() { return false }
+    path_is_within(sn, mn) || path_is_within(mn, sn)
+}
+
 fn join_path(dir: str, rel: str) -> str {
     if dir == "/" { "/${rel}" } else if dir == "." { rel.clone() } else { "${dir}/${rel}" }
 }

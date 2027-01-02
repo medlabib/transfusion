@@ -8,15 +8,7 @@ struct StaticAsset {
 }
 
 fn checked_asset_directory(raw: str) -> Result<str,str> needs { std.sys.Fs } {
-    let base = validate_safe_dir_path(raw)?
-    let cur = if base.starts_with("/") { "/" } else { "." }
-    let segments = base.split("/")
-    for i: u64 in 0..segments.len() {
-        if segments[i].is_empty() || segments[i] == "." { continue }
-        cur = join_path(cur, segments[i])
-        reject_if_symlink(cur)?
-    }
-    .Ok(base)
+    checked_root_dir_no_symlinks(raw)
 }
 
 fn collect_asset_tree(source: str) -> Result<Vec<StaticAsset>,str> needs { std.sys.Fs } {

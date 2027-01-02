@@ -1,0 +1,163 @@
+/// Opt-in native SQLite FTS5 literal-phrase search index helper.
+/// Parameterized SQL, strict tenant/scope isolation, and bounded input/results.
+namespace transfusion
+
+pub const MAX_SEARCH_QUERY_BYTES: u64 = 512u64
+pub const MAX_SEARCH_FIELD_BYTES: u64 = 65536u64
+pub const MAX_SEARCH_RESULTS: u64 = 100u64
+
+pub struct SearchMatch {
+    pub doc_id: str
+    pub title: str
+    pub rank: f64
+}
+
+fn validate_search_key(val: str, name: str) -> Result<(), str> {
+    if val.is_empty() || val.len() > 128u64 || has_ctl_chars(val) {
+        return .Err("${name} must be 1..128 non-control characters")
+    }
+    .Ok(())
+}
+
+/// Quotes user input as a literal FTS5 phrase so operators cannot inject FTS syntax.
+pub fn escape_fts5_phrase(raw: str) -> Result<str, str> {
+    let q = raw.trim()
+    if q.is_empty() {
+        return .Err("search query cannot be empty")
+    }
+    if q.len() > MAX_SEARCH_QUERY_BYTES {
+        return .Err("search query exceeds ${MAX_SEARCH_QUERY_BYTES} bytes")
+    }
+    if has_ctl_chars(q) {
+        return .Err("search query contains control characters")
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_byte('"')
+    let b: [u8] = q
+    for i: u64 in 0..b.len() {
+        if b[i] == '"' {
+            out.push_byte('"')
+            out.push_byte('"')
+        } else {
+            out.push_byte(b[i])
+        }
+    }
+    out.push_byte('"')
+    .Ok(out.to_str() ?? "")
+}
+
+/// Creates the opt-in FTS5 virtual table if it does not already exist.
+pub fn ensure_search_index(mut db: bsqlite.Database) -> Result<(), str> needs { std.sys.Fs } {
+    db.exec("CREATE VIRTUAL TABLE IF NOT EXISTS transfusion_fts USING fts5(tenant_id, scope, doc_id, title, body, tokenize='unicode61')") catch {
+        e => return .Err("SQLite FTS5 error: ${bsqlite.error_text(e)}"),
+    }
+    .Ok(())
+}
+
+/// Atomically replaces a tenant/scope document entry inside the FTS5 index.
+pub fn index_search_document(
+    mut db: bsqlite.Database,
+    tenant_id: str,
+    scope: str,
+    doc_id: str,
+    title: str,
+    body: str,
+) -> Result<(), str> needs { std.sys.Fs } {
+    validate_search_key(tenant_id, "tenant_id")?
+    validate_search_key(scope, "scope")?
+    validate_search_key(doc_id, "doc_id")?
+    if title.len() > MAX_SEARCH_FIELD_BYTES || body.len() > MAX_SEARCH_FIELD_BYTES {
+        return .Err("indexed field exceeds ${MAX_SEARCH_FIELD_BYTES} bytes")
+    }
+    let reason = ""
+    let _ = db.transaction_immediate() { tx =>
+        let _ = tx.exec_params(
+            "DELETE FROM transfusion_fts WHERE tenant_id = ? AND scope = ? AND doc_id = ?",
+            [
+                .Text(std.bytes.of_str(tenant_id)),
+                .Text(std.bytes.of_str(scope)),
+                .Text(std.bytes.of_str(doc_id)),
+            ],
+        )?
+        let _ = tx.exec_params(
+            "INSERT INTO transfusion_fts (tenant_id, scope, doc_id, title, body) VALUES (?, ?, ?, ?, ?)",
+            [
+                .Text(std.bytes.of_str(tenant_id)),
+                .Text(std.bytes.of_str(scope)),
+                .Text(std.bytes.of_str(doc_id)),
+                .Text(std.bytes.of_str(title)),
+                .Text(std.bytes.of_str(body)),
+            ],
+        )?
+        true
+    } catch {
+        _ => {
+            return .Err(if reason.is_empty() { "FTS5 index write failed" } else { move reason })
+        },
+    }
+    .Ok(())
+}
+
+/// Removes a document entry from the FTS5 index for a specific tenant and scope.
+pub fn delete_search_document(
+    mut db: bsqlite.Database,
+    tenant_id: str,
+    scope: str,
+    doc_id: str,
+) -> Result<(), str> needs { std.sys.Fs } {
+    validate_search_key(tenant_id, "tenant_id")?
+    validate_search_key(scope, "scope")?
+    validate_search_key(doc_id, "doc_id")?
+    let _ = db.exec_params(
+        "DELETE FROM transfusion_fts WHERE tenant_id = ? AND scope = ? AND doc_id = ?",
+        [
+            .Text(std.bytes.of_str(tenant_id)),
+            .Text(std.bytes.of_str(scope)),
+            .Text(std.bytes.of_str(doc_id)),
+        ],
+    ) catch {
+        _ => return .Err("FTS5 index delete failed"),
+    }
+    .Ok(())
+}
+
+/// Runs a literal-phrase FTS5 search filtered by tenant_id and scope, ordered by BM25 rank.
+pub fn search_documents(
+    mut db: bsqlite.Database,
+    tenant_id: str,
+    scope: str,
+    raw_query: str,
+    limit: u64,
+) -> Result<Vec<SearchMatch>, str> needs { std.sys.Fs } {
+    validate_search_key(tenant_id, "tenant_id")?
+    validate_search_key(scope, "scope")?
+    let capped = if limit == 0u64 || limit > MAX_SEARCH_RESULTS { MAX_SEARCH_RESULTS } else { limit }
+    let phrase = escape_fts5_phrase(raw_query)?
+    let rs = db.query_params(
+        "SELECT doc_id, title, bm25(transfusion_fts) FROM transfusion_fts WHERE transfusion_fts MATCH ? AND tenant_id = ? AND scope = ? ORDER BY bm25(transfusion_fts) ASC, doc_id ASC LIMIT ?",
+        [
+            .Text(std.bytes.of_str(phrase)),
+            .Text(std.bytes.of_str(tenant_id)),
+            .Text(std.bytes.of_str(scope)),
+            .Int(capped.to_i64()),
+        ],
+    ) catch {
+        _ => return .Err("FTS5 search query failed"),
+    }
+    let out = Vec.new<SearchMatch>()
+    for i: u64 in 0..rs.len() {
+        if rs.get(i) is .Some(row) {
+            let score = match row.vals[2u64] {
+                .Real(x) => x,
+                .Int(n) => n.to_f64(),
+                _ => 0.0,
+            }
+            out.push(SearchMatch {
+                doc_id: cell_str(row, 0u64),
+                title: cell_str(row, 1u64),
+                rank: score,
+            })
+        }
+    }
+    .Ok(move out)
+}
