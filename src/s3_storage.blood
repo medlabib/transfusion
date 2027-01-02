@@ -1,0 +1,406 @@
+/// AWS S3 Signature Version 4 (SigV4) request signer, presigned URL builder,
+/// and strict object-key/endpoint validator in pure native Blood.
+/// Compatible with AWS S3, Cloudflare R2, MinIO, and Backblaze B2 S3 APIs.
+namespace transfusion
+
+pub const S3_MAX_KEY_BYTES: u64 = 1024u64
+pub const S3_MAX_PRESIGN_EXPIRES_S: u64 = 604800u64 // 7 days (AWS SigV4 hard limit)
+pub const S3_EMPTY_PAYLOAD_SHA256: str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+pub const S3_UNSIGNED_PAYLOAD: str = "UNSIGNED-PAYLOAD"
+
+/// Configuration for an S3-compatible bucket endpoint.
+pub struct S3Config {
+    pub bucket: str
+    pub aws_region: str
+    pub access_key_id: str
+    pub secret_access_key: str
+    pub session_token: str = ""
+    pub endpoint_host: str = "" // empty => virtual-hosted `<bucket>.s3.<aws_region>.amazonaws.com`
+    pub path_style: bool = false
+    pub use_tls: bool = true
+    pub allow_insecure_localhost: bool = false
+}
+
+/// Signed HTTP request ready to send with any Blood HTTP client.
+pub struct S3SignedRequest {
+    pub method: str
+    pub url: str
+    pub host: str
+    pub canonical_uri: str
+    pub canonical_query: str
+    pub canonical_request: str
+    pub string_to_sign: str
+    pub amz_date: str
+    pub payload_sha256: str
+    pub signature: str
+    pub authorization: str
+    pub headers: Vec<(str, str)>
+}
+
+fn s3_has_ctl(s: str) -> bool {
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+fn s3_is_unreserved(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z')
+        || (b >= 'a' && b <= 'z')
+        || (b >= '0' && b <= '9')
+        || b == '-' || b == '_' || b == '.' || b == '~'
+}
+
+fn s3_hex_upper(n: u8) -> u8 {
+    if n < 10u8 { '0' + n } else { 'A' + (n - 10u8) }
+}
+
+/// RFC 3986 URI component encoding required by AWS SigV4 (encodes `/` unless `keep_slash`).
+pub fn s3_uri_encode(s: str, keep_slash: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if s3_is_unreserved(b) || (keep_slash && b == '/') {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(s3_hex_upper((b >> 4) & 0x0fu8))
+            out.push_byte(s3_hex_upper(b & 0x0fu8))
+        }
+        i += 1u64
+    }
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+/// Validates an S3 object key, rejecting empty keys, overlong keys, leading `/`,
+/// backslashes, CTL bytes, empty segments, `.`, and `..` traversal segments.
+pub fn s3_validate_object_key(key: str) -> Result<str, str> {
+    if key.is_empty() || key.len() > S3_MAX_KEY_BYTES || s3_has_ctl(key) {
+        return .Err("invalid S3 object key")
+    }
+    if key.byte(0u64) == '/' || key.byte(key.len() - 1u64) == '/' {
+        return .Err("S3 object key must not start or end with '/'")
+    }
+    let i: u64 = 0u64
+    let seg_start: u64 = 0u64
+    while i <= key.len() {
+        let at_end = i == key.len()
+        if !at_end && key.byte(i) == '\\' {
+            return .Err("backslash forbidden in S3 object key")
+        }
+        if at_end || key.byte(i) == '/' {
+            if i == seg_start {
+                return .Err("empty segment in S3 object key")
+            }
+            let seg = key[seg_start..i].clone()
+            if seg == "." || seg == ".." {
+                return .Err("path traversal forbidden in S3 object key")
+            }
+            seg_start = i + 1u64
+        }
+        i += 1u64
+    }
+    .Ok(key.clone())
+}
+
+fn s3_is_localhost_host(host: str) -> bool {
+    let low = std.text.ascii_lower_str(host)
+    low == "localhost"
+        || low.starts_with("localhost:")
+        || low == "127.0.0.1"
+        || low.starts_with("127.0.0.1:")
+        || low == "[::1]"
+        || low.starts_with("[::1]:")
+}
+
+/// Validates S3 bucket, aws_region, credentials, and endpoint host (HTTPS required
+/// unless `allow_insecure_localhost && endpoint_host is loopback`).
+pub fn s3_validate_config(cfg: S3Config) -> Result<(), str> {
+    if cfg.bucket.is_empty() || cfg.bucket.len() > 63u64 || s3_has_ctl(cfg.bucket) || cfg.bucket.contains("/") || cfg.bucket.contains("..") {
+        return .Err("invalid S3 bucket name")
+    }
+    if cfg.aws_region.is_empty() || cfg.aws_region.len() > 64u64 || s3_has_ctl(cfg.aws_region) || cfg.aws_region.contains("/") {
+        return .Err("invalid S3 aws_region")
+    }
+    if cfg.access_key_id.is_empty() || s3_has_ctl(cfg.access_key_id) {
+        return .Err("missing or invalid S3 access_key_id")
+    }
+    if cfg.secret_access_key.is_empty() || s3_has_ctl(cfg.secret_access_key) {
+        return .Err("missing or invalid S3 secret_access_key")
+    }
+    if !cfg.session_token.is_empty() && s3_has_ctl(cfg.session_token) {
+        return .Err("invalid S3 session_token")
+    }
+    if !cfg.endpoint_host.is_empty() {
+        if s3_has_ctl(cfg.endpoint_host) || cfg.endpoint_host.contains("/") || cfg.endpoint_host.contains("@") || cfg.endpoint_host.contains("?") || cfg.endpoint_host.contains("#") {
+            return .Err("invalid S3 endpoint_host")
+        }
+        if !cfg.use_tls && !(cfg.allow_insecure_localhost && s3_is_localhost_host(cfg.endpoint_host)) {
+            return .Err("S3 endpoint requires HTTPS (use_tls = true)")
+        }
+    } else if !cfg.use_tls {
+        return .Err("AWS S3 endpoint requires HTTPS")
+    }
+    .Ok(())
+}
+
+/// Derives the 32-byte AWS SigV4 signing key (`HMAC(...HMAC("AWS4"+secret, date), aws_region), service), "aws4_request")`).
+pub fn s3_derive_signing_key(secret_key: str, date_stamp: str, aws_region: str, service: str) -> [u8; 32] {
+    let k_secret = std.bytes.of_str("AWS4${secret_key}")
+    let k_date = std.crypto.hmac_sha256(k_secret.view_of(), std.bytes.of_str(date_stamp).view_of())
+    let k_aws_region = std.crypto.hmac_sha256(k_date[..], std.bytes.of_str(aws_region).view_of())
+    let k_service = std.crypto.hmac_sha256(k_aws_region[..], std.bytes.of_str(service).view_of())
+    std.crypto.hmac_sha256(k_service[..], std.bytes.of_str("aws4_request").view_of())
+}
+
+/// Computes the lowercase hex SHA-256 digest of a byte payload.
+pub fn s3_sha256_hex(data: [u8]) -> str {
+    let digest = std.crypto.sha256(data)
+    std.enc.hex_str(digest[..])
+}
+
+/// Sorts `(encoded_key, encoded_value)` pairs lexicographically by key then value.
+fn s3_sort_pairs(mut pairs: Vec<(str, str)>) {
+    let n = pairs.len()
+    let i: u64 = 0u64
+    while i < n {
+        let j = i + 1u64
+        while j < n {
+            let a0 = pairs[i].0.clone()
+            let a1 = pairs[i].1.clone()
+            let b0 = pairs[j].0.clone()
+            let b1 = pairs[j].1.clone()
+            if b0 < a0 || (b0 == a0 && b1 < a1) {
+                pairs[i] = (b0, b1)
+                pairs[j] = (a0, a1)
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+}
+
+fn s3_canonical_query_string(params: [(str, str)]) -> str {
+    let enc = Vec.with_capacity<(str, str)>(params.len())
+    let i: u64 = 0u64
+    while i < params.len() {
+        enc.push((s3_uri_encode(params[i].0, false), s3_uri_encode(params[i].1, false)))
+        i += 1u64
+    }
+    s3_sort_pairs(mut enc)
+    let out = std.bytes.Bytes.new()
+    let k: u64 = 0u64
+    while k < enc.len() {
+        if k > 0u64 { out.push_byte('&') }
+        out.push_str(enc[k].0)
+        out.push_byte('=')
+        out.push_str(enc[k].1)
+        k += 1u64
+    }
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+fn s3_resolve_host_and_uri(cfg: S3Config, safe_key: str) -> (str, str) {
+    let enc_key = s3_uri_encode(safe_key, true)
+    if !cfg.endpoint_host.is_empty() {
+        if cfg.path_style {
+            (cfg.endpoint_host.clone(), "/${s3_uri_encode(cfg.bucket, false)}/${enc_key}")
+        } else {
+            ("${cfg.bucket}.${cfg.endpoint_host}", "/${enc_key}")
+        }
+    } else if cfg.path_style {
+        ("s3.${cfg.aws_region}.amazonaws.com", "/${s3_uri_encode(cfg.bucket, false)}/${enc_key}")
+    } else {
+        ("${cfg.bucket}.s3.${cfg.aws_region}.amazonaws.com", "/${enc_key}")
+    }
+}
+
+fn s3_validate_amz_date(amz_date: str) -> Result<str, str> {
+    if amz_date.len() != 16u64 || amz_date.byte(8u64) != 'T' || amz_date.byte(15u64) != 'Z' {
+        return .Err("amz_date must be ISO8601 basic UTC YYYYMMDDTHHMMSSZ")
+    }
+    let i: u64 = 0u64
+    while i < 16u64 {
+        if i != 8u64 && i != 15u64 {
+            let b = amz_date.byte(i)
+            if b < '0' || b > '9' {
+                return .Err("amz_date contains non-digit")
+            }
+        }
+        i += 1u64
+    }
+    .Ok(amz_date[0u64..8u64].clone())
+}
+
+/// Core pure SigV4 signer matching AWS Signature Version 4 specification.
+pub fn s3_sign_request(
+    cfg: S3Config,
+    method: str,
+    object_key: str,
+    query_params: [(str, str)],
+    extra_headers: [(str, str)],
+    payload_sha256: str,
+    amz_date: str,
+) -> Result<S3SignedRequest, str> {
+    s3_validate_config(cfg)?
+    let safe_key = s3_validate_object_key(object_key)?
+    let date_stamp = s3_validate_amz_date(amz_date)?
+    let upper_method = std.text.ascii_upper_str(method.trim())
+    if !(upper_method == "GET" || upper_method == "PUT" || upper_method == "HEAD" || upper_method == "DELETE") {
+        return .Err("unsupported S3 HTTP method")
+    }
+    if payload_sha256.is_empty() || s3_has_ctl(payload_sha256) {
+        return .Err("invalid payload SHA-256")
+    }
+    let (host, canonical_uri) = s3_resolve_host_and_uri(cfg, safe_key)
+    let canonical_query = s3_canonical_query_string(query_params)
+
+    let hdr_pairs = Vec.new<(str, str)>()
+    hdr_pairs.push(("host", host.clone()))
+    hdr_pairs.push(("x-amz-content-sha256", payload_sha256.clone()))
+    hdr_pairs.push(("x-amz-date", amz_date.clone()))
+    if !cfg.session_token.is_empty() {
+        hdr_pairs.push(("x-amz-security-token", cfg.session_token.clone()))
+    }
+    let hi: u64 = 0u64
+    while hi < extra_headers.len() {
+        let hk = std.text.ascii_lower_str(extra_headers[hi].0.trim())
+        let hv = extra_headers[hi].1.trim().clone()
+        if hk.is_empty() || s3_has_ctl(hk) || s3_has_ctl(hv) {
+            return .Err("invalid S3 header")
+        }
+        if hk != "host" && hk != "x-amz-content-sha256" && hk != "x-amz-date" && hk != "x-amz-security-token" && hk != "authorization" {
+            hdr_pairs.push((hk, hv))
+        }
+        hi += 1u64
+    }
+    s3_sort_pairs(mut hdr_pairs)
+
+    let canon_hdrs = std.bytes.Bytes.new()
+    let signed_hdrs = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < hdr_pairs.len() {
+        if i > 0u64 { signed_hdrs.push_byte(';') }
+        signed_hdrs.push_str(hdr_pairs[i].0)
+        canon_hdrs.push_str(hdr_pairs[i].0)
+        canon_hdrs.push_byte(':')
+        canon_hdrs.push_str(hdr_pairs[i].1)
+        canon_hdrs.push_byte('\n')
+        i += 1u64
+    }
+    let signed_headers_str = std.bytes.to_str(signed_hdrs.view_of()) ?? ""
+    let canon_hdrs_str = std.bytes.to_str(canon_hdrs.view_of()) ?? ""
+
+    let canonical_request = "${upper_method}\n${canonical_uri}\n${canonical_query}\n${canon_hdrs_str}\n${signed_headers_str}\n${payload_sha256}"
+    let canon_hash = s3_sha256_hex(std.bytes.of_str(canonical_request).view_of())
+    let scope = "${date_stamp}/${cfg.aws_region}/s3/aws4_request"
+    let string_to_sign = "AWS4-HMAC-SHA256\n${amz_date}\n${scope}\n${canon_hash}"
+    let signing_key = s3_derive_signing_key(cfg.secret_access_key, date_stamp, cfg.aws_region, "s3")
+    let sig_bytes = std.crypto.hmac_sha256(signing_key[..], std.bytes.of_str(string_to_sign).view_of())
+    let signature = std.enc.hex_str(sig_bytes[..])
+    let authorization = "AWS4-HMAC-SHA256 Credential=${cfg.access_key_id}/${scope}, SignedHeaders=${signed_headers_str}, Signature=${signature}"
+
+    let scheme = if cfg.use_tls { "https" } else { "http" }
+    let url = if canonical_query.is_empty() {
+        "${scheme}://${host}${canonical_uri}"
+    } else {
+        "${scheme}://${host}${canonical_uri}?${canonical_query}"
+    }
+
+    let out_hdrs = Vec.with_capacity<(str, str)>(hdr_pairs.len() + 1u64)
+    let j: u64 = 0u64
+    while j < hdr_pairs.len() {
+        out_hdrs.push((hdr_pairs[j].0.clone(), hdr_pairs[j].1.clone()))
+        j += 1u64
+    }
+    out_hdrs.push(("Authorization", authorization.clone()))
+
+    .Ok(S3SignedRequest {
+        method: upper_method,
+        url,
+        host,
+        canonical_uri,
+        canonical_query,
+        canonical_request,
+        string_to_sign,
+        amz_date: amz_date.clone(),
+        payload_sha256: payload_sha256.clone(),
+        signature,
+        authorization,
+        headers: out_hdrs,
+    })
+}
+
+/// Builds a signed `PUT` object request with payload SHA-256 and `Content-Type`.
+pub fn s3_sign_put_object(
+    cfg: S3Config,
+    object_key: str,
+    content_type: str,
+    payload: [u8],
+    amz_date: str,
+) -> Result<S3SignedRequest, str> {
+    let ct = if content_type.trim().is_empty() { "application/octet-stream" } else { content_type.trim().clone() }
+    s3_sign_request(cfg, "PUT", object_key, [], [("content-type", ct)], s3_sha256_hex(payload), amz_date)
+}
+
+/// Builds a signed `GET` object request.
+pub fn s3_sign_get_object(cfg: S3Config, object_key: str, amz_date: str) -> Result<S3SignedRequest, str> {
+    s3_sign_request(cfg, "GET", object_key, [], [], S3_EMPTY_PAYLOAD_SHA256, amz_date)
+}
+
+/// Builds a signed `HEAD` object request.
+pub fn s3_sign_head_object(cfg: S3Config, object_key: str, amz_date: str) -> Result<S3SignedRequest, str> {
+    s3_sign_request(cfg, "HEAD", object_key, [], [], S3_EMPTY_PAYLOAD_SHA256, amz_date)
+}
+
+/// Builds a signed `DELETE` object request.
+pub fn s3_sign_delete_object(cfg: S3Config, object_key: str, amz_date: str) -> Result<S3SignedRequest, str> {
+    s3_sign_request(cfg, "DELETE", object_key, [], [], S3_EMPTY_PAYLOAD_SHA256, amz_date)
+}
+
+/// Generates an AWS SigV4 query-string presigned URL (`GET` or `PUT`) with
+/// expiration strictly capped to `1..=604800` seconds (7 days).
+pub fn s3_presign_url(
+    cfg: S3Config,
+    method: str,
+    object_key: str,
+    amz_date: str,
+    expires_s: u64,
+) -> Result<str, str> {
+    s3_validate_config(cfg)?
+    let safe_key = s3_validate_object_key(object_key)?
+    let date_stamp = s3_validate_amz_date(amz_date)?
+    if expires_s == 0u64 || expires_s > S3_MAX_PRESIGN_EXPIRES_S {
+        return .Err("presigned URL expires_s must be in 1..=${S3_MAX_PRESIGN_EXPIRES_S}")
+    }
+    let upper_method = std.text.ascii_upper_str(method.trim())
+    if !(upper_method == "GET" || upper_method == "PUT" || upper_method == "HEAD") {
+        return .Err("presigned URL method must be GET, PUT, or HEAD")
+    }
+    let (host, canonical_uri) = s3_resolve_host_and_uri(cfg, safe_key)
+    let scope = "${date_stamp}/${cfg.aws_region}/s3/aws4_request"
+    let params = Vec.new<(str, str)>()
+    params.push(("X-Amz-Algorithm", "AWS4-HMAC-SHA256"))
+    params.push(("X-Amz-Credential", "${cfg.access_key_id}/${scope}"))
+    params.push(("X-Amz-Date", amz_date.clone()))
+    params.push(("X-Amz-Expires", "${expires_s}"))
+    params.push(("X-Amz-SignedHeaders", "host"))
+    if !cfg.session_token.is_empty() {
+        params.push(("X-Amz-Security-Token", cfg.session_token.clone()))
+    }
+    let canonical_query = s3_canonical_query_string(params.view_of())
+    let canonical_request = "${upper_method}\n${canonical_uri}\n${canonical_query}\nhost:${host}\n\nhost\n${S3_UNSIGNED_PAYLOAD}"
+    let canon_hash = s3_sha256_hex(std.bytes.of_str(canonical_request).view_of())
+    let string_to_sign = "AWS4-HMAC-SHA256\n${amz_date}\n${scope}\n${canon_hash}"
+    let signing_key = s3_derive_signing_key(cfg.secret_access_key, date_stamp, cfg.aws_region, "s3")
+    let sig_bytes = std.crypto.hmac_sha256(signing_key[..], std.bytes.of_str(string_to_sign).view_of())
+    let signature = std.enc.hex_str(sig_bytes[..])
+    let scheme = if cfg.use_tls { "https" } else { "http" }
+    .Ok("${scheme}://${host}${canonical_uri}?${canonical_query}&X-Amz-Signature=${signature}")
+}

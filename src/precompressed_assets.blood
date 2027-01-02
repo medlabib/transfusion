@@ -28,7 +28,9 @@ pub fn ContentCoding.header_value(coding: ContentCoding) -> str {
 /// Parsed RFC 9110 `Accept-Encoding` weights in integer milli-units (`0..=1000`).
 pub struct AcceptedEncodings {
     pub br_q: u16
+    pub zstd_q: u16 = 0u16
     pub gzip_q: u16
+    pub deflate_q: u16 = 0u16
     pub identity_q: u16
     pub identity_allowed: bool
     pub malformed: bool
@@ -57,6 +59,16 @@ pub fn PrecompressedSelection.headers(sel: PrecompressedSelection) -> Vec<(str, 
 /// Compresses bytes using Blood 0.0.30 stdlib's native gzip encoder.
 pub fn precompress_gzip(input: [u8]) -> Vec<u8> {
     std.compress.gzip.compress(input)
+}
+
+/// Compresses bytes using Blood 0.0.30 stdlib's native Zstandard encoder.
+pub fn precompress_zstd(input: [u8]) -> Vec<u8> {
+    std.compress.zstd.compress(input)
+}
+
+/// Compresses bytes using Blood 0.0.30 stdlib's native zlib-framed DEFLATE encoder (RFC 9110 §8.4.1.2).
+pub fn precompress_deflate(input: [u8]) -> Vec<u8> {
+    std.compress.deflate.deflate_zlib(input)
 }
 
 fn precomp_is_ows(b: u8) -> bool {
@@ -179,7 +191,9 @@ pub fn parse_accept_encoding(header: str) -> AcceptedEncodings {
     }
 
     let br_opt: Option<u16> = .None
+    let zstd_opt: Option<u16> = .None
     let gzip_opt: Option<u16> = .None
+    let deflate_opt: Option<u16> = .None
     let id_opt: Option<u16> = .None
     let star_opt: Option<u16> = .None
     let saw_item = false
@@ -263,11 +277,17 @@ pub fn parse_accept_encoding(header: str) -> AcceptedEncodings {
         if coding == "br" {
             if br_opt is .Some(_) { return precomp_default_encodings(true) }
             br_opt = .Some(q)
+        } else if coding == "zstd" {
+            if zstd_opt is .Some(_) { return precomp_default_encodings(true) }
+            zstd_opt = .Some(q)
         } else if coding == "gzip" || coding == "x-gzip" {
             if gzip_opt is .Some(prev) {
                 if prev != q { return precomp_default_encodings(true) }
             }
             gzip_opt = .Some(q)
+        } else if coding == "deflate" {
+            if deflate_opt is .Some(_) { return precomp_default_encodings(true) }
+            deflate_opt = .Some(q)
         } else if coding == "identity" {
             if id_opt is .Some(_) { return precomp_default_encodings(true) }
             id_opt = .Some(q)
@@ -290,7 +310,15 @@ pub fn parse_accept_encoding(header: str) -> AcceptedEncodings {
         .Some(v) => v,
         .None => star_q,
     }
+    let zstd_q = match zstd_opt {
+        .Some(v) => v,
+        .None => star_q,
+    }
     let gzip_q = match gzip_opt {
+        .Some(v) => v,
+        .None => star_q,
+    }
+    let deflate_q = match deflate_opt {
         .Some(v) => v,
         .None => star_q,
     }
@@ -304,7 +332,9 @@ pub fn parse_accept_encoding(header: str) -> AcceptedEncodings {
 
     AcceptedEncodings {
         br_q,
+        zstd_q,
         gzip_q,
+        deflate_q,
         identity_q,
         identity_allowed,
         malformed: false,

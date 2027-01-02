@@ -80,27 +80,80 @@ fn is_compressible_static_mime(ct: str) -> bool {
         || ct.starts_with("image/svg+xml")
 }
 
+fn serve_precompressed_static_asset(
+    mut tx: std.bytes.Bytes,
+    url_path: str,
+    ct: str,
+    encoding_hdr: str,
+    encoded_data: [u8],
+    head: http.RequestHead,
+    rx: [u8],
+    request_id: str,
+    date: [u8],
+    close: bool,
+) {
+    let digest = std.crypto.sha256(encoded_data)
+    let hex = std.enc.hex_str(digest[..])
+    let etag = "\"${hex}-${encoding_hdr}\""
+    let cache = static_cache_control(url_path)
+    let is_head = head.method is .Head
+    let if_none = header_opt(rx, head, "If-None-Match") ?? ""
+    if asset_etag_matches(if_none, etag) {
+        write_asset_bytes(mut tx, 304u16, ct, [], true, request_id, [("ETag", etag),("Content-Encoding", encoding_hdr.clone()),("Cache-Control",cache),("Cross-Origin-Resource-Policy","same-origin"),("Vary","Accept-Encoding"),("Accept-Ranges","none")], date, close)
+        return
+    }
+    write_asset_bytes(mut tx, 200u16, ct, encoded_data, is_head, request_id, [("ETag", etag),("Content-Encoding", encoding_hdr.clone()),("Cache-Control",cache),("Cross-Origin-Resource-Policy","same-origin"),("Vary","Accept-Encoding"),("Accept-Ranges","none")], date, close)
+}
+
 fn serve_static_asset(mut tx: std.bytes.Bytes, url_path: str, ct: str, data: [u8], head: http.RequestHead, rx: [u8], request_id: str, date: [u8], close: bool) {
     let digest = std.crypto.sha256(data)
     let hex = std.enc.hex_str(digest[..])
     let etag = "\"${hex}\""
-    let gz_etag = "\"${hex}-gz\""
     let cache = static_cache_control(url_path)
     let is_head = head.method is .Head
     let if_none = header_opt(rx, head, "If-None-Match") ?? ""
     let ranges = header_opt(rx, head, "Range") ?? ""
     let has_range = ranges.starts_with("bytes=")
     let parsed_ae = parse_accept_encoding(header_opt(rx, head, "Accept-Encoding") ?? "")
-    let can_gzip = !has_range && !parsed_ae.malformed && parsed_ae.gzip_q > 0u16 && is_compressible_static_mime(ct) && data.len() >= GZIP_MIN_BYTES
-    if can_gzip {
-        if asset_etag_matches(if_none, gz_etag) {
-            write_asset_bytes(mut tx, 304u16, ct, [], true, request_id, [("ETag", gz_etag),("Content-Encoding","gzip"),("Cache-Control",cache),("Cross-Origin-Resource-Policy","same-origin"),("Vary","Accept-Encoding"),("Accept-Ranges","none")], date, close)
-            return
-        }
-        let gz = precompress_gzip(data)
-        if gz.len() < data.len() {
-            write_asset_bytes(mut tx, 200u16, ct, gz.view_of(), is_head, request_id, [("ETag", gz_etag),("Content-Encoding","gzip"),("Cache-Control",cache),("Cross-Origin-Resource-Policy","same-origin"),("Vary","Accept-Encoding"),("Accept-Ranges","none")], date, close)
-            return
+    let eligible = !has_range && !parsed_ae.malformed && is_compressible_static_mime(ct) && data.len() >= GZIP_MIN_BYTES
+    if eligible {
+        // Honor explicit zstd preference over gzip; keep gzip as default for `gzip, deflate` / `*`.
+        let want_zstd = parsed_ae.zstd_q > 0u16 && parsed_ae.zstd_q > parsed_ae.gzip_q && parsed_ae.zstd_q >= parsed_ae.deflate_q
+        let want_gzip = !want_zstd && parsed_ae.gzip_q > 0u16 && parsed_ae.gzip_q >= parsed_ae.deflate_q
+        let want_deflate = !want_zstd && !want_gzip && parsed_ae.deflate_q > 0u16
+        if want_zstd {
+            let z_etag = "\"${hex}-zstd\""
+            if asset_etag_matches(if_none, z_etag) {
+                write_asset_bytes(mut tx, 304u16, ct, [], true, request_id, [("ETag", z_etag),("Content-Encoding","zstd"),("Cache-Control",cache),("Cross-Origin-Resource-Policy","same-origin"),("Vary","Accept-Encoding"),("Accept-Ranges","none")], date, close)
+                return
+            }
+            let z = precompress_zstd(data)
+            if z.len() < data.len() {
+                write_asset_bytes(mut tx, 200u16, ct, z.view_of(), is_head, request_id, [("ETag", z_etag),("Content-Encoding","zstd"),("Cache-Control",cache),("Cross-Origin-Resource-Policy","same-origin"),("Vary","Accept-Encoding"),("Accept-Ranges","none")], date, close)
+                return
+            }
+        } else if want_gzip {
+            let gz_etag = "\"${hex}-gz\""
+            if asset_etag_matches(if_none, gz_etag) {
+                write_asset_bytes(mut tx, 304u16, ct, [], true, request_id, [("ETag", gz_etag),("Content-Encoding","gzip"),("Cache-Control",cache),("Cross-Origin-Resource-Policy","same-origin"),("Vary","Accept-Encoding"),("Accept-Ranges","none")], date, close)
+                return
+            }
+            let gz = precompress_gzip(data)
+            if gz.len() < data.len() {
+                write_asset_bytes(mut tx, 200u16, ct, gz.view_of(), is_head, request_id, [("ETag", gz_etag),("Content-Encoding","gzip"),("Cache-Control",cache),("Cross-Origin-Resource-Policy","same-origin"),("Vary","Accept-Encoding"),("Accept-Ranges","none")], date, close)
+                return
+            }
+        } else if want_deflate {
+            let df_etag = "\"${hex}-deflate\""
+            if asset_etag_matches(if_none, df_etag) {
+                write_asset_bytes(mut tx, 304u16, ct, [], true, request_id, [("ETag", df_etag),("Content-Encoding","deflate"),("Cache-Control",cache),("Cross-Origin-Resource-Policy","same-origin"),("Vary","Accept-Encoding"),("Accept-Ranges","none")], date, close)
+                return
+            }
+            let df = precompress_deflate(data)
+            if df.len() < data.len() {
+                write_asset_bytes(mut tx, 200u16, ct, df.view_of(), is_head, request_id, [("ETag", df_etag),("Content-Encoding","deflate"),("Cache-Control",cache),("Cross-Origin-Resource-Policy","same-origin"),("Vary","Accept-Encoding"),("Accept-Ranges","none")], date, close)
+                return
+            }
         }
     }
     if asset_etag_matches(if_none, etag) {

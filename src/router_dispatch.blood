@@ -645,7 +645,26 @@ fn dispatch_request(
     if (m is .Get || m is .Head) && path.starts_with("/static/") {
         match resolve_static_file(h.cfg.static_dir, path) {
             .Ok((ct, data)) => {
-                serve_static_asset(mut tx, path, ct, data.view_of(), head, rx, request_id, date, close)
+                let ranges = header_opt(rx, head, "Range") ?? ""
+                let ae = header_opt(rx, head, "Accept-Encoding") ?? ""
+                let served_sidecar = false
+                if !ranges.starts_with("bytes=") && !ae.is_empty() && is_compressible_static_mime(ct) {
+                    if decode_static_path(path[8u64..path.len()].clone()) is .Ok(rel) {
+                        if select_precompressed_sidecar(h.cfg.static_dir, rel, ae) is .Ok(sel) {
+                            if !sel.content_encoding.is_empty() {
+                                if check_no_symlinks_under(h.cfg.static_dir, sel.path) is .Ok(full) {
+                                    if read_asset_bounded(full, MAX_STATIC_BYTES) is .Ok(enc_bytes) {
+                                        serve_precompressed_static_asset(mut tx, path, ct, sel.content_encoding, enc_bytes.view_of(), head, rx, request_id, date, close)
+                                        served_sidecar = true
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if !served_sidecar {
+                    serve_static_asset(mut tx, path, ct, data.view_of(), head, rx, request_id, date, close)
+                }
             },
             .Err(st) => write_full_response(mut tx, st, "text/plain; charset=utf-8", if st == 400u16 { "bad static path" } else if st == 413u16 { "static file too large" } else { "not found" }, request_id, [], date, close),
         }

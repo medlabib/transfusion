@@ -1,0 +1,147 @@
+/// Verification tests for AWS S3 SigV4 signing, RFC 6238 TOTP MFA,
+/// pre-compressed .br/.gz sidecars, dynamic zstd/deflate static negotiation,
+/// typed model codegen, and composite constraint DDL.
+namespace transfusion
+
+test "AWS S3 SigV4 signing, validation, and presigned URLs" {
+    assert s3_sha256_hex("") == S3_EMPTY_PAYLOAD_SHA256
+    assert s3_validate_object_key("uploads/2027/report.pdf") == .Ok("uploads/2027/report.pdf")
+    assert s3_validate_object_key("") is .Err(_)
+    assert s3_validate_object_key("/leading.txt") is .Err(_)
+    assert s3_validate_object_key("trailing/") is .Err(_)
+    assert s3_validate_object_key("a/../b") is .Err(_)
+    assert s3_validate_object_key("a\\b") is .Err(_)
+
+    let insecure = S3Config {
+        bucket: "examplebucket",
+        aws_region: "us-east-1",
+        access_key_id: "AKIAIOSFODNN7EXAMPLE",
+        secret_access_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+        use_tls: false,
+    }
+    assert s3_validate_config(insecure) is .Err(_)
+
+    let local_ok = S3Config {
+        bucket: "dev-bucket",
+        aws_region: "us-east-1",
+        access_key_id: "minioadmin",
+        secret_access_key: "minioadmin",
+        endpoint_host: "127.0.0.1:9000",
+        path_style: true,
+        use_tls: false,
+        allow_insecure_localhost: true,
+    }
+    assert s3_validate_config(local_ok) is .Ok(_)
+
+    // Official AWS S3 Signature Version 4 GetObject example vector (2013-05-24).
+    let cfg = S3Config {
+        bucket: "examplebucket",
+        aws_region: "us-east-1",
+        access_key_id: "AKIAIOSFODNN7EXAMPLE",
+        secret_access_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+    }
+    let .Ok(req) = s3_sign_get_object(cfg, "test.txt", "20130524T000000Z") else { assert false; return }
+    assert req.host == "examplebucket.s3.us-east-1.amazonaws.com"
+    assert req.canonical_uri == "/test.txt"
+    assert req.url == "https://examplebucket.s3.us-east-1.amazonaws.com/test.txt"
+    assert req.authorization.starts_with("AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=")
+    assert req.signature == "2e46714501b0d9bc603dc14b792d5c58689e101d7de843b268d12fa638eb4bda"
+
+    let .Ok(put_req) = s3_sign_put_object(cfg, "dir/hello world.txt", "text/plain", "hello", "20130524T000000Z") else { assert false; return }
+    assert put_req.canonical_uri == "/dir/hello%20world.txt"
+    assert put_req.method == "PUT"
+
+    assert s3_presign_url(cfg, "GET", "test.txt", "20130524T000000Z", 0u64) is .Err(_)
+    assert s3_presign_url(cfg, "GET", "test.txt", "20130524T000000Z", S3_MAX_PRESIGN_EXPIRES_S + 1u64) is .Err(_)
+    let .Ok(presigned) = s3_presign_url(cfg, "GET", "test.txt", "20130524T000000Z", 3600u64) else { assert false; return }
+    assert presigned.contains("X-Amz-Algorithm=AWS4-HMAC-SHA256")
+    assert presigned.contains("X-Amz-Expires=3600")
+    assert presigned.contains("X-Amz-Signature=")
+}
+
+test "RFC 6238 TOTP test vectors, Base32, replay protection, and recovery codes" {
+    let b32 = totp_base32_encode("12345678901234567890")
+    assert b32 == "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
+    let .Ok(decoded) = totp_base32_decode("gezd-gnbv gy3t-qojq GEZDGNBVGY3TQOJQ====") else { assert false; return }
+    assert (std.text.from_utf8_slice(decoded.view_of()) catch { _ => "" }) == "12345678901234567890"
+    assert totp_base32_decode("INVALID!1") is .Err(_)
+
+    let k1: [u8] = "12345678901234567890"
+    let k2: [u8] = "12345678901234567890123456789012"
+    let k5: [u8] = "1234567890123456789012345678901234567890123456789012345678901234"
+    // Official RFC 6238 Appendix B test vectors.
+    assert totp_code(k1, 59u64, 30u64, 8u8, .Sha1) == .Ok("94287082")
+    assert totp_code(k2, 59u64, 30u64, 8u8, .Sha256) == .Ok("46119246")
+    assert totp_code(k5, 59u64, 30u64, 8u8, .Sha512) == .Ok("90693936")
+    assert totp_code(k1, 1111111109u64, 30u64, 8u8, .Sha1) == .Ok("07081804")
+    assert totp_code(k2, 1111111109u64, 30u64, 8u8, .Sha256) == .Ok("68084774")
+
+    // Replay guard rejects re-use of same or earlier time-step.
+    let .Ok(step1) = totp_verify_step(k1, "94287082", 59u64, 30u64, 1u64, 8u8, .Sha1, .None) else { assert false; return }
+    assert step1 == 1u64
+    assert totp_verify_step(k1, "94287082", 59u64, 30u64, 1u64, 8u8, .Sha1, .Some(1u64)) is .Err(_)
+    assert totp_verify_step(k1, "00000000", 59u64, 30u64, 1u64, 8u8, .Sha1, .None) is .Err(_)
+
+    let .Ok(uri) = totp_provisioning_uri("Transfusion", "alice@example.com", k1, 30u64, 6u8, .Sha1) else { assert false; return }
+    assert uri.starts_with("otpauth://totp/Transfusion:alice%40example.com?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ")
+
+    let rc_hash = mfa_hash_recovery_code("ab12-cd34-ef56")
+    assert mfa_verify_recovery_code("AB12 CD34 EF56", rc_hash)
+    assert !mfa_verify_recovery_code("AB12 CD34 EF57", rc_hash)
+}
+
+test "live static .br sidecar, zstd, and deflate negotiation via TestClient" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, RouteViews.Unconfigured } {
+        std.sys.Fs.make_dir_all("/static_multi")?
+        let css = std.bytes.Bytes.new()
+        let i: u64 = 0u64
+        while i < 20u64 {
+            css.push_str(".panel-${i} { display: grid; gap: 12px; color: #eceef6; background: #181a24; }\n")
+            i += 1u64
+        }
+        let css_raw = css.view_of().to_vec()
+        std.sys.Fs.write("/static_multi/style.css", css_raw.clone())?
+        std.sys.Fs.write("/static_multi/style.css.br", std.bytes.of_str("fake-br-sidecar-bytes"))?
+
+        let cfg = default_config()
+        cfg.static_dir = "/static_multi"
+        let db = bsqlite.Database.open_writer("/static_multi.db", "")?
+        let app = TransfusionApp.new_with(move db, move cfg, default_app_registry(), UrlRouter.new(), MiddlewareStack.new())?
+        defer TransfusionApp.close(move app)
+        let _ = migrate(mut app.db)?
+        let client = TestClient {}
+
+        // Pre-built .br sidecar wins when client accepts br.
+        let .Ok(br_resp) = client.request(mut app, "GET", "/static/style.css", [("Accept-Encoding", "br, gzip")], "") else { assert false; return }
+        assert br_resp.status == 200u16
+        assert br_resp.header("Content-Encoding") == .Some("br")
+        assert br_resp.header("Vary") == .Some("Accept-Encoding")
+        assert br_resp.text() == .Some("fake-br-sidecar-bytes")
+
+        // Dynamic zstd when client accepts zstd (and not br).
+        let .Ok(z_resp) = client.request(mut app, "GET", "/static/style.css", [("Accept-Encoding", "zstd")], "") else { assert false; return }
+        assert z_resp.status == 200u16
+        assert z_resp.header("Content-Encoding") == .Some("zstd")
+        assert z_resp.body.len() < css_raw.len()
+
+        // Dynamic deflate (zlib-framed) when client accepts deflate only.
+        let .Ok(df_resp) = client.request(mut app, "GET", "/static/style.css", [("Accept-Encoding", "deflate")], "") else { assert false; return }
+        assert df_resp.status == 200u16
+        assert df_resp.header("Content-Encoding") == .Some("deflate")
+        assert df_resp.body.len() < css_raw.len()
+    }
+}
+
+test "typed Blood model codegen and composite constraint DDL" {
+    let reg = default_app_registry()
+    let generated = generate_typed_models_blood(reg)
+    assert generated.contains("namespace generated_models")
+    assert generated.contains("pub struct WorkspaceProjectsRecord")
+    assert generated.contains("pub struct WorkspaceItemsRecord")
+    assert generated.contains("pub const WORKSPACE_PROJECTS_TABLE: str = \"projects\"")
+
+    assert composite_constraint_sql("projects", ["tenant_id", "slug"], true, .Sqlite) == .Ok("CREATE UNIQUE INDEX IF NOT EXISTS uq_projects_tenant_id_slug ON projects(tenant_id, slug)")
+    assert composite_constraint_sql("items", ["status", "priority"], false, .Postgres) == .Ok("CREATE INDEX IF NOT EXISTS idx_items_status_priority ON items(status, priority)")
+    assert composite_constraint_sql("items", ["only_one"], true, .Sqlite) is .Err(_)
+    assert composite_constraint_sql("bad;drop", ["a", "b"], true, .Sqlite) is .Err(_)
+}

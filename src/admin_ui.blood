@@ -67,6 +67,10 @@ fn admin_css() -> str {
     out.push_str(".warn{background:var(--warn-bg);border:1px solid #6e4e18;color:var(--warn-fg);padding:10px 12px;border-radius:6px;margin-bottom:14px;font-size:13px}")
     out.push_str(".timeline,.action-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:10px}.timeline li,.action-list li{border-inline-start:2px solid var(--border-strong);padding:4px 0 4px 12px;font-size:13px}.action-meta{font-size:12px;color:var(--muted)}")
     out.push_str(".inline-card{margin-top:20px;background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:16px}")
+    out.push_str(".inline-table-wrap{overflow:auto;max-inline-size:100%;border:1px solid var(--border);border-radius:8px;background:#13151e;margin-top:10px;container-type:inline-size}")
+    out.push_str(".inline-table{width:100%;min-width:560px;border-collapse:separate;border-spacing:0}.inline-table th{position:sticky;inset-block-start:0;background:var(--elev);padding:8px 10px;font-size:12px}.inline-table td{padding:8px 10px;vertical-align:middle}.inline-table td input,.inline-table td select{min-height:34px;padding:6px 8px}.inline-table .inline-delete-cell{width:76px;text-align:center}.inline-table .inline-delete-cell input[type=\"checkbox\"]{width:auto;min-height:auto}")
+    out.push_str(".inline-bulk-details{margin-top:12px;border:1px solid var(--border);border-radius:8px;background:#13151e;padding:10px 12px}.inline-bulk-details summary{cursor:pointer;font-weight:600;color:#dce1f4;font-size:13px;list-style:none}.inline-bulk-details summary::-webkit-details-marker{display:none}.inline-bulk-details[open] summary{margin-bottom:10px}")
+    out.push_str(".date-hierarchy{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-bottom:12px;padding:8px 10px;background:var(--surface);border:1px solid var(--border);border-radius:8px;font-size:12.5px}.date-hierarchy a{padding:3px 8px;border-radius:5px;background:var(--elev);color:var(--text)}.date-hierarchy a.active{background:var(--crimson);color:#fff;font-weight:600}")
     out.push_str(".login-wrap{min-height:100dvh;display:flex;align-items:center;justify-content:center;padding:24px}")
     out.push_str(".login-box{width:100%;max-width:400px;background:var(--surface);border:1px solid var(--border-strong);border-radius:10px;padding:28px}")
     out.push_str(".login-box .brand{padding:0;margin-bottom:6px;font-size:17px}.login-box .field{margin-bottom:14px}")
@@ -74,7 +78,7 @@ fn admin_css() -> str {
     out.push_str(".links-row{display:flex;flex-wrap:wrap;gap:10px;align-items:center;font-size:13px}.pill-link{background:var(--elev);border:1px solid var(--border);padding:5px 10px;border-radius:6px;color:var(--text)}.pill-link:hover{border-color:var(--crimson);text-decoration:none}")
     out.push_str(".impact-list{margin:10px 0 16px;padding-inline-start:20px}")
     out.push_str(".sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap;border:0}")
-    out.push_str("@container (width < 640px){table,thead,tbody,tr,th,td{display:block}thead{display:none}tbody tr{border-bottom:1px solid var(--border-strong);padding:10px 12px}tbody td{border:0;padding:4px 0}td[data-label]::before{content:attr(data-label) \": \";font-weight:600;color:var(--muted);font-size:12px}}")
+    out.push_str("@container (width < 640px){table,thead,tbody,tr,th,td{display:block}thead{display:none}tbody tr{border-bottom:1px solid var(--border-strong);padding:10px 12px}tbody td{border:0;padding:4px 0}td[data-label]::before{content:attr(data-label) \": \";font-weight:600;color:var(--muted);font-size:12px}.inline-table{min-width:0}}")
     out.push_str("@media (max-width:980px){.dash-grid,.changelist-grid{grid-template-columns:1fr}}")
     out.push_str("@media (max-width:860px){.shell{grid-template-columns:1fr}.sidebar{position:static;max-height:none;border-inline-end:0;border-bottom:1px solid var(--border);gap:10px}.nav-group{margin-bottom:6px}.nav-list{flex-direction:row;flex-wrap:wrap}.nav-list a{border-inline-start:0;border-bottom:2px solid transparent;padding:6px 10px}.nav-list a[aria-current=\"page\"]{border-bottom-color:var(--crimson)}.main{padding:18px 14px}.sidebar-foot{padding-top:8px}}")
     out.push_str("@media (pointer:coarse){input,select,textarea,button,.btn{min-height:44px;font-size:1rem}}")
@@ -803,32 +807,46 @@ fn render_model_change_page_for_actor(
                         out.push_str("</ul>")
                         if can_change_child || can_delete_child {
                             let form_count = cres.rows.len() + (if can_add_child { 1u64 } else { 0u64 })
-                            out.push_str("<details><summary>Bulk edit all ${html.escape_text(child_spec.verbose_plural)} (formset)</summary>")
+                            out.push_str("<details class=\"inline-bulk-details\"><summary>Bulk edit all ${html.escape_text(child_spec.verbose_plural)} (formset)</summary>")
                             out.push_str("<form method=\"post\" action=\"${html.escape_attr(inline_base)}/formset\"><input type=\"hidden\" name=\"csrf_token\" value=\"${html.escape_attr(csrf_token)}\"><input type=\"hidden\" name=\"total_forms\" value=\"${form_count}\">")
+                            out.push_str("<div class=\"inline-table-wrap\"><table class=\"inline-table\"><thead><tr><th>Row</th>")
+                            for fsi: u64 in 0..child_spec.field_specs.len() {
+                                let fs = child_spec.field_specs[fsi]
+                                if fs.name == inl.fk_col || !fs.editable { continue }
+                                out.push_str("<th>${html.escape_text(fs.label)}</th>")
+                            }
+                            if can_delete_child {
+                                out.push_str("<th class=\"inline-delete-cell\">Delete</th>")
+                            }
+                            out.push_str("</tr></thead><tbody>")
                             for ci: u64 in 0..cres.rows.len() {
                                 let child = cres.rows[ci]
-                                out.push_str("<fieldset><legend>#${child.id}</legend><input type=\"hidden\" name=\"form_${ci}_id\" value=\"${child.id}\">")
+                                out.push_str("<tr><td data-label=\"Row\" class=\"mono\">#${child.id}<input type=\"hidden\" name=\"form_${ci}_id\" value=\"${child.id}\"></td>")
                                 for fsi: u64 in 0..child_spec.field_specs.len() {
                                     let fs = child_spec.field_specs[fsi]
                                     if fs.name == inl.fk_col || !fs.editable { continue }
                                     let val = child.cells.lookup(fs.name) ?? ""
-                                    out.push_str("<label>${html.escape_text(fs.label)} <input type=\"text\" name=\"form_${ci}_${html.escape_attr(fs.name)}\" value=\"${html.escape_attr(val)}\"></label> ")
+                                    out.push_str("<td data-label=\"${html.escape_attr(fs.label)}\"><input type=\"text\" aria-label=\"${html.escape_attr(fs.label)} row ${child.id}\" name=\"form_${ci}_${html.escape_attr(fs.name)}\" value=\"${html.escape_attr(val)}\"></td>")
                                 }
                                 if can_delete_child {
-                                    out.push_str("<label><input type=\"checkbox\" name=\"form_${ci}_DELETE\" value=\"on\"> Delete</label>")
+                                    out.push_str("<td data-label=\"Delete\" class=\"inline-delete-cell\"><input type=\"checkbox\" aria-label=\"Delete row ${child.id}\" name=\"form_${ci}_DELETE\" value=\"on\"></td>")
                                 }
-                                out.push_str("</fieldset>")
+                                out.push_str("</tr>")
                             }
                             if can_add_child {
                                 let extra_idx = cres.rows.len()
-                                out.push_str("<fieldset><legend>New ${html.escape_text(child_spec.verbose_name)}</legend>")
+                                out.push_str("<tr><td data-label=\"Row\" class=\"mono\">New</td>")
                                 for fsi: u64 in 0..child_spec.field_specs.len() {
                                     let fs = child_spec.field_specs[fsi]
                                     if fs.name == inl.fk_col || !fs.editable { continue }
-                                    out.push_str("<label>${html.escape_text(fs.label)} <input type=\"text\" name=\"form_${extra_idx}_${html.escape_attr(fs.name)}\" value=\"\"></label> ")
+                                    out.push_str("<td data-label=\"${html.escape_attr(fs.label)}\"><input type=\"text\" aria-label=\"New ${html.escape_attr(fs.label)}\" name=\"form_${extra_idx}_${html.escape_attr(fs.name)}\" value=\"\"></td>")
                                 }
-                                out.push_str("</fieldset>")
+                                if can_delete_child {
+                                    out.push_str("<td data-label=\"Delete\" class=\"inline-delete-cell\">—</td>")
+                                }
+                                out.push_str("</tr>")
                             }
+                            out.push_str("</tbody></table></div>")
                             out.push_str("<button type=\"submit\" class=\"small\">Save all inline rows</button></form></details>")
                         }
                     }
