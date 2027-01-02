@@ -1,0 +1,104 @@
+/// Tenant-isolated Many-to-Many (M2M) join-table runtime helpers.
+namespace transfusion
+
+pub const MAX_M2M_RESULTS: i64 = 500i64
+
+fn m2m_join_table_name(source_table: str, target_table: str) -> str {
+    "${source_table}_${target_table}_m2m"
+}
+
+fn verify_row_tenant(
+    mut db: bsqlite.Database,
+    table: str,
+    id: i64,
+    tenant_id: str,
+) -> Result<bool, str> needs { std.sys.Fs } {
+    if id <= 0i64 || !transfusion_orm.is_safe_ident(table) {
+        return .Err("invalid table or id")
+    }
+    let rs = db.query_params(
+        "SELECT 1 FROM ${table} WHERE id = ? AND tenant_id = ? LIMIT 1",
+        [.Int(id), .Text(std.bytes.of_str(tenant_id))],
+    ) catch {
+        _ => return .Err("failed to verify tenant ownership in '${table}'"),
+    }
+    .Ok(!rs.is_empty())
+}
+
+/// Links `source_id` to `target_id` in the M2M join table after verifying both rows belong to `tenant_id`.
+pub fn m2m_add(
+    mut db: bsqlite.Database,
+    source_table: str,
+    source_id: i64,
+    target_table: str,
+    target_id: i64,
+    tenant_id: str,
+) -> Result<(), str> needs { std.sys.Fs } {
+    if tenant_id.is_empty() { return .Err("tenant_id cannot be empty") }
+    let join_tbl = m2m_join_table_name(source_table, target_table)
+    if !transfusion_orm.is_safe_ident(join_tbl) { return .Err("invalid M2M join table name") }
+    if !verify_row_tenant(mut db, source_table, source_id, tenant_id)? {
+        return .Err("source row #${source_id} not found in tenant")
+    }
+    if !verify_row_tenant(mut db, target_table, target_id, tenant_id)? {
+        return .Err("target row #${target_id} not found in tenant")
+    }
+    let _ = db.exec_params(
+        "INSERT OR IGNORE INTO ${join_tbl} (source_id, target_id, tenant_id) VALUES (?, ?, ?)",
+        [.Int(source_id), .Int(target_id), .Text(std.bytes.of_str(tenant_id))],
+    ) catch {
+        _ => return .Err("failed to insert M2M relation"),
+    }
+    .Ok(())
+}
+
+/// Removes an M2M link scoped to `tenant_id`.
+pub fn m2m_remove(
+    mut db: bsqlite.Database,
+    source_table: str,
+    target_table: str,
+    source_id: i64,
+    target_id: i64,
+    tenant_id: str,
+) -> Result<bool, str> needs { std.sys.Fs } {
+    if source_id <= 0i64 || target_id <= 0i64 || tenant_id.is_empty() {
+        return .Err("invalid M2M remove parameters")
+    }
+    let join_tbl = m2m_join_table_name(source_table, target_table)
+    if !transfusion_orm.is_safe_ident(join_tbl) { return .Err("invalid M2M join table name") }
+    let ch = db.exec_params(
+        "DELETE FROM ${join_tbl} WHERE source_id = ? AND target_id = ? AND tenant_id = ?",
+        [.Int(source_id), .Int(target_id), .Text(std.bytes.of_str(tenant_id))],
+    ) catch {
+        _ => return .Err("failed to remove M2M relation"),
+    }
+    .Ok(ch > 0i64)
+}
+
+/// Lists related target IDs for `source_id` scoped to `tenant_id`.
+pub fn m2m_list_ids(
+    mut db: bsqlite.Database,
+    source_table: str,
+    target_table: str,
+    source_id: i64,
+    tenant_id: str,
+) -> Result<Vec<i64>, str> needs { std.sys.Fs } {
+    if source_id <= 0i64 || tenant_id.is_empty() {
+        return .Err("invalid M2M list parameters")
+    }
+    let join_tbl = m2m_join_table_name(source_table, target_table)
+    if !transfusion_orm.is_safe_ident(join_tbl) { return .Err("invalid M2M join table name") }
+    let rs = db.query_params(
+        "SELECT target_id FROM ${join_tbl} WHERE source_id = ? AND tenant_id = ? ORDER BY target_id ASC LIMIT ?",
+        [.Int(source_id), .Text(std.bytes.of_str(tenant_id)), .Int(MAX_M2M_RESULTS)],
+    ) catch {
+        _ => return .Err("failed to query M2M relations"),
+    }
+    let out = Vec.new<i64>()
+    for i: u64 in 0..rs.len() {
+        if rs.get(i) is .Some(row) {
+            out.push(cell_i64(row, 0u64))
+        }
+    }
+    .Ok(move out)
+}

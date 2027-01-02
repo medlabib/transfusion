@@ -67,6 +67,7 @@ fn parse_declarative_fields(raw: str) -> Result<Vec<DeclarativeField>, str> {
         let field = DeclarativeField { name: name.clone(), kind: kind.clone(), nullable: nullable }
         let is_o2o = kind.starts_with("o2o(") && kind.ends_with(")")
         let is_fk = kind.starts_with("fk(") && kind.ends_with(")")
+        let is_m2m = kind.starts_with("m2m(") && kind.ends_with(")")
         if is_fk || is_o2o {
             let prefix_len = if is_o2o { 4u64 } else { 3u64 }
             let args = kind[prefix_len..kind.len() - 1u64].clone().split("|")
@@ -88,6 +89,20 @@ fn parse_declarative_fields(raw: str) -> Result<Vec<DeclarativeField>, str> {
             field.fk_table = move table
             field.fk_display = move display
             field.fk_delete = move policy
+        } else if is_m2m {
+            let args = kind[4u64..kind.len() - 1u64].clone().split("|")
+            if args.len() != 2u64 {
+                return .Err("field '${name}' requires m2m(table|display_column)")
+            }
+            let table = args[0].trim()
+            let display = args[1].trim()
+            if !transfusion_orm.is_safe_ident(table) || table.starts_with("transfusion_") || table.starts_with("sqlite_") ||
+                !transfusion_orm.is_safe_ident(display) {
+                return .Err("field '${name}' has an invalid M2M table or display column")
+            }
+            field.kind = "m2m"
+            field.fk_table = move table
+            field.fk_display = move display
         } else if kind.starts_with("choices(") && kind.ends_with(")") {
             let values = kind[8u64..kind.len() - 1u64].clone().split("|")
             if values.len() > 32u64 {
@@ -101,7 +116,7 @@ fn parse_declarative_fields(raw: str) -> Result<Vec<DeclarativeField>, str> {
                 field.choices.push(move value)
             }
             field.kind = "choices"
-        } else if kind != "file" && kind != "json" && !is_allowed_field_type(kind) {
+        } else if kind != "file" && kind != "json" && kind != "date" && kind != "datetime" && kind != "decimal" && !is_allowed_field_type(kind) {
             return .Err("unsupported field type '${kind}'")
         }
         if !is_valid_ident(name, 1u64, 41u64) || name == "tenant_id" || is_reserved_field(name) || is_reserved_keyword(name) {
@@ -148,9 +163,27 @@ fn build_declarative_orm_model(table: str, fields: [DeclarativeField], tenant_sc
         return .Err("reserved table prefix in '${table}'")
     }
     let cols = Vec.new<transfusion_orm.Field>()
+    let extra_idx = Vec.new<str>()
+    let rels = Vec.new<transfusion_orm.Relation>()
+    if tenant_scoped {
+        extra_idx.push("CREATE INDEX IF NOT EXISTS idx_${table}_tenant ON ${table}(tenant_id);")
+    }
     cols.push(transfusion_orm.Field { name: "id", kind: .Integer, primary_key: true, autoincrement: true })
     for i: u64 in 0..fields.len() {
         let sf = fields[i]
+        if sf.kind == "m2m" {
+            let join_tbl = "${table}_${sf.fk_table}_m2m"
+            extra_idx.push("CREATE TABLE IF NOT EXISTS ${join_tbl} (source_id INTEGER NOT NULL REFERENCES ${table}(id) ON DELETE CASCADE, target_id INTEGER NOT NULL REFERENCES ${sf.fk_table}(id) ON DELETE CASCADE, tenant_id TEXT NOT NULL DEFAULT 'default', PRIMARY KEY (source_id, target_id));")
+            rels.push(transfusion_orm.Relation {
+                name: sf.name.clone(),
+                kind: .ManyToMany,
+                target_table: sf.fk_table.clone(),
+                local_col: "id",
+                foreign_col: "id",
+                join_table: move join_tbl,
+            })
+            continue
+        }
         let fkind: transfusion_orm.FieldKind = match sf.kind {
             "int" | "fk" => .Integer,
             "bool" => .Bool,
@@ -162,8 +195,9 @@ fn build_declarative_orm_model(table: str, fields: [DeclarativeField], tenant_sc
             match sf.kind {
                 "bool" | "int" => "0",
                 "float" => "0.0",
+                "decimal" => "'0'",
                 "json" => "'{}'",
-                "fk" | "choices" | "file" => "",
+                "fk" | "choices" | "file" | "date" | "datetime" => "",
                 _ => "''",
             }
         }
@@ -187,7 +221,8 @@ fn build_declarative_orm_model(table: str, fields: [DeclarativeField], tenant_sc
     let m = transfusion_orm.Model {
         table: table.clone(),
         fields: move cols,
-        index_sql: if tenant_scoped { ["CREATE INDEX IF NOT EXISTS idx_${table}_tenant ON ${table}(tenant_id);"] } else { [] },
+        index_sql: move extra_idx,
+        relations: move rels,
     }
     if m.validate() is .Err(e) {
         return .Err(transfusion_orm.format_error(e))
@@ -258,6 +293,7 @@ fn build_model_spec_from_manifest(app_dir_name: str, manifest: str) -> Result<Mo
 
     for i: u64 in 0..fields.len() {
         let sf = fields[i]
+        if sf.kind == "m2m" { continue }
         let lbl = title_label(sf.name)
         let rule = match sf.kind {
             "int" => transfusion_schema.FieldRule.int_field(sf.name, false, -9223372036854775807i64, 9223372036854775807i64),
@@ -266,6 +302,9 @@ fn build_model_spec_from_manifest(app_dir_name: str, manifest: str) -> Result<Mo
             "fk" => transfusion_schema.FieldRule.int_field(sf.name, !sf.nullable, 1i64, 9223372036854775807i64),
             "choices" => transfusion_schema.FieldRule.enum_field(sf.name, !sf.nullable, sf.choices.clone(), ""),
             "file" => transfusion_schema.FieldRule.str_field(sf.name, !sf.nullable, 1u64, 128u64),
+            "date" => transfusion_schema.FieldRule.str_field(sf.name, !sf.nullable, 10u64, 10u64),
+            "datetime" => transfusion_schema.FieldRule.str_field(sf.name, !sf.nullable, 16u64, 40u64),
+            "decimal" => transfusion_schema.FieldRule.str_field(sf.name, !sf.nullable, 1u64, 64u64),
             "slug" => transfusion_schema.FieldRule.slug_field(sf.name, !sf.nullable, 64u64),
             "email" => transfusion_schema.FieldRule.email_field(sf.name, !sf.nullable),
             "url" => transfusion_schema.FieldRule.url_field(sf.name, false),

@@ -1,0 +1,76 @@
+namespace transfusion
+
+test "wave 3 orm rebuild sql and composable Q filters" {
+    let old_m = transfusion_orm.Model {
+        table: "articles",
+        fields: [
+            transfusion_orm.Field { name: "id", kind: .Integer, primary_key: true, autoincrement: true },
+            transfusion_orm.Field { name: "title", kind: .Text },
+            transfusion_orm.Field { name: "legacy", kind: .Text },
+        ],
+    }
+    let new_m = transfusion_orm.Model {
+        table: "articles",
+        fields: [
+            transfusion_orm.Field { name: "id", kind: .Integer, primary_key: true, autoincrement: true },
+            transfusion_orm.Field { name: "title", kind: .Text },
+            transfusion_orm.Field { name: "views", kind: .Integer, default_sql: "0" },
+        ],
+    }
+    let plan = transfusion_orm.plan_sqlite_rebuild_sql(old_m, new_m)
+    assert plan is .Ok(_)
+    if plan is .Ok(stmts) {
+        assert stmts.len() >= 5u64
+        assert stmts[0] == "PRAGMA foreign_keys=OFF;"
+        assert stmts[2].contains("INSERT INTO tf_rebuild_articles (id, title) SELECT id, title FROM articles;")
+        assert stmts[3] == "DROP TABLE articles;"
+        assert stmts[4] == "ALTER TABLE tf_rebuild_articles RENAME TO articles;"
+        assert stmts[stmts.len() - 1u64] == "PRAGMA foreign_keys=ON;"
+    }
+
+    let q_expr = transfusion_orm.Q.or_q(
+        transfusion_orm.Q.eq("title", .Text("hello")),
+        transfusion_orm.Q.gt("views", .Int(10i64)),
+    )
+    let stmt_r = transfusion_orm.Query.from(new_m).filter_q(q_expr).to_select_sql()
+    assert stmt_r is .Ok(_)
+    if stmt_r is .Ok(stmt) {
+        assert stmt.sql.contains("OR")
+        assert stmt.sql.contains("title = ?")
+        assert stmt.sql.contains("views > ?")
+    }
+}
+
+test "wave 3 declarative m2m, date, datetime, decimal and tenant-isolated M2M runtime" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let parsed = parse_declarative_fields("title:str,due:date?,published_at:datetime?,price:decimal,tags:m2m(tags|name)")
+        assert parsed is .Ok(_)
+        if parsed is .Ok(fields) {
+            let mr = build_declarative_orm_model("posts", fields.view_of(), true)
+            assert mr is .Ok(_)
+            if mr is .Ok(model) {
+                assert model.relations.len() == 1u64
+                assert model.relations[0].kind is .ManyToMany
+                assert !model.has_field("tags")
+                let ddl_r = model.create_table_sql(.Sqlite)
+                assert ddl_r is .Ok(_)
+                if ddl_r is .Ok(ddl) {
+                    assert ddl.contains("CREATE TABLE IF NOT EXISTS posts_tags_m2m")
+                    let db = bsqlite.Database.open_writer("/m2m_test.db", "")?
+                    defer bsqlite.Database.close(move db)
+                    let _ = db.exec("PRAGMA foreign_keys=ON; CREATE TABLE tags (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, tenant_id TEXT NOT NULL DEFAULT 'default');")?
+                    let _ = db.exec(ddl)?
+                    let _ = db.exec("INSERT INTO posts (id, title, tenant_id, created_at, updated_at) VALUES (1, 'A', 't1', 0, 0), (2, 'B', 't2', 0, 0); INSERT INTO tags (id, name, tenant_id) VALUES (10, 'blood', 't1'), (20, 'secret', 't2');")?
+                    assert m2m_add(mut db, "posts", 1i64, "tags", 10i64, "t1") is .Ok(_)
+                    // Cross-tenant link MUST be rejected.
+                    assert m2m_add(mut db, "posts", 1i64, "tags", 20i64, "t1") is .Err(_)
+                    let ids = m2m_list_ids(mut db, "posts", "tags", 1i64, "t1")
+                    assert ids == .Ok([10i64])
+                    assert m2m_list_ids(mut db, "posts", "tags", 1i64, "t2") == .Ok([])
+                    assert m2m_remove(mut db, "posts", "tags", 1i64, 10i64, "t1") == .Ok(true)
+                    assert m2m_list_ids(mut db, "posts", "tags", 1i64, "t1") == .Ok([])
+                }
+            }
+        }
+    }
+}

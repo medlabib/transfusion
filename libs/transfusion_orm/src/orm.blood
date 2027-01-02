@@ -442,6 +442,113 @@ pub fn diff_models(old_m: Model, new_m: Model, dialect: Dialect) -> Result<Schem
     .Ok(SchemaDiff { up_sql: move up, warnings: move warnings })
 }
 
+/// Generates a safe SQLite table-rebuild script for destructive column drops, retypes, or constraint changes.
+/// Preserves all rows for columns present in both models and recreates declared indexes.
+pub fn plan_sqlite_rebuild_sql(old_m: Model, new_m: Model) -> Result<Vec<str>, OrmError> {
+    old_m.validate()?
+    new_m.validate()?
+    if old_m.table != new_m.table {
+        return .Err(.InvalidIdent("table mismatch: ${old_m.table} != ${new_m.table}"))
+    }
+    let tmp_name = "tf_rebuild_${new_m.table}"
+    let tmp_model = Model {
+        table: tmp_name.clone(),
+        fields: new_m.fields.clone(),
+        index_sql: [],
+        unique_together: new_m.unique_together.clone(),
+        relations: [],
+    }
+    let create_tmp = tmp_model.create_table_sql(.Sqlite)?
+    let common = Vec.new<str>()
+    for i: u64 in 0..new_m.fields.len() {
+        let nm = new_m.fields[i].name
+        if old_m.has_field(nm) {
+            common.push(nm.clone())
+        }
+    }
+    if common.is_empty() {
+        return .Err(.EmptySet)
+    }
+    let cols_buf = std.bytes.Bytes.new()
+    for i: u64 in 0..common.len() {
+        if i > 0u64 { cols_buf.push_str(", ") }
+        cols_buf.push_str(common[i])
+    }
+    let cols_csv = cols_buf.to_str() ?? ""
+    let stmts = Vec.new<str>()
+    stmts.push("PRAGMA foreign_keys=OFF;")
+    stmts.push(move create_tmp)
+    stmts.push("INSERT INTO ${tmp_name} (${cols_csv}) SELECT ${cols_csv} FROM ${new_m.table};")
+    stmts.push("DROP TABLE ${new_m.table};")
+    stmts.push("ALTER TABLE ${tmp_name} RENAME TO ${new_m.table};")
+    for i: u64 in 0..new_m.index_sql.len() {
+        stmts.push(new_m.index_sql[i].clone())
+    }
+    stmts.push("PRAGMA foreign_keys=ON;")
+    .Ok(move stmts)
+}
+
+/// Composable Django-style Q() filter group wrapping ORM predicates.
+@derive(Eq, Show)
+pub struct Q {
+    pub preds: Vec<Predicate>
+}
+
+pub fn Q.eq(col: str, move val: Param) -> Q {
+    Q { preds: [Predicate { col: col.clone(), op: "eq", values: [move val] }] }
+}
+
+pub fn Q.ne(col: str, move val: Param) -> Q {
+    Q { preds: [Predicate { col: col.clone(), op: "ne", values: [move val] }] }
+}
+
+pub fn Q.gt(col: str, move val: Param) -> Q {
+    Q { preds: [Predicate { col: col.clone(), op: "gt", values: [move val] }] }
+}
+
+pub fn Q.lt(col: str, move val: Param) -> Q {
+    Q { preds: [Predicate { col: col.clone(), op: "lt", values: [move val] }] }
+}
+
+pub fn Q.and_q(left: Q, right: Q) -> Q {
+    let out = left.preds.clone()
+    for i: u64 in 0..right.preds.len() {
+        let p = right.preds[i].clone()
+        p.or_with_prev = false
+        out.push(move p)
+    }
+    Q { preds: move out }
+}
+
+pub fn Q.or_q(left: Q, right: Q) -> Q {
+    let out = left.preds.clone()
+    for i: u64 in 0..right.preds.len() {
+        let p = right.preds[i].clone()
+        if i == 0u64 && !out.is_empty() {
+            p.or_with_prev = true
+        }
+        out.push(move p)
+    }
+    Q { preds: move out }
+}
+
+pub fn Q.negate(q: Q) -> Q {
+    let out = Vec.new<Predicate>()
+    for i: u64 in 0..q.preds.len() {
+        let p = q.preds[i].clone()
+        p.negated = !p.negated
+        out.push(move p)
+    }
+    Q { preds: move out }
+}
+
+pub fn Query.filter_q(move q: Query, expr: Q) -> Query {
+    for i: u64 in 0..expr.preds.len() {
+        q.predicates.push(expr.preds[i].clone())
+    }
+    move q
+}
+
 pub fn validate_param_for_field(f: Field, val: Param) -> Result<(), OrmError> {
     match val {
         .Null => {
