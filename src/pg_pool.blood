@@ -1,0 +1,708 @@
+/// Bounded, fail-closed PostgreSQL connection pool and dialect-checked query adapter over
+/// Blood's installed `pg` v3.0 wire-protocol driver. Never falls back to SQLite.
+///
+/// Notes on Blood 0.0.30 `pg`:
+/// - `pg.Conn` is linear, so idle connections live in a `Vec.new_linear<IdlePgSlot>()` and checked-out
+///   leases are linear `PooledPgConn` values that must be returned via `PgPool.checkin` or
+///   `PgPool.discard`.
+/// - `pg.connect` requires `crypto.Crypto` (SCRAM-SHA-256) and `tls.Tls` (neither has a default
+///   layer); provide `crypto.awslc` / `tls.awslc` for production or `crypto.Unaudited` /
+///   `tls.Unaudited` / `tls.Disabled` explicitly at the application entrypoint.
+namespace transfusion
+
+pub const MAX_PG_POOL_SIZE: u64 = 256u64
+pub const DEFAULT_PG_POOL_SIZE: u64 = 16u64
+pub const DEFAULT_PG_IDLE_AGE_NS: u64 = 300_000_000_000u64
+pub const DEFAULT_PG_LIFETIME_NS: u64 = 3_600_000_000_000u64
+pub const MAX_PG_CONNECT_TIMEOUT_MS: u64 = 300_000u64
+
+pub struct PgPoolConfig {
+    pub database_url: str
+    pub min_idle: u64 = 0u64
+    pub max_size: u64 = DEFAULT_PG_POOL_SIZE
+    pub max_idle_age_ns: u64 = DEFAULT_PG_IDLE_AGE_NS
+    pub max_lifetime_ns: u64 = DEFAULT_PG_LIFETIME_NS
+    pub connect_timeout_ms: u64 = 10_000u64
+    pub validate_on_checkout: bool = true
+}
+
+impl std.Show for PgPoolConfig {
+    fn show(x: Self, mut s: str) {
+        s.push("PgPoolConfig { database_url: \"")
+        s.push(redact_url_credentials(x.database_url))
+        s.push("\", min_idle: ")
+        s.push_u64(x.min_idle)
+        s.push(", max_size: ")
+        s.push_u64(x.max_size)
+        s.push(", max_idle_age_ns: ")
+        s.push_u64(x.max_idle_age_ns)
+        s.push(", max_lifetime_ns: ")
+        s.push_u64(x.max_lifetime_ns)
+        s.push(", connect_timeout_ms: ")
+        s.push_u64(x.connect_timeout_ms)
+        s.push(", validate_on_checkout: ")
+        s.push(if x.validate_on_checkout { "true" } else { "false" })
+        s.push(" }")
+    }
+}
+
+@derive(Eq, Show)
+pub enum PgPoolError {
+    InvalidUrl(str)
+    InvalidConfig(str)
+    WrongDialect(str)
+    Exhausted { active: u64, max_size: u64 }
+    Closed
+    Unhealthy(str)
+    Driver(str)
+    Server { code: str, message: str, detail: str, constraint: str }
+    InvalidStatement(str)
+}
+
+pub fn format_pg_pool_error(err: PgPoolError) -> str {
+    match err {
+        .InvalidUrl(m) => "invalid PostgreSQL URL: ${m}",
+        .InvalidConfig(m) => "invalid PostgreSQL pool config: ${m}",
+        .WrongDialect(m) => "wrong SQL dialect: ${m}",
+        .Exhausted { active, max_size } => "PostgreSQL pool exhausted (${active}/${max_size} active)",
+        .Closed => "PostgreSQL pool is closed",
+        .Unhealthy(m) => "PostgreSQL connection unhealthy: ${m}",
+        .Driver(m) => "PostgreSQL driver error: ${m}",
+        .Server { code, message, detail: _, constraint: _ } => "PostgreSQL server error (${code}): ${message}",
+        .InvalidStatement(m) => "invalid SQL statement: ${m}",
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct PgPoolStats {
+    pub active: u64
+    pub idle: u64
+    pub max_size: u64
+    pub closed: bool
+    pub total_checkouts: u64
+    pub total_releases: u64
+    pub total_connects: u64
+    pub total_discards: u64
+    pub total_exhausted: u64
+}
+
+/// Validates pool bounds and parses `cfg.database_url` via `pg.Config.from_url`.
+/// Fails closed on SQLite URLs, empty URLs, unsupported TLS URL params, and invalid bounds.
+pub fn validate_pg_pool_config(cfg: PgPoolConfig) -> Result<pg.Config, PgPoolError> {
+    let url = cfg.database_url.trim()
+    if url.is_empty() {
+        return .Err(.InvalidUrl("DATABASE_URL is empty"))
+    }
+    if !(detect_db_kind(url) is .Postgres) {
+        return .Err(.InvalidUrl("expected postgres:// or postgresql:// URL (refusing SQLite fallback)"))
+    }
+    if cfg.max_size == 0u64 || cfg.max_size > MAX_PG_POOL_SIZE {
+        return .Err(.InvalidConfig("max_size must be in 1..=${MAX_PG_POOL_SIZE}"))
+    }
+    if cfg.min_idle > cfg.max_size {
+        return .Err(.InvalidConfig("min_idle cannot exceed max_size"))
+    }
+    if cfg.connect_timeout_ms > MAX_PG_CONNECT_TIMEOUT_MS {
+        return .Err(.InvalidConfig("connect_timeout_ms must be <= ${MAX_PG_CONNECT_TIMEOUT_MS}"))
+    }
+    let pg_cfg = match (try pg.Config.from_url(url)) {
+        .Ok(c) => move c,
+        .Err(err) => return .Err(.InvalidUrl(std.text.show(err))),
+    }
+    // Preserve explicit `?connect_timeout=` query parameter from the URL.
+    if cfg.connect_timeout_ms > 0u64 && !url.contains("connect_timeout=") {
+        pg_cfg.connect_timeout_ms = cfg.connect_timeout_ms
+    }
+    .Ok(move pg_cfg)
+}
+
+/// Pure, capability-free pool slot accounting state machine used by `PgPool` and unit tests.
+@derive(Eq, Show)
+pub struct PoolTracker {
+    pub max_size: u64
+    pub active: u64
+    pub idle: u64
+    pub closed: bool
+    pub total_checkouts: u64
+    pub total_releases: u64
+    pub total_connects: u64
+    pub total_discards: u64
+    pub total_exhausted: u64
+    pub next_lease_id: u64
+}
+
+pub fn PoolTracker.new(max_size: u64) -> Result<PoolTracker, PgPoolError> {
+    if max_size == 0u64 || max_size > MAX_PG_POOL_SIZE {
+        return .Err(.InvalidConfig("max_size must be in 1..=${MAX_PG_POOL_SIZE}"))
+    }
+    .Ok(PoolTracker {
+        max_size: max_size,
+        active: 0u64,
+        idle: 0u64,
+        closed: false,
+        total_checkouts: 0u64,
+        total_releases: 0u64,
+        total_connects: 0u64,
+        total_discards: 0u64,
+        total_exhausted: 0u64,
+        next_lease_id: 1u64,
+    })
+}
+
+pub fn PoolTracker.total(t: PoolTracker) -> u64 {
+    t.active + t.idle
+}
+
+pub fn PoolTracker.stats(t: PoolTracker) -> PgPoolStats {
+    PgPoolStats {
+        active: t.active,
+        idle: t.idle,
+        max_size: t.max_size,
+        closed: t.closed,
+        total_checkouts: t.total_checkouts,
+        total_releases: t.total_releases,
+        total_connects: t.total_connects,
+        total_discards: t.total_discards,
+        total_exhausted: t.total_exhausted,
+    }
+}
+
+/// Attempts to acquire an existing idle slot.
+/// Returns `Ok(Some(lease_id))` when an idle connection should be popped,
+/// `Ok(None)` when no idle connection exists but capacity remains to dial a new one,
+/// or `Err(Exhausted)` / `Err(Closed)` when no checkout is permitted.
+pub fn PoolTracker.try_acquire_idle(mut t: PoolTracker) -> Result<Option<u64>, PgPoolError> {
+    if t.closed { return .Err(.Closed) }
+    if t.idle > 0u64 {
+        t.idle -= 1u64
+        t.active += 1u64
+        t.total_checkouts += 1u64
+        let id = t.next_lease_id
+        t.next_lease_id += 1u64
+        return .Ok(.Some(id))
+    }
+    if t.active < t.max_size {
+        return .Ok(.None)
+    }
+    t.total_exhausted += 1u64
+    .Err(.Exhausted { active: t.active, max_size: t.max_size })
+}
+
+/// Reserves a slot to open a fresh connection (caller must call `release(false)` if dialing fails).
+pub fn PoolTracker.reserve_new(mut t: PoolTracker) -> Result<u64, PgPoolError> {
+    if t.closed { return .Err(.Closed) }
+    if t.active + t.idle >= t.max_size {
+        t.total_exhausted += 1u64
+        return .Err(.Exhausted { active: t.active, max_size: t.max_size })
+    }
+    t.active += 1u64
+    t.total_connects += 1u64
+    t.total_checkouts += 1u64
+    let id = t.next_lease_id
+    t.next_lease_id += 1u64
+    .Ok(id)
+}
+
+/// Records a newly warmed connection placed directly into the idle pool.
+pub fn PoolTracker.record_warm_idle(mut t: PoolTracker) -> Result<(), PgPoolError> {
+    if t.closed { return .Err(.Closed) }
+    if t.active + t.idle >= t.max_size {
+        return .Err(.Exhausted { active: t.active, max_size: t.max_size })
+    }
+    t.idle += 1u64
+    t.total_connects += 1u64
+    .Ok(())
+}
+
+/// Releases an active lease back into idle (when `reusable` and open and under capacity) or discards it.
+/// Defensive against underflow if called with `active == 0`.
+pub fn PoolTracker.release(mut t: PoolTracker, reusable: bool) {
+    if t.active == 0u64 { return }
+    t.active -= 1u64
+    t.total_releases += 1u64
+    if reusable && !t.closed && t.active + t.idle < t.max_size {
+        t.idle += 1u64
+    } else {
+        t.total_discards += 1u64
+    }
+}
+
+pub fn PoolTracker.evict_idle(mut t: PoolTracker, count: u64) -> u64 {
+    let take = if count > t.idle { t.idle } else { count }
+    t.idle -= take
+    t.total_discards += take
+    take
+}
+
+pub fn PoolTracker.mark_closed(mut t: PoolTracker) {
+    t.closed = true
+}
+
+/// Pure expiry check for pooled idle connections (`0` disables a limit).
+pub fn pool_slot_expired(
+    created_ns: u64,
+    last_used_ns: u64,
+    now_ns: u64,
+    max_idle_age_ns: u64,
+    max_lifetime_ns: u64,
+) -> bool {
+    if max_lifetime_ns > 0u64 && now_ns >= created_ns && now_ns - created_ns >= max_lifetime_ns {
+        return true
+    }
+    if max_idle_age_ns > 0u64 && now_ns >= last_used_ns && now_ns - last_used_ns >= max_idle_age_ns {
+        return true
+    }
+    false
+}
+
+/// Rejects non-Postgres dialects explicitly so callers can never silently run SQLite SQL on Postgres.
+pub fn pg_pool_check_dialect(dialect: transfusion_orm.Dialect) -> Result<(), PgPoolError> {
+    match dialect {
+        .Postgres => .Ok(()),
+        .Sqlite => .Err(.WrongDialect("expected Dialect.Postgres for PgPool (refusing SQLite SQL)")),
+    }
+}
+
+/// Rejects empty, whitespace-only, or NUL-containing SQL strings before wire encoding.
+pub fn pg_validate_sql(sql: str) -> Result<(), PgPoolError> {
+    if sql.trim().is_empty() {
+        return .Err(.InvalidStatement("SQL statement is empty"))
+    }
+    let bs: [u8] = sql
+    for i: u64 in 0..bs.len() {
+        if bs[i] == 0u8 {
+            return .Err(.InvalidStatement("SQL statement contains NUL byte"))
+        }
+    }
+    .Ok(())
+}
+
+/// Converts `transfusion_orm.Param` values to typed PostgreSQL extended-query parameters.
+pub fn pg_params_from_orm(params: [transfusion_orm.Param]) -> Vec<pg.Param> {
+    let out = Vec.with_capacity<pg.Param>(params.len())
+    for i: u64 in 0..params.len() {
+        match params[i] {
+            .Int(n) => out.push(pg.Param { oid: pg.INT8, binary: false, bytes: .Some(std.bytes.of_str("${n}")) }),
+            .Real(x) => out.push(pg.Param { oid: pg.FLOAT8, binary: false, bytes: .Some(std.bytes.of_str("${x}")) }),
+            .Text(s) => out.push(pg.Param { oid: pg.TEXT, binary: false, bytes: .Some(std.bytes.of_str(s)) }),
+            .Bool(b) => out.push(pg.Param { oid: pg.BOOL, binary: false, bytes: .Some(std.bytes.of_str(if b { "true" } else { "false" })) }),
+            .Null => out.push(pg.Param.null()),
+        }
+    }
+    out
+}
+
+/// Deterministic non-zero FNV-1a 64-bit lookup hash for `pg`'s collision-checked statement cache.
+@overflow(wrap)
+pub fn stmt_hash_u64(sql: str) -> u64 {
+    let h: u64 = 0xcbf2_9ce4_8422_2325u64
+    let bs: [u8] = sql
+    for i: u64 in 0..bs.len() {
+        h = (h ^ bs[i].to_u64()) * 0x0100_0000_01b3u64
+    }
+    if h == 0u64 { 1u64 } else { h }
+}
+
+pub fn pg_cell_str(row: [Option<Vec<u8>>], col: u64) -> str {
+    if col >= row.len() { return "" }
+    match row[col] {
+        .Some(bs) => std.text.from_utf8_slice(bs.view_of()) catch { _ => "" },
+        .None => "",
+    }
+}
+
+pub fn pg_cell_i64(row: [Option<Vec<u8>>], col: u64) -> Option<i64> {
+    if col >= row.len() { return .None }
+    match row[col] {
+        .Some(bs) => {
+            let s = std.text.from_utf8_slice(bs.view_of()) catch { _ => return .None }
+            let n = std.num.parse_i64(s.trim()) catch { _ => return .None }
+            .Some(n)
+        },
+        .None => .None,
+    }
+}
+
+pub fn pg_cell_bool(row: [Option<Vec<u8>>], col: u64) -> Option<bool> {
+    if col >= row.len() { return .None }
+    match row[col] {
+        .Some(bs) => {
+            let s = std.text.from_utf8_slice(bs.view_of()) catch { _ => return .None }
+            match std.text.ascii_lower_str(s.trim()) {
+                "t" | "true" | "1" => .Some(true),
+                "f" | "false" | "0" => .Some(false),
+                _ => .None,
+            }
+        },
+        .None => .None,
+    }
+}
+
+fn map_pg_err(err: pg.Error) -> PgPoolError {
+    match err {
+        .Server(srv) => .Server {
+            code: srv.code.clone(),
+            message: srv.message.clone(),
+            detail: srv.detail.clone(),
+            constraint: srv.constraint.clone(),
+        },
+        .Config(m) => .InvalidConfig(m.clone()),
+        .Closed => .Unhealthy("PostgreSQL connection closed"),
+        other => .Driver(std.text.show(other)),
+    }
+}
+
+fn pg_err_taints(err: pg.Error) -> bool {
+    match err {
+        .Server(_) => false,
+        _ => true,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Live linear connection pool over `pg.Conn`
+// ---------------------------------------------------------------------------
+
+linear struct IdlePgSlot {
+    conn: pg.Conn
+    created_ns: u64
+    last_used_ns: u64
+}
+
+pub linear struct PooledPgConn {
+    priv conn: pg.Conn
+    priv created_ns: u64
+    priv lease_id: u64
+    priv tainted: bool
+}
+
+pub fn PooledPgConn.lease_id(c: PooledPgConn) -> u64 { c.lease_id }
+pub fn PooledPgConn.is_closed(c: PooledPgConn) -> bool { c.conn.is_closed() }
+pub fn PooledPgConn.tx_status(c: PooledPgConn) -> pg.TxStatus { c.conn.tx_status() }
+pub fn PooledPgConn.mark_tainted(mut c: PooledPgConn) { c.tainted = true }
+
+pub fn PooledPgConn.exec(
+    mut c: PooledPgConn,
+    sql: str,
+    params: [pg.Param],
+) -> Result<i64, PgPoolError> needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    if pg_validate_sql(sql) is .Err(e) { return .Err(move e) }
+    let (sid, mode) = if sql.len() <= 4096u64 {
+        (stmt_hash_u64(sql), pg.PrepareMode.Auto)
+    } else {
+        (0u64, pg.PrepareMode.None)
+    }
+    match (try c.conn.exec(sql, params, sid, mode)) {
+        .Ok(n) => .Ok(n),
+        .Err(err) => {
+            if pg_err_taints(err) || c.conn.is_closed() { c.tainted = true }
+            .Err(map_pg_err(err))
+        },
+    }
+}
+
+pub fn PooledPgConn.query(
+    mut c: PooledPgConn,
+    sql: str,
+    params: [pg.Param],
+) -> Result<pg.QueryResult, PgPoolError> needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    if pg_validate_sql(sql) is .Err(e) { return .Err(move e) }
+    let (sid, mode) = if sql.len() <= 4096u64 {
+        (stmt_hash_u64(sql), pg.PrepareMode.Auto)
+    } else {
+        (0u64, pg.PrepareMode.None)
+    }
+    match (try c.conn.query(sql, params, sid, mode)) {
+        .Ok(res) => .Ok(move res),
+        .Err(err) => {
+            if pg_err_taints(err) || c.conn.is_closed() { c.tainted = true }
+            .Err(map_pg_err(err))
+        },
+    }
+}
+
+pub fn PooledPgConn.simple_query(
+    mut c: PooledPgConn,
+    sql: str,
+) -> Result<Vec<pg.QueryResult>, PgPoolError> needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    if pg_validate_sql(sql) is .Err(e) { return .Err(move e) }
+    match (try c.conn.simple_query(sql)) {
+        .Ok(res) => .Ok(move res),
+        .Err(err) => {
+            if pg_err_taints(err) || c.conn.is_closed() { c.tainted = true }
+            .Err(map_pg_err(err))
+        },
+    }
+}
+
+pub linear struct PgPool {
+    priv cfg: PgPoolConfig
+    priv pg_cfg: pg.Config
+    priv tracker: PoolTracker
+    priv idle: Vec<IdlePgSlot>
+}
+
+/// Validates config and URL (fail-closed, zero silent SQLite fallback) and constructs a lazy pool.
+pub fn PgPool.new(cfg: PgPoolConfig) -> Result<PgPool, PgPoolError> {
+    let pg_cfg = validate_pg_pool_config(cfg)?
+    let tracker = PoolTracker.new(cfg.max_size)?
+    .Ok(PgPool {
+        cfg: PgPoolConfig {
+            database_url: cfg.database_url.clone(),
+            min_idle: cfg.min_idle,
+            max_size: cfg.max_size,
+            max_idle_age_ns: cfg.max_idle_age_ns,
+            max_lifetime_ns: cfg.max_lifetime_ns,
+            connect_timeout_ms: cfg.connect_timeout_ms,
+            validate_on_checkout: cfg.validate_on_checkout,
+        },
+        pg_cfg: move pg_cfg,
+        tracker: move tracker,
+        idle: Vec.new_linear<IdlePgSlot>(),
+    })
+}
+
+pub fn PgPool.stats(pool: PgPool) -> PgPoolStats {
+    pool.tracker.stats()
+}
+
+/// Constructs a pool and eagerly opens `cfg.min_idle` PostgreSQL connections.
+pub fn PgPool.connect_with_warm(
+    cfg: PgPoolConfig,
+) -> Result<PgPool, PgPoolError> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls } {
+    let pool = PgPool.new(cfg)?
+    let target = pool.cfg.min_idle
+    for _: u64 in 0..target {
+        match (try pg.connect(pool.pg_cfg)) {
+            .Ok(conn) => {
+                let now = std.sys.Clock.now()
+                if pool.tracker.record_warm_idle() is .Err(e) {
+                    pg.Conn.close(move conn)
+                    PgPool.close(move pool)
+                    return .Err(move e)
+                }
+                pool.idle.push_linear(IdlePgSlot { conn: move conn, created_ns: now, last_used_ns: now })
+            },
+            .Err(err) => {
+                PgPool.close(move pool)
+                return .Err(map_pg_err(err))
+            },
+        }
+    }
+    .Ok(move pool)
+}
+
+/// Checks out a healthy idle connection (LIFO) or dials a new connection up to `max_size`.
+/// Fails closed with `Exhausted` when all `max_size` slots are active.
+pub fn PgPool.checkout(
+    mut pool: PgPool,
+) -> Result<PooledPgConn, PgPoolError> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls } {
+    if pool.tracker.closed {
+        return .Err(.Closed)
+    }
+    while !pool.idle.is_empty() {
+        let slot = pool.idle.pop_linear() catch { _ => break }
+        let IdlePgSlot { conn, created_ns, last_used_ns } = move slot
+        let now = std.sys.Clock.now()
+        let expired = pool_slot_expired(created_ns, last_used_ns, now, pool.cfg.max_idle_age_ns, pool.cfg.max_lifetime_ns)
+        let ok = !expired && !conn.is_closed() && (conn.tx_status() is .Idle)
+        let healthy = if ok && pool.cfg.validate_on_checkout {
+            conn.check_idle()
+        } else {
+            ok
+        }
+        if !healthy {
+            let _ = pool.tracker.evict_idle(1u64)
+            pg.Conn.close(move conn)
+            continue
+        }
+        match pool.tracker.try_acquire_idle() {
+            .Ok(.Some(lease_id)) => {
+                return .Ok(PooledPgConn { conn: move conn, created_ns: created_ns, lease_id: lease_id, tainted: false })
+            },
+            .Ok(.None) => {
+                // Defensive sync if idle vec somehow drifted ahead of tracker.
+                pg.Conn.close(move conn)
+                break
+            },
+            .Err(e) => {
+                pg.Conn.close(move conn)
+                return match e {
+                    .Closed => .Err(.Closed),
+                    .Exhausted { active, max_size } => .Err(.Exhausted { active: active, max_size: max_size }),
+                    other => .Err(.Driver(format_pg_pool_error(other))),
+                }
+            },
+        }
+    }
+    let lease_id = pool.tracker.reserve_new()?
+    match (try pg.connect(pool.pg_cfg)) {
+        .Ok(conn) => {
+            let now = std.sys.Clock.now()
+            .Ok(PooledPgConn { conn: move conn, created_ns: now, lease_id: lease_id, tainted: false })
+        },
+        .Err(err) => {
+            pool.tracker.release(false)
+            .Err(map_pg_err(err))
+        },
+    }
+}
+
+/// Returns a leased connection to the idle pool if healthy, idle, unexpired, and un-tainted;
+/// otherwise closes it and frees its active slot.
+pub fn PgPool.checkin(
+    mut pool: PgPool,
+    move leased: PooledPgConn,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let PooledPgConn { conn, created_ns, lease_id: _, tainted } = move leased
+    let now = std.sys.Clock.now()
+    let expired = pool_slot_expired(created_ns, now, now, pool.cfg.max_idle_age_ns, pool.cfg.max_lifetime_ns)
+    let ok = !pool.tracker.closed
+        && !tainted
+        && !expired
+        && !conn.is_closed()
+        && (conn.tx_status() is .Idle)
+        && pool.idle.len() < pool.cfg.max_size
+    let reusable = if ok && pool.cfg.validate_on_checkout {
+        conn.check_idle()
+    } else {
+        ok
+    }
+    if reusable {
+        pool.idle.push_linear(IdlePgSlot { conn: move conn, created_ns: created_ns, last_used_ns: now })
+        pool.tracker.release(true)
+    } else {
+        pg.Conn.close(move conn)
+        pool.tracker.release(false)
+    }
+}
+
+/// Closes a leased connection immediately instead of returning it to the idle pool.
+pub fn PgPool.discard(
+    mut pool: PgPool,
+    move leased: PooledPgConn,
+) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    let PooledPgConn { conn, created_ns: _, lease_id: _, tainted: _ } = move leased
+    pg.Conn.close(move conn)
+    pool.tracker.release(false)
+}
+
+/// Evicts any idle connections that are closed, non-idle, or past `max_idle_age_ns` / `max_lifetime_ns`.
+pub fn PgPool.evict_expired(
+    mut pool: PgPool,
+) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let now = std.sys.Clock.now()
+    let old = std.mem.replace<Vec<IdlePgSlot>>(mut pool.idle, Vec.new_linear<IdlePgSlot>())
+    let kept = Vec.new_linear<IdlePgSlot>()
+    let evicted: u64 = 0u64
+    while !old.is_empty() {
+        let slot = old.pop_linear() catch { _ => break }
+        let IdlePgSlot { conn, created_ns, last_used_ns } = move slot
+        let expired = pool_slot_expired(created_ns, last_used_ns, now, pool.cfg.max_idle_age_ns, pool.cfg.max_lifetime_ns)
+        if expired || conn.is_closed() || !(conn.tx_status() is .Idle) {
+            pg.Conn.close(move conn)
+            evicted += 1u64
+        } else {
+            kept.push_linear(IdlePgSlot { conn: move conn, created_ns: created_ns, last_used_ns: last_used_ns })
+        }
+    }
+    Vec.drain_with(move old) { move s =>
+        let IdlePgSlot { conn, created_ns: _, last_used_ns: _ } = move s
+        pg.Conn.close(move conn)
+    }
+    let swapped = std.mem.replace<Vec<IdlePgSlot>>(mut pool.idle, move kept)
+    Vec.drain_with(move swapped) { move s =>
+        let IdlePgSlot { conn, created_ns: _, last_used_ns: _ } = move s
+        pg.Conn.close(move conn)
+    }
+    if evicted > 0u64 {
+        let _ = pool.tracker.evict_idle(evicted)
+    }
+    evicted
+}
+
+/// Marks the pool closed and closes every currently idle connection.
+pub fn PgPool.close(move pool: PgPool) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    let PgPool { cfg: _, pg_cfg: _, tracker, idle } = move pool
+    tracker.mark_closed()
+    Vec.drain_with(move idle) { move s =>
+        let IdlePgSlot { conn, created_ns: _, last_used_ns: _ } = move s
+        pg.Conn.close(move conn)
+    }
+}
+
+pub fn PgPool.health_check(
+    mut pool: PgPool,
+) -> Result<(), PgPoolError> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls } {
+    let conn = pool.checkout()?
+    let res = conn.query("SELECT 1", [])
+    if res is .Ok(_) {
+        pool.checkin(move conn)
+        .Ok(())
+    } else {
+        pool.discard(move conn)
+        match res {
+            .Err(e) => .Err(move e),
+            .Ok(_) => .Ok(()),
+        }
+    }
+}
+
+pub fn PgPool.exec_sql(
+    mut pool: PgPool,
+    sql: str,
+    params: [pg.Param],
+) -> Result<i64, PgPoolError> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls } {
+    pg_validate_sql(sql)?
+    let conn = pool.checkout()?
+    let res = conn.exec(sql, params)
+    pool.checkin(move conn)
+    res
+}
+
+pub fn PgPool.query_sql(
+    mut pool: PgPool,
+    sql: str,
+    params: [pg.Param],
+) -> Result<pg.QueryResult, PgPoolError> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls } {
+    pg_validate_sql(sql)?
+    let conn = pool.checkout()?
+    let res = conn.query(sql, params)
+    pool.checkin(move conn)
+    res
+}
+
+/// Dialect-checked execution of a `transfusion_orm.Statement` (rejects `Dialect.Sqlite`).
+pub fn PgPool.exec_statement(
+    mut pool: PgPool,
+    dialect: transfusion_orm.Dialect,
+    stmt: transfusion_orm.Statement,
+) -> Result<i64, PgPoolError> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls } {
+    pg_pool_check_dialect(dialect)?
+    let params = pg_params_from_orm(stmt.params.view_of())
+    pool.exec_sql(stmt.sql, params.view_of())
+}
+
+/// Dialect-checked query returning rows from a `transfusion_orm.Statement` (rejects `Dialect.Sqlite`).
+pub fn PgPool.query_statement(
+    mut pool: PgPool,
+    dialect: transfusion_orm.Dialect,
+    stmt: transfusion_orm.Statement,
+) -> Result<pg.QueryResult, PgPoolError> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls } {
+    pg_pool_check_dialect(dialect)?
+    let params = pg_params_from_orm(stmt.params.view_of())
+    pool.query_sql(stmt.sql, params.view_of())
+}
+
+/// Compiles and executes a `transfusion_orm.Query`, verifying `q.dialect is .Postgres`.
+pub fn PgPool.query_orm(
+    mut pool: PgPool,
+    q: transfusion_orm.Query,
+) -> Result<pg.QueryResult, PgPoolError> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls } {
+    pg_pool_check_dialect(q.dialect)?
+    let stmt = match q.to_select_sql() {
+        .Ok(s) => move s,
+        .Err(err) => return .Err(.InvalidStatement(transfusion_orm.format_error(err))),
+    }
+    pool.query_statement(.Postgres, stmt)
+}

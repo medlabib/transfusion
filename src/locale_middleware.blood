@@ -1,0 +1,59 @@
+/// Django-style locale middleware helpers backed by TOML translation catalogs (`src/i18n.blood`).
+namespace transfusion
+
+pub struct LocaleCatalogs {
+    pub default_locale: str
+    pub supported: Vec<str>
+    pub catalogs: Vec<Translator>
+}
+
+pub fn LocaleCatalogs.new(default_locale: str) -> LocaleCatalogs {
+    LocaleCatalogs {
+        default_locale: default_locale.clone(),
+        supported: Vec.new<str>(),
+        catalogs: Vec.new<Translator>(),
+    }
+}
+
+pub fn LocaleCatalogs.register_toml(mut lc: LocaleCatalogs, locale: str, content: str) {
+    let clean = locale.trim()
+    if clean.is_empty() || has_ctl_chars(clean) { return }
+    let tr = Translator.from_toml(clean, content)
+    for i: u64 in 0..lc.catalogs.len() {
+        if lc.catalogs[i].locale == clean {
+            lc.catalogs[i] = move tr
+            return
+        }
+    }
+    lc.supported.push(clean.clone())
+    lc.catalogs.push(move tr)
+}
+
+pub fn LocaleCatalogs.negotiate(lc: LocaleCatalogs, accept_language: str) -> str {
+    negotiate_locale(accept_language, lc.supported.view_of(), lc.default_locale)
+}
+
+pub fn LocaleCatalogs.translate(lc: LocaleCatalogs, locale: str, key: str) -> str {
+    for i: u64 in 0..lc.catalogs.len() {
+        if lc.catalogs[i].locale == locale {
+            if lc.catalogs[i].entries.lookup(key) is .Some(v) { return move v }
+        }
+    }
+    for i: u64 in 0..lc.catalogs.len() {
+        if lc.catalogs[i].locale == lc.default_locale {
+            if lc.catalogs[i].entries.lookup(key) is .Some(v) { return move v }
+        }
+    }
+    key.clone()
+}
+
+/// Middleware after-hook attaching `Content-Language` based on the request's negotiated
+/// locale (defaults to `en` when no `Accept-Language` header is present).
+pub fn content_language_after_middleware(req: RouteRequest, mut resp: RouteResponse) {
+    for i: u64 in 0..resp.headers.len() {
+        if std.text.ascii_lower_str(resp.headers[i].0) == "content-language" { return }
+    }
+    let accept = req.headers.lookup("accept-language") ?? ""
+    let lang = negotiate_locale(accept, ["en", "fr", "es", "de", "ar"], "en")
+    resp.headers.push(("Content-Language", move lang))
+}

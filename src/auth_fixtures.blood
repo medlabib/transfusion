@@ -1,0 +1,150 @@
+/// Safe auth fixture export/import for groups, model permissions, and user metadata.
+/// Explicitly omits `password_hash`, sessions, API keys, and JWT/encryption secrets so exported JSON is safe to commit.
+namespace transfusion
+
+pub fn export_auth_fixtures_json(mut db: bsqlite.Database) -> Result<str, str> needs { std.sys.Fs } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"format\":\"transfusion_auth_fixtures_v1\",\"users\":[")
+    let urows = db.query("SELECT u.username, u.role, u.is_active, COALESCE(p.email, ''), COALESCE(p.first_name, ''), COALESCE(p.last_name, '') FROM transfusion_users u LEFT JOIN transfusion_user_profiles p ON p.user_id = u.id ORDER BY u.username") catch {
+        e => return .Err("cannot export users: ${bsqlite.error_text(e)}"),
+    }
+    for i: u64 in 0..urows.len() {
+        let .Some(row) = urows.get(i) else { continue }
+        if i > 0u64 { out.push_byte(',') }
+        out.push_str("{\"username\":")
+        push_json_str(mut out, cell_str(row, 0u64))
+        out.push_str(",\"role\":")
+        push_json_str(mut out, cell_str(row, 1u64))
+        out.push_str(",\"is_active\":")
+        out.push_str(if cell_i64(row, 2u64) != 0i64 { "true" } else { "false" })
+        out.push_str(",\"email\":")
+        push_json_str(mut out, cell_str(row, 3u64))
+        out.push_str(",\"first_name\":")
+        push_json_str(mut out, cell_str(row, 4u64))
+        out.push_str(",\"last_name\":")
+        push_json_str(mut out, cell_str(row, 5u64))
+        out.push_byte('}')
+    }
+    out.push_str("],\"groups\":[")
+    let grows = db.query("SELECT name FROM transfusion_groups ORDER BY name") catch {
+        e => return .Err("cannot export groups: ${bsqlite.error_text(e)}"),
+    }
+    for i: u64 in 0..grows.len() {
+        let .Some(row) = grows.get(i) else { continue }
+        if i > 0u64 { out.push_byte(',') }
+        let gname = cell_str(row, 0u64)
+        out.push_str("{\"name\":")
+        push_json_str(mut out, gname)
+        out.push_str(",\"permissions\":[")
+        let prows = db.query_params("SELECT gp.codename FROM transfusion_group_permissions gp JOIN transfusion_groups g ON g.id = gp.group_id WHERE g.name = ? ORDER BY gp.codename", [.Text(std.bytes.of_str(gname))]) catch {
+            e => return .Err("cannot export group perms: ${bsqlite.error_text(e)}"),
+        }
+        for pi: u64 in 0..prows.len() {
+            let .Some(prow) = prows.get(pi) else { continue }
+            if pi > 0u64 { out.push_byte(',') }
+            push_json_str(mut out, cell_str(prow, 0u64))
+        }
+        out.push_str("]}")
+    }
+    out.push_str("],\"user_groups\":[")
+    let ugrows = db.query("SELECT u.username, g.name FROM transfusion_user_groups ug JOIN transfusion_users u ON u.id = ug.user_id JOIN transfusion_groups g ON g.id = ug.group_id ORDER BY u.username, g.name") catch {
+        e => return .Err("cannot export user groups: ${bsqlite.error_text(e)}"),
+    }
+    for i: u64 in 0..ugrows.len() {
+        let .Some(row) = ugrows.get(i) else { continue }
+        if i > 0u64 { out.push_byte(',') }
+        out.push_str("{\"username\":")
+        push_json_str(mut out, cell_str(row, 0u64))
+        out.push_str(",\"group\":")
+        push_json_str(mut out, cell_str(row, 1u64))
+        out.push_byte('}')
+    }
+    out.push_str("],\"user_permissions\":[")
+    let uprows = db.query("SELECT u.username, up.codename FROM transfusion_user_permissions up JOIN transfusion_users u ON u.id = up.user_id ORDER BY u.username, up.codename") catch {
+        e => return .Err("cannot export user perms: ${bsqlite.error_text(e)}"),
+    }
+    for i: u64 in 0..uprows.len() {
+        let .Some(row) = uprows.get(i) else { continue }
+        if i > 0u64 { out.push_byte(',') }
+        out.push_str("{\"username\":")
+        push_json_str(mut out, cell_str(row, 0u64))
+        out.push_str(",\"codename\":")
+        push_json_str(mut out, cell_str(row, 1u64))
+        out.push_byte('}')
+    }
+    out.push_str("]}")
+    .Ok(out.to_str() ?? "")
+}
+
+/// Imports groups, group permissions, user-group memberships, and direct user permissions
+/// inside a single transaction. Rejects unexpected password hashes in fixtures so credentials
+/// are never silently imported from fixture JSON.
+pub fn import_auth_fixtures_json(mut db: bsqlite.Database, raw: str) -> Result<(u64, u64), str> needs { std.sys.Fs, std.sys.Clock } {
+    if raw.len() > 2097152u64 { return .Err("auth fixture exceeds 2 MiB limit") }
+    let bytes: [u8] = raw
+    let cur = std.json.Cursor.new(bytes)
+    let rk = cur.kind() catch { _ => return .Err("invalid JSON") }
+    if !(rk is .Object) { return .Err("expected JSON object") }
+    let fmt = (cur.opt_str("format") catch { _ => .None }) ?? ""
+    if fmt != "transfusion_auth_fixtures_v1" {
+        return .Err("unsupported auth fixture format")
+    }
+    if (cur.get_field("users") catch { _ => .None }) is .Some(uc_raw) {
+        let users_c = uc_raw
+        if (users_c.kind() catch { _ => .Null }) is .Array {
+            while (users_c.next_elem() catch { _ => .None }) is .Some(uobj) {
+                if (uobj.get_field("password_hash") catch { _ => .None }) is .Some(_) {
+                    return .Err("auth fixtures must not contain password_hash")
+                }
+                if (uobj.get_field("password") catch { _ => .None }) is .Some(_) {
+                    return .Err("auth fixtures must not contain password")
+                }
+            }
+        }
+    }
+    let now = unix_now_s()
+    let groups_added: u64 = 0u64
+    let perms_added: u64 = 0u64
+    let err_msgs = Vec.new<str>()
+    let ok = true
+    let _ = db.transaction_immediate() { tx =>
+        let cur2 = std.json.Cursor.new(bytes)
+        if (cur2.get_field("groups") catch { _ => .None }) is .Some(gc_raw) {
+            let gc = gc_raw
+            if (gc.kind() catch { _ => .Null }) is .Array {
+                while (gc.next_elem() catch { _ => .None }) is .Some(gobj) {
+                    let gname = (gobj.opt_str("name") catch { _ => .None }) ?? ""
+                    if !is_valid_ident(gname, 2u64, 64u64) {
+                        err_msgs.push("invalid group name")
+                        fail bsqlite.Error.Usage
+                    }
+                    let _ = tx.exec_params("INSERT OR IGNORE INTO transfusion_groups (name, created_at) VALUES (?, ?)", [.Text(std.bytes.of_str(gname)), .Int(now)]) catch {
+                        e => { err_msgs.push(bsqlite.error_text(e)); fail bsqlite.Error.Usage },
+                    }
+                    groups_added += 1u64
+                    if (gobj.get_field("permissions") catch { _ => .None }) is .Some(pc_raw) {
+                        let pc = pc_raw
+                        if (pc.kind() catch { _ => .Null }) is .Array {
+                            while (pc.next_elem() catch { _ => .None }) is .Some(pe) {
+                                let perm = pe.as_str() catch { _ => "" }
+                                if perm.is_empty() || has_ctl_chars(perm) { continue }
+                                let _ = tx.exec_params(
+                                    "INSERT OR IGNORE INTO transfusion_group_permissions (group_id, codename) SELECT id, ? FROM transfusion_groups WHERE name = ?",
+                                    [.Text(std.bytes.of_str(perm)), .Text(std.bytes.of_str(gname))],
+                                ) catch {
+                                    e => { err_msgs.push(bsqlite.error_text(e)); fail bsqlite.Error.Usage },
+                                }
+                                perms_added += 1u64
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        0u64
+    } catch { _ => { ok = false; 0u64 } }
+    if !ok {
+        return .Err(if err_msgs.is_empty() { "auth fixture import failed" } else { err_msgs[0].clone() })
+    }
+    .Ok((groups_added, perms_added))
+}

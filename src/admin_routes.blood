@@ -28,6 +28,21 @@ fn parse_page_param(query: str) -> u64 {
     if v == 0u64 { 1u64 } else { v }
 }
 
+fn redirect_with_level(
+    mut tx: std.bytes.Bytes,
+    location: str,
+    level: MessageLevel,
+    flash_msg: str,
+    secure: bool,
+    request_id: str,
+    date: [u8],
+    close: bool,
+) {
+    let q = MessageQueue.new()
+    q.push(level, flash_msg)
+    write_redirect(mut tx, location, request_id, [("Set-Cookie", make_messages_cookie(q, secure))], date, close)
+}
+
 fn redirect_with_flash(
     mut tx: std.bytes.Bytes,
     location: str,
@@ -37,7 +52,7 @@ fn redirect_with_flash(
     date: [u8],
     close: bool,
 ) {
-    write_redirect(mut tx, location, request_id, [("Set-Cookie", make_flash_cookie(flash_msg, secure))], date, close)
+    redirect_with_level(mut tx, location, .Info, flash_msg, secure, request_id, date, close)
 }
 
 fn write_admin_html(
@@ -57,9 +72,9 @@ fn write_admin_html(
     }
 }
 
-fn parse_selected_ids(multi: Map<str, Vec<str>>) -> Vec<i64> {
+fn parse_selected_ids_key(multi: Map<str, Vec<str>>, key: str) -> Vec<i64> {
     let out = Vec.new<i64>()
-    let .Some(raws) = multi.lookup("selected_ids") else { return move out }
+    let .Some(raws) = multi.lookup(key) else { return move out }
     for i: u64 in 0..raws.len() {
         let s = raws[i].trim()
         if !is_ascii_digits(s) { continue }
@@ -69,6 +84,10 @@ fn parse_selected_ids(multi: Map<str, Vec<str>>) -> Vec<i64> {
         }
     }
     move out
+}
+
+fn parse_selected_ids(multi: Map<str, Vec<str>>) -> Vec<i64> {
+    parse_selected_ids_key(multi, "selected_ids")
 }
 
 fn parse_app_model_tail(path: str) -> Option<(str, str, str)> {
@@ -96,8 +115,8 @@ fn parse_inline_child_from_tail(tail: str) -> Option<(i64, str, str, i64)> {
     if !is_ascii_digits(segs[0]) { return .None }
     let pid = std.num.parse_i64(segs[0]) catch { _ => return .None }
     if pid <= 0i64 { return .None }
-    if segs.len() == 4u64 && segs[3] == "add" {
-        return .Some((pid, segs[2].clone(), "add", 0i64))
+    if segs.len() == 4u64 && (segs[3] == "add" || segs[3] == "formset") {
+        return .Some((pid, segs[2].clone(), segs[3].clone(), 0i64))
     }
     if segs.len() != 5u64 || !is_ascii_digits(segs[3]) || !(segs[4] == "change" || segs[4] == "delete") {
         return .None
@@ -153,6 +172,23 @@ fn persist_admin_model_form(
             }
         }
     }
+    if !spec.save_model_hooks.is_empty() {
+        let ev = SignalEvent {
+            action: if editing_id is .Some(_) { .Update } else { .Create },
+            app_label: spec.app_label.clone(),
+            model_name: spec.model_name.clone(),
+            table: spec.model.table.clone(),
+            object_id: editing_id ?? 0i64,
+            tenant_id: auth.tenant_id.clone(),
+            actor: auth.actor.clone(),
+        }
+        let sctx = SignalContext { event: move ev, assignments: move assigns }
+        for hi: u64 in 0..spec.save_model_hooks.len() {
+            let hfn = spec.save_model_hooks[hi]
+            if hfn(mut sctx) is .Err(e) { return .Err(e.clone()) }
+        }
+        assigns = move sctx.assignments
+    }
     if editing_id is .Some(id) {
         registry_update_row(mut h.db, spec, id, move assigns, auth.actor, auth.tenant_id)?
         .Ok(id)
@@ -204,6 +240,7 @@ fn handle_model_admin_route(
         let search = query_param_raw(query, "search")
         let legacy_q = if spec.app_label == "workspace" && spec.model_name == "items" { query_param_raw(query, "q") } else { "" }
         let filters = extract_filter_params(query)
+        spec.apply_queryset_filters(auth.actor, auth.role, mut filters)
         let sort = query_param_raw(query, "sort")
         let page = parse_page_param(query)
         let quick_html = if spec.app_label == "workspace" && spec.model_name == "projects" && can_add {
@@ -236,6 +273,58 @@ fn handle_model_admin_route(
         return true
     }
 
+    // Inline changelist edit POST /save-list (for spec.list_editable fields)
+    if m is .Post && tail == "/save-list" {
+        if !can_change {
+            write_html_response(mut tx, 403u16, "<h1>403 Forbidden</h1><p>Missing change permission.</p>", request_id, [], date, close)
+            return true
+        }
+        if spec.list_editable.is_empty() {
+            redirect_with_level(mut tx, base, .Warning, "Inline list editing is not enabled for this model.", h.cfg.cookie_secure, request_id, date, close)
+            return true
+        }
+        let row_ids = parse_selected_ids_key(multi, "edit_row_ids")
+        if row_ids.is_empty() {
+            redirect_with_level(mut tx, base, .Warning, "No rows submitted.", h.cfg.cookie_secure, request_id, date, close)
+            return true
+        }
+        let updated: u64 = 0u64
+        let bad_msg = Vec.new<str>()
+        for ri: u64 in 0..row_ids.len() {
+            let oid = row_ids[ri]
+            let existing = match registry_get_row(mut h.db, spec, oid, tenant) {
+                .Ok(.Some(r)) => move r,
+                _ => { bad_msg.push("Row #${oid} not found."); continue },
+            }
+            let merged = existing.clone()
+            for ci: u64 in 0..spec.list_editable.len() {
+                let col = spec.list_editable[ci]
+                if !spec.is_list_editable(col) { continue }
+                let field_key = "row_${oid}_${col}"
+                if form.lookup(field_key) is .Some(val) {
+                    merged.insert(col.clone(), move val)
+                }
+            }
+            match validate_model_form(mut h.db, spec, merged, tenant, .Some(oid)) {
+                .Ok(assigns) => {
+                    match registry_update_row(mut h.db, spec, oid, move assigns, auth.actor, tenant) {
+                        .Ok(_) => { updated += 1u64 },
+                        .Err(em) => { bad_msg.push("Row #${oid}: ${em}") },
+                    }
+                },
+                .Err(st) => { bad_msg.push("Row #${oid}: ${inline_error_message(st)}") },
+            }
+        }
+        h.query_cache.clear()
+        if !bad_msg.is_empty() {
+            redirect_with_level(mut tx, base, .Error, "Updated ${updated} row(s); failed: ${bad_msg[0]}", h.cfg.cookie_secure, request_id, date, close)
+        } else {
+            let _ = try record_audit(mut h.db, request_id, auth.actor, "admin.list_edit_${spec.model_name}", spec.model.table, "${updated}", false, 303u16)
+            redirect_with_level(mut tx, base, .Success, "Saved ${updated} ${spec.verbose_plural}.", h.cfg.cookie_secure, request_id, date, close)
+        }
+        return true
+    }
+
     // Add page GET / POST
     if tail == "/add" || (m is .Post && (tail.is_empty() || tail == "/")) {
         if !can_add {
@@ -253,7 +342,7 @@ fn handle_model_admin_route(
                 .Ok(new_id) => {
                     h.query_cache.clear()
                     let _ = try record_audit(mut h.db, request_id, auth.actor, "admin.create_${spec.model_name}", spec.model.table, "${new_id}", false, 303u16)
-                    redirect_with_flash(mut tx, base, "${spec.verbose_name} #${new_id} created.", h.cfg.cookie_secure, request_id, date, close)
+                    redirect_with_level(mut tx, base, .Success, "${spec.verbose_name} #${new_id} created.", h.cfg.cookie_secure, request_id, date, close)
                 },
                 .Err(fs) => {
                     let html_out = render_model_add_page(mut h.db, h.registry, spec, auth.actor, auth.role, tenant, auth.csrf_token, "", fs)
@@ -327,13 +416,82 @@ fn handle_model_admin_route(
             let inl = spec.inlines[i]
             if inline_route_name(inl) != child_name { continue }
             let .Some(child_spec) = inline_child_spec(h.registry, spec, inl) else { continue }
-            if (!can_view && !can_change) ||
-                !user_has_model_perm(mut h.db, auth, inl.child_app, inl.child_model, action) {
+            if !can_view && !can_change {
                 write_html_response(mut tx, 403u16, "<h1>403 Forbidden</h1><p>Missing inline permission.</p>", request_id, [], date, close)
                 return true
             }
             if !(registry_get_row(mut h.db, spec, pid, tenant) is .Ok(.Some(_))) {
                 write_html_response(mut tx, 404u16, "<h1>404 Not Found</h1>", request_id, [], date, close)
+                return true
+            }
+            let location = "${base}/${pid}/change"
+            if action == "formset" {
+                let total_raw = form.lookup("total_forms") ?? "0"
+                let total_forms = if is_ascii_digits(total_raw) { std.num.parse_u64(total_raw) catch { _ => 0u64 } } else { 0u64 }
+                if total_forms == 0u64 || total_forms > 50u64 {
+                    redirect_with_level(mut tx, location, .Warning, "Invalid inline formset row count (1..50).", h.cfg.cookie_secure, request_id, date, close)
+                    return true
+                }
+                let can_add_c = user_has_model_perm(mut h.db, auth, inl.child_app, inl.child_model, "add")
+                let can_chg_c = user_has_model_perm(mut h.db, auth, inl.child_app, inl.child_model, "change")
+                let can_del_c = user_has_model_perm(mut h.db, auth, inl.child_app, inl.child_model, "delete")
+                let rows = Vec.new<InlineFormSetRow>()
+                for fi: u64 in 0..total_forms {
+                    let prefix = "form_${fi}_"
+                    let id_raw = (form.lookup("${prefix}id") ?? "").trim()
+                    let row_id: Option<i64> = if !id_raw.is_empty() && is_ascii_digits(id_raw) {
+                        let parsed = std.num.parse_i64(id_raw) catch { _ => 0i64 }
+                        if parsed > 0i64 { .Some(parsed) } else { .None }
+                    } else { .None }
+                    let del_raw = std.text.ascii_lower_str((form.lookup("${prefix}DELETE") ?? "").trim())
+                    let del_flag = del_raw == "1" || del_raw == "true" || del_raw == "on"
+                    if row_id is .Some(existing_cid) {
+                        let crow = registry_get_row(mut h.db, child_spec, existing_cid, tenant)
+                        if !(crow is .Ok(.Some(r)) && r.lookup(inl.fk_col) == .Some("${pid}")) {
+                            write_html_response(mut tx, 404u16, "<h1>404 Not Found</h1>", request_id, [], date, close)
+                            return true
+                        }
+                        if del_flag && !can_del_c {
+                            write_html_response(mut tx, 403u16, "<h1>403 Forbidden</h1><p>Missing inline delete permission.</p>", request_id, [], date, close)
+                            return true
+                        }
+                        if !del_flag && !can_chg_c {
+                            write_html_response(mut tx, 403u16, "<h1>403 Forbidden</h1><p>Missing inline change permission.</p>", request_id, [], date, close)
+                            return true
+                        }
+                    } else if del_flag {
+                        continue
+                    } else if !can_add_c {
+                        write_html_response(mut tx, 403u16, "<h1>403 Forbidden</h1><p>Missing inline add permission.</p>", request_id, [], date, close)
+                        return true
+                    }
+                    let vals = if row_id is .None { model_add_defaults(child_spec).values } else { Map.new<str, str>() }
+                    let has_any_val = false
+                    for fsi: u64 in 0..child_spec.field_specs.len() {
+                        let fname = child_spec.field_specs[fsi].name
+                        if fname == inl.fk_col || !child_spec.field_specs[fsi].editable { continue }
+                        if form.lookup("${prefix}${fname}") is .Some(fv) {
+                            if !fv.trim().is_empty() { has_any_val = true }
+                            vals.insert(fname.clone(), move fv)
+                        }
+                    }
+                    if row_id is .None && !has_any_val { continue }
+                    rows.push(InlineFormSetRow { id: row_id, values: move vals, delete_flag: del_flag })
+                }
+                match save_inline_formset(mut h.db, child_spec, inl.fk_col, pid, rows.view_of(), auth.actor, tenant) {
+                    .Ok(out) => {
+                        h.query_cache.clear()
+                        redirect_with_level(mut tx, location, .Success, "Inline saved: ${out.created} added, ${out.updated} updated, ${out.deleted} deleted.", h.cfg.cookie_secure, request_id, date, close)
+                    },
+                    .Err(errs) => {
+                        let msg = if errs.is_empty() { "Inline validation failed." } else { "Row #${errs[0].0 + 1u64}: ${inline_error_message(errs[0].1)}" }
+                        redirect_with_level(mut tx, location, .Error, msg, h.cfg.cookie_secure, request_id, date, close)
+                    },
+                }
+                return true
+            }
+            if !user_has_model_perm(mut h.db, auth, inl.child_app, inl.child_model, action) {
+                write_html_response(mut tx, 403u16, "<h1>403 Forbidden</h1><p>Missing inline permission.</p>", request_id, [], date, close)
                 return true
             }
             if cid > 0i64 {
@@ -343,14 +501,13 @@ fn handle_model_admin_route(
                     return true
                 }
             }
-            let location = "${base}/${pid}/change"
             if action == "delete" {
                 match registry_delete_row(mut h.db, child_spec, cid, auth.actor, tenant) {
                     .Ok(true) => {
                         h.query_cache.clear()
-                        redirect_with_flash(mut tx, location, "${child_spec.verbose_name} #${cid} deleted.", h.cfg.cookie_secure, request_id, date, close)
+                        redirect_with_level(mut tx, location, .Success, "${child_spec.verbose_name} #${cid} deleted.", h.cfg.cookie_secure, request_id, date, close)
                     },
-                    _ => redirect_with_flash(mut tx, location, "Could not delete related ${child_spec.verbose_name}.", h.cfg.cookie_secure, request_id, date, close),
+                    _ => redirect_with_level(mut tx, location, .Error, "Could not delete related ${child_spec.verbose_name}.", h.cfg.cookie_secure, request_id, date, close),
                 }
                 return true
             }
@@ -366,9 +523,9 @@ fn handle_model_admin_route(
                 .Ok(id) => {
                     h.query_cache.clear()
                     let verb = if action == "add" { "added" } else { "updated" }
-                    redirect_with_flash(mut tx, location, "Related ${child_spec.verbose_name} #${id} ${verb}.", h.cfg.cookie_secure, request_id, date, close)
+                    redirect_with_level(mut tx, location, .Success, "Related ${child_spec.verbose_name} #${id} ${verb}.", h.cfg.cookie_secure, request_id, date, close)
                 },
-                .Err(state) => redirect_with_flash(mut tx, location, inline_error_message(state), h.cfg.cookie_secure, request_id, date, close),
+                .Err(state) => redirect_with_level(mut tx, location, .Error, inline_error_message(state), h.cfg.cookie_secure, request_id, date, close),
             }
             return true
         }

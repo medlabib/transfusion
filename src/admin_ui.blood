@@ -493,6 +493,14 @@ pub fn render_model_changelist(
     }
     out.push_str("</form></search>")
 
+    if !spec.date_hierarchy.is_empty() {
+        let dh_opts = registry_date_hierarchy_options(mut db, spec, tenant_id)
+        if !dh_opts.is_empty() {
+            let dh_sel = filters.lookup(spec.date_hierarchy) ?? ""
+            out.push_str(render_date_hierarchy_html(base, "filter_${spec.date_hierarchy}", dh_opts.view_of(), dh_sel))
+        }
+    }
+
     let list_res = match registry_list_rows(mut db, spec, tenant_id, search, filters, sort, page, ADMIN_PAGE_SIZE, legacy_q) {
         .Ok(r) => move r,
         .Err(em) => {
@@ -504,6 +512,13 @@ pub fn render_model_changelist(
     let has_filter_rail = !spec.list_filter.is_empty()
     if has_filter_rail {
         out.push_str("<div class=\"changelist-grid\"><div>")
+    }
+
+    let has_list_edit = !spec.list_editable.is_empty() && !list_res.rows.is_empty()
+    if has_list_edit {
+        out.push_str("<form id=\"list-edit-form\" method=\"post\" action=\"${html.escape_attr(base)}/save-list\" class=\"bulk-bar\">")
+        out.push_str("<input type=\"hidden\" name=\"csrf_token\" value=\"${html.escape_attr(csrf_token)}\">")
+        out.push_str("<button type=\"submit\" class=\"ghost small\">Save inline edits</button></form>")
     }
 
     let has_bulk_bar = can_delete || !spec.bulk_actions.is_empty()
@@ -573,7 +588,23 @@ pub fn render_model_changelist(
                 out.push_str(" class=\"wrap-text\"")
             }
             out.push_str(">")
-            if fs.name == spec.primary_display_col {
+            if has_list_edit && ci == 0u64 {
+                out.push_str("<input type=\"hidden\" form=\"list-edit-form\" name=\"edit_row_ids\" value=\"${row.id}\">")
+            }
+            if has_list_edit && spec.is_list_editable(fs.name) && fs.name != spec.primary_display_col {
+                let iname = "row_${row.id}_${fs.name}"
+                if fs.widget is .Select && !fs.choices.is_empty() {
+                    out.push_str("<select form=\"list-edit-form\" name=\"${html.escape_attr(iname)}\" aria-label=\"${html.escape_attr(fs.label)} #${row.id}\">")
+                    for oi: u64 in 0..fs.choices.len() {
+                        let cv = fs.choices[oi]
+                        let sel = if cv == raw { " selected" } else { "" }
+                        out.push_str("<option value=\"${html.escape_attr(cv)}\"${sel}>${html.escape_text(cv)}</option>")
+                    }
+                    out.push_str("</select>")
+                } else {
+                    out.push_str("<input type=\"text\" form=\"list-edit-form\" name=\"${html.escape_attr(iname)}\" value=\"${html.escape_attr(raw)}\" aria-label=\"${html.escape_attr(fs.label)} #${row.id}\">")
+                }
+            } else if fs.name == spec.primary_display_col {
                 let disp = if raw.is_empty() { "${spec.verbose_name} #${row.id}" } else { raw }
                 out.push_str("<a href=\"${html.escape_attr(base)}/${row.id}/change\"><strong>${html.escape_text(disp)}</strong></a>")
             } else if fs.widget is .ForeignKey {
@@ -770,6 +801,36 @@ fn render_model_change_page_for_actor(
                             out.push_str("</li>")
                         }
                         out.push_str("</ul>")
+                        if can_change_child || can_delete_child {
+                            let form_count = cres.rows.len() + (if can_add_child { 1u64 } else { 0u64 })
+                            out.push_str("<details><summary>Bulk edit all ${html.escape_text(child_spec.verbose_plural)} (formset)</summary>")
+                            out.push_str("<form method=\"post\" action=\"${html.escape_attr(inline_base)}/formset\"><input type=\"hidden\" name=\"csrf_token\" value=\"${html.escape_attr(csrf_token)}\"><input type=\"hidden\" name=\"total_forms\" value=\"${form_count}\">")
+                            for ci: u64 in 0..cres.rows.len() {
+                                let child = cres.rows[ci]
+                                out.push_str("<fieldset><legend>#${child.id}</legend><input type=\"hidden\" name=\"form_${ci}_id\" value=\"${child.id}\">")
+                                for fsi: u64 in 0..child_spec.field_specs.len() {
+                                    let fs = child_spec.field_specs[fsi]
+                                    if fs.name == inl.fk_col || !fs.editable { continue }
+                                    let val = child.cells.lookup(fs.name) ?? ""
+                                    out.push_str("<label>${html.escape_text(fs.label)} <input type=\"text\" name=\"form_${ci}_${html.escape_attr(fs.name)}\" value=\"${html.escape_attr(val)}\"></label> ")
+                                }
+                                if can_delete_child {
+                                    out.push_str("<label><input type=\"checkbox\" name=\"form_${ci}_DELETE\" value=\"on\"> Delete</label>")
+                                }
+                                out.push_str("</fieldset>")
+                            }
+                            if can_add_child {
+                                let extra_idx = cres.rows.len()
+                                out.push_str("<fieldset><legend>New ${html.escape_text(child_spec.verbose_name)}</legend>")
+                                for fsi: u64 in 0..child_spec.field_specs.len() {
+                                    let fs = child_spec.field_specs[fsi]
+                                    if fs.name == inl.fk_col || !fs.editable { continue }
+                                    out.push_str("<label>${html.escape_text(fs.label)} <input type=\"text\" name=\"form_${extra_idx}_${html.escape_attr(fs.name)}\" value=\"\"></label> ")
+                                }
+                                out.push_str("</fieldset>")
+                            }
+                            out.push_str("<button type=\"submit\" class=\"small\">Save all inline rows</button></form></details>")
+                        }
                     }
                 },
                 .Err(_) => out.push_str("<p class=\"err\">Could not load related records.</p>"),

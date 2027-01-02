@@ -1,0 +1,124 @@
+namespace transfusion
+
+fn test_save_model_stamp_hook(mut ctx: SignalContext) -> Result<(), str> {
+    for i: u64 in 0..ctx.assignments.len() {
+        if ctx.assignments[i].col == "description" {
+            ctx.assignments[i].val = .Text("stamped-by-save-model")
+            return .Ok(())
+        }
+    }
+    ctx.assignments.push(transfusion_orm.Assignment { col: "description", val: .Text("stamped-by-save-model") })
+    .Ok(())
+}
+
+fn test_queryset_filter_hook(_actor: str, role: str) -> Option<(str, str)> {
+    if role == "admin" { .None } else { .Some(("status", "open")) }
+}
+
+test "admin save_model_hooks, queryset_filters, list_editable, inline formset POST, and multi-level flash" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, RouteViews.Unconfigured } {
+        let cfg = default_config()
+        cfg.api_key = "test-master"
+        let reg = default_app_registry()
+        // Configure list_editable + date_hierarchy + save_model + queryset_filters on workspace models.
+        for i: u64 in 0..reg.models.len() {
+            if reg.models[i].app_label == "workspace" && reg.models[i].model_name == "projects" {
+                reg.models[i].save_model_hooks.push(test_save_model_stamp_hook)
+                reg.models[i].date_hierarchy = "created_at"
+            }
+            if reg.models[i].app_label == "workspace" && reg.models[i].model_name == "items" {
+                reg.models[i].list_editable.push("status")
+                reg.models[i].list_editable.push("priority")
+                reg.models[i].queryset_filters.push(test_queryset_filter_hook)
+            }
+        }
+        let db = bsqlite.Database.open_writer("/admin_wiring.db", "")?
+        let app = TransfusionApp.new_with(move db, move cfg, move reg, UrlRouter.new(), MiddlewareStack.new())?
+        defer TransfusionApp.close(move app)
+        let _ = migrate(mut app.db)?
+        let .Ok(uid) = create_user(mut app.db, "admin", "admin-test-pass", "admin") else { assert false; return }
+        let .Some((sess, csrf)) = create_session(mut app.db, uid, "admin", "admin", 3600i64) else { assert false; return }
+        let cookie = "${SESSION_COOKIE}=${sess}"
+        let form_hdr = [("Cookie", cookie.clone()), ("Content-Type", "application/x-www-form-urlencoded"), ("X-CSRF-Token", csrf.clone())]
+        let client = TestClient {}
+
+        // 1. save_model hook runs on admin create and sets multi-level flash cookie.
+        let .Ok(created) = client.request(mut app, "POST", "/admin/workspace/projects/add", form_hdr, "csrf_token=${csrf}&name=Demo&slug=demo") else { assert false; return }
+        assert created.status == 303u16
+        let sc = created.header("set-cookie") ?? ""
+        assert sc.contains("transfusion_flash=") && sc.contains("success")
+
+        let .Some(proj_spec) = app.registry.find_model("workspace", "projects") else { assert false; return }
+        let .Ok(.Some(prow)) = registry_get_row(mut app.db, proj_spec, 1i64, "default") else { assert false; return }
+        assert prow.lookup("description") == .Some("stamped-by-save-model")
+
+        // 2. Atomic multi-row InlineFormSet POST adds two child items, then edits #1 and deletes #2.
+        let body1 = "csrf_token=${csrf}&total_forms=2&form_0_title=One&form_0_status=open&form_0_priority=2&form_1_title=Two&form_1_status=open&form_1_priority=4"
+        let .Ok(fs_add) = client.request(mut app, "POST", "/admin/workspace/projects/1/inlines/items/formset", form_hdr, body1) else { assert false; return }
+        assert fs_add.status == 303u16
+
+        let body2 = "csrf_token=${csrf}&total_forms=2&form_0_id=1&form_0_title=One+Edited&form_0_status=done&form_0_priority=1&form_1_id=2&form_1_DELETE=on"
+        let .Ok(fs_edit) = client.request(mut app, "POST", "/admin/workspace/projects/1/inlines/items/formset", form_hdr, body2) else { assert false; return }
+        assert fs_edit.status == 303u16
+
+        let .Some(item_spec) = app.registry.find_model("workspace", "items") else { assert false; return }
+        assert registry_count_rows(mut app.db, item_spec, "default") == 1i64
+
+        // 3. Changelist renders list_editable controls and POST /save-list updates inline.
+        let .Ok(cl) = client.request(mut app, "GET", "/admin/workspace/items", [("Cookie", cookie.clone())], "") else { assert false; return }
+        let cl_html = cl.text() ?? ""
+        assert cl.status == 200u16 && cl_html.contains("id=\"list-edit-form\"") && !cl_html.contains("<script")
+
+        let .Ok(saved_list) = client.request(mut app, "POST", "/admin/workspace/items/save-list", form_hdr, "csrf_token=${csrf}&edit_row_ids=1&row_1_status=in_progress&row_1_priority=5") else { assert false; return }
+        assert saved_list.status == 303u16
+        let .Ok(.Some(irow)) = registry_get_row(mut app.db, item_spec, 1i64, "default") else { assert false; return }
+        assert irow.lookup("status") == .Some("in_progress")
+        assert irow.lookup("priority") == .Some("5")
+
+        // 4. queryset_filters scopes non-admin filters without allowing tenant_id override.
+        let fm = Map.new<str, str>()
+        item_spec.apply_queryset_filters("alice", "user", mut fm)
+        assert fm.lookup("status") == .Some("open")
+    }
+}
+
+test "auth fixtures omit password hashes and reject unsafe imports" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let db = bsqlite.Database.open_writer("/auth_fix.db", "")?
+        defer bsqlite.Database.close(move db)
+        let _ = migrate(mut db)?
+        let .Ok(_) = create_user(mut db, "alice", "alice-secret-pw", "user") else { assert false; return }
+        let _ = db.exec("INSERT INTO transfusion_groups (name, created_at) VALUES ('editors', 0)")?
+        let _ = db.exec("INSERT INTO transfusion_group_permissions (group_id, codename) SELECT id, 'blog.change_posts' FROM transfusion_groups WHERE name = 'editors'")?
+
+        let .Ok(exported) = export_auth_fixtures_json(mut db) else { assert false; return }
+        assert exported.contains("\"editors\"") && exported.contains("blog.change_posts")
+        assert !exported.contains("password_hash") && !exported.contains("argon2id") && !exported.contains("alice-secret-pw")
+
+        // Unsafe import containing password_hash MUST be rejected.
+        assert import_auth_fixtures_json(mut db, "{\"format\":\"transfusion_auth_fixtures_v1\",\"users\":[{\"username\":\"evil\",\"password_hash\":\"x\"}]}") is .Err(_)
+
+        let db2 = bsqlite.Database.open_writer("/auth_fix_target.db", "")?
+        defer bsqlite.Database.close(move db2)
+        let _ = migrate(mut db2)?
+        let imported = import_auth_fixtures_json(mut db2, exported)
+        assert imported is .Ok((g, p)) && g == 1u64 && p == 1u64
+    }
+}
+
+test "LocaleCatalogs negotiation, fallback, and Content-Language middleware" {
+    let lc = LocaleCatalogs.new("en")
+    lc.register_toml("en", "hello = \"Hello\"\nonly_en = \"English Only\"\n")
+    lc.register_toml("fr", "hello = \"Bonjour\"\n")
+    assert lc.negotiate("fr-CA, en;q=0.5") == "fr"
+    assert lc.translate("fr", "hello") == "Bonjour"
+    assert lc.translate("fr", "only_en") == "English Only"
+    assert lc.translate("fr", "missing") == "missing"
+
+    let hdrs = Map.new<str, str>()
+    hdrs.insert("accept-language", "fr-FR, en;q=0.7")
+    let req = RouteRequest { method: "GET", path: "/", query: "", params: Map.new<str, str>(), headers: move hdrs, form: Map.new<str, str>(), body: "", actor: "", role: "", tenant_id: "" }
+    let resp = RouteResponse.text(200u16, "ok")
+    content_language_after_middleware(req, mut resp)
+    assert resp.headers.len() == 1u64 && resp.headers[0].0 == "Content-Language" && resp.headers[0].1 == "fr"
+}

@@ -1,0 +1,1136 @@
+/// RFC 5321 SMTP client over Blood's `std.sys.Net`, `std.sys.Dns`, `std.sys.Poll`, and optional
+/// TLS 1.3 (`tls.io`) for SMTPS (implicit TLS) and STARTTLS (RFC 3207).
+/// Reuses `EmailMessage`, `SmtpConfig`, `format_email_rfc5322`, and `is_safe_email_header`
+/// from `src/mail.blood`.
+///
+/// Note on TLS 1.3: Blood's `pkg/tls` is early pre-alpha, unaudited, and supports TLS 1.3 only
+/// (no TLS 1.2 fallback, no unverified/CA-only mode; server identity and chain are always verified
+/// against `tls.TrustStore`). For relays requiring TLS 1.2, terminate TLS via a local smarthost
+/// (e.g. Postfix/msmtp/stunnel) and connect with `SmtpTlsMode.Plain` on loopback.
+namespace transfusion
+
+pub const MAX_SMTP_REPLY_BYTES: u64 = 16384u64
+pub const MAX_SMTP_REPLY_LINES: u64 = 64u64
+pub const DEFAULT_SMTP_TIMEOUT_MS: u64 = 10_000u64
+
+@derive(Copy, Eq, Show)
+pub enum SmtpTlsMode {
+    Plain
+    StartTls
+    ImplicitTls
+}
+
+pub struct SmtpClientOptions {
+    pub tls_mode: SmtpTlsMode = .Plain
+    pub timeout_ms: u64 = DEFAULT_SMTP_TIMEOUT_MS
+    pub username: str = ""
+    pub password: str = ""
+    /// Must be explicitly set true to permit `AUTH PLAIN` over unencrypted `SmtpTlsMode.Plain`.
+    pub allow_insecure_auth_on_plain: bool = false
+}
+
+impl std.Show for SmtpClientOptions {
+    fn show(x: Self, mut s: str) {
+        s.push("SmtpClientOptions { tls_mode: ")
+        std.Show.show(x.tls_mode, mut s)
+        s.push(", timeout_ms: ")
+        s.push_u64(x.timeout_ms)
+        s.push(", username: \"")
+        s.push(x.username)
+        s.push("\", password: \"<REDACTED>\", allow_insecure_auth_on_plain: ")
+        s.push(if x.allow_insecure_auth_on_plain { "true" } else { "false" })
+        s.push(" }")
+    }
+}
+
+@derive(Eq, Show)
+pub struct SmtpReply {
+    pub code: u16
+    pub message: str
+    pub lines: Vec<str>
+}
+
+@derive(Eq, Show)
+pub enum SmtpError {
+    InvalidConfig(str)
+    InvalidMessage(str)
+    InvalidAddress(str)
+    Dns(str)
+    Io(str)
+    Timeout(str)
+    Protocol(str)
+    Tls(str)
+    Auth(str)
+    Rejected { stage: str, code: u16, message: str }
+}
+
+pub fn format_smtp_error(err: SmtpError) -> str {
+    match err {
+        .InvalidConfig(m) => "invalid SMTP config: ${m}",
+        .InvalidMessage(m) => "invalid email message: ${m}",
+        .InvalidAddress(m) => "invalid SMTP address: ${m}",
+        .Dns(m) => "SMTP DNS error: ${m}",
+        .Io(m) => "SMTP I/O error: ${m}",
+        .Timeout(m) => "SMTP timeout: ${m}",
+        .Protocol(m) => "SMTP protocol error: ${m}",
+        .Tls(m) => "SMTP TLS error: ${m}",
+        .Auth(m) => "SMTP auth error: ${m}",
+        .Rejected { stage, code, message } => "SMTP rejected at ${stage} (${code}): ${message}",
+    }
+}
+
+fn is_safe_smtp_host_or_domain(raw: str) -> bool {
+    if has_ctl_chars(raw) || raw.contains("\r") || raw.contains("\n") { return false }
+    let s = raw.trim()
+    if s.is_empty() || s.len() > 253u64 { return false }
+    let b: [u8] = s
+    for i: u64 in 0..b.len() {
+        let c = b[i]
+        let ok = (c >= 'a' && c <= 'z')
+            || (c >= 'A' && c <= 'Z')
+            || (c >= '0' && c <= '9')
+            || c == '.' || c == '-' || c == ':'
+        if !ok { return false }
+    }
+    true
+}
+
+/// Validates SMTP connection config and options, failing closed on CRLF/CTL injection,
+/// port 0, half-configured credentials, or cleartext AUTH without explicit opt-in.
+pub fn validate_smtp_config(cfg: SmtpConfig, opts: SmtpClientOptions) -> Result<(), SmtpError> {
+    if !is_safe_smtp_host_or_domain(cfg.host) {
+        return .Err(.InvalidConfig("invalid or unsafe SMTP host"))
+    }
+    if cfg.port == 0u16 {
+        return .Err(.InvalidConfig("SMTP port must be non-zero"))
+    }
+    if !is_safe_smtp_host_or_domain(cfg.helo_domain) {
+        return .Err(.InvalidConfig("invalid or unsafe HELO domain"))
+    }
+    let has_user = !opts.username.is_empty()
+    let has_pass = !opts.password.is_empty()
+    if has_user != has_pass {
+        return .Err(.InvalidConfig("both username and password must be provided for SMTP AUTH"))
+    }
+    if has_user {
+        if has_ctl_chars(opts.username) || opts.username.contains("\r") || opts.username.contains("\n") {
+            return .Err(.InvalidConfig("SMTP username contains control characters"))
+        }
+        if has_ctl_chars(opts.password) || opts.password.contains("\r") || opts.password.contains("\n") {
+            return .Err(.InvalidConfig("SMTP password contains control characters"))
+        }
+        if (opts.tls_mode is .Plain) && !opts.allow_insecure_auth_on_plain {
+            return .Err(.InvalidConfig("refusing SMTP AUTH over unencrypted Plain transport without allow_insecure_auth_on_plain"))
+        }
+    }
+    if opts.timeout_ms > 300_000u64 {
+        return .Err(.InvalidConfig("SMTP timeout_ms exceeds 300000ms"))
+    }
+    .Ok(())
+}
+
+fn validate_smtp_envelope_addr(raw: str) -> Result<str, SmtpError> {
+    if !is_safe_email_header(raw) {
+        return .Err(.InvalidAddress("email address contains control or newline characters"))
+    }
+    let addr = raw.trim()
+    if addr.is_empty() || addr.len() > 254u64 {
+        return .Err(.InvalidAddress("empty or oversized email address"))
+    }
+    if addr.contains("<")
+        || addr.contains(">")
+        || addr.contains(" ")
+        || addr.contains("\t")
+    {
+        return .Err(.InvalidAddress("email address contains forbidden characters"))
+    }
+    if !transfusion_schema.is_valid_email(addr) {
+        return .Err(.InvalidAddress("malformed email address"))
+    }
+    .Ok(move addr)
+}
+
+pub fn format_smtp_ehlo(helo_domain: str) -> Result<str, SmtpError> {
+    if !is_safe_smtp_host_or_domain(helo_domain) {
+        return .Err(.InvalidConfig("invalid HELO domain"))
+    }
+    let d = helo_domain.trim()
+    // RFC 5321 §4.1.3 wraps IPv6 address literals in brackets inside EHLO.
+    if d.contains(":") {
+        .Ok("EHLO [${d}]\r\n")
+    } else {
+        .Ok("EHLO ${d}\r\n")
+    }
+}
+
+pub fn format_smtp_mail_from(addr: str) -> Result<str, SmtpError> {
+    let clean = validate_smtp_envelope_addr(addr)?
+    .Ok("MAIL FROM:<${clean}>\r\n")
+}
+
+pub fn format_smtp_rcpt_to(addr: str) -> Result<str, SmtpError> {
+    let clean = validate_smtp_envelope_addr(addr)?
+    .Ok("RCPT TO:<${clean}>\r\n")
+}
+
+/// Formats an RFC 4616 `AUTH PLAIN` command (`base64("\0" + user + "\0" + pass)`),
+/// wiping the plaintext credential buffer before returning.
+pub fn format_smtp_auth_plain(username: str, password: str) -> Result<str, SmtpError> {
+    if username.is_empty() || password.is_empty() {
+        return .Err(.InvalidConfig("SMTP AUTH PLAIN requires non-empty username and password"))
+    }
+    if has_ctl_chars(username) || has_ctl_chars(password) {
+        return .Err(.InvalidConfig("SMTP credentials contain control or NUL characters"))
+    }
+    let ub: [u8] = username
+    let pb: [u8] = password
+    let buf = Vec.with_capacity<u8>(2u64 + ub.len() + pb.len())
+    buf.push(0u8)
+    for i: u64 in 0..ub.len() { buf.push(ub[i]) }
+    buf.push(0u8)
+    for i: u64 in 0..pb.len() { buf.push(pb[i]) }
+    let encoded = std.enc.base64_str(buf.view_of(), std.enc.Base64.Standard)
+    std.crypto.Wipe.wipe_in_place(mut buf)
+    .Ok("AUTH PLAIN ${encoded}\r\n")
+}
+
+/// Appends the RFC 5321 §4.1.1.4 DATA terminator without inserting an extra blank line
+/// when `rfc5322` (produced by `format_email_rfc5322`) already ends with `\r\n`.
+pub fn build_smtp_data_payload(rfc5322: str) -> str {
+    if rfc5322.ends_with("\r\n") {
+        "${rfc5322}.\r\n"
+    } else {
+        "${rfc5322}\r\n.\r\n"
+    }
+}
+
+/// Incrementally parses one RFC 5321 §4.2 single-line or multi-line reply from `raw`.
+/// Returns `Ok(None)` when incomplete, `Ok(Some((reply, consumed_bytes)))` when complete,
+/// or `Err(Protocol)` on bare LF/CR, non-digit codes, mismatched continuation codes,
+/// or reply size/line caps exceeded.
+pub fn parse_smtp_reply(raw: str) -> Result<Option<(SmtpReply, u64)>, SmtpError> {
+    let bs: [u8] = raw
+    let total = bs.len()
+    if total > MAX_SMTP_REPLY_BYTES {
+        return .Err(.Protocol("SMTP reply exceeds ${MAX_SMTP_REPLY_BYTES} bytes"))
+    }
+    let pos: u64 = 0u64
+    let expected_code: u16 = 0u16
+    let have_code = false
+    let lines = Vec.new<str>()
+    let msg_buf = std.bytes.Bytes.new()
+
+    while pos < total {
+        let cr_pos = total
+        let i = pos
+        while i < total {
+            let c = bs[i]
+            if c == '\n' {
+                return .Err(.Protocol("bare LF in SMTP reply"))
+            }
+            if c == '\r' {
+                cr_pos = i
+                break
+            }
+            i += 1u64
+        }
+        if cr_pos == total {
+            return .Ok(.None)
+        }
+        if cr_pos + 1u64 >= total {
+            return .Ok(.None)
+        }
+        if bs[cr_pos + 1u64] != '\n' {
+            return .Err(.Protocol("bare CR in SMTP reply"))
+        }
+        if lines.len() >= MAX_SMTP_REPLY_LINES {
+            return .Err(.Protocol("SMTP reply exceeds ${MAX_SMTP_REPLY_LINES} lines"))
+        }
+        let line_len = cr_pos - pos
+        if line_len < 3u64 {
+            return .Err(.Protocol("SMTP reply line shorter than 3-digit code"))
+        }
+        let d0 = bs[pos]
+        let d1 = bs[pos + 1u64]
+        let d2 = bs[pos + 2u64]
+        if d0 < '0' || d0 > '9' || d1 < '0' || d1 > '9' || d2 < '0' || d2 > '9' {
+            return .Err(.Protocol("non-digit SMTP reply code"))
+        }
+        let code: u16 = (d0 - '0').to_u16() * 100u16 + (d1 - '0').to_u16() * 10u16 + (d2 - '0').to_u16()
+        if have_code && code != expected_code {
+            return .Err(.Protocol("mismatched SMTP reply code across multiline response"))
+        }
+        expected_code = code
+        have_code = true
+
+        let cont = false
+        let text_start = pos + 3u64
+        if line_len > 3u64 {
+            let sep = bs[pos + 3u64]
+            if sep == '-' {
+                cont = true
+                text_start = pos + 4u64
+            } else if sep == ' ' {
+                cont = false
+                text_start = pos + 4u64
+            } else {
+                return .Err(.Protocol("invalid SMTP reply separator byte"))
+            }
+        }
+        let text = if text_start <= cr_pos {
+            raw[text_start..cr_pos].clone()
+        } else {
+            ""
+        }
+        if !lines.is_empty() {
+            msg_buf.push_byte('\n')
+        }
+        msg_buf.push_str(text)
+        lines.push(move text)
+        pos = cr_pos + 2u64
+        if !cont {
+            let reply = SmtpReply {
+                code: expected_code,
+                message: msg_buf.to_str() ?? "",
+                lines: move lines,
+            }
+            return .Ok(.Some((move reply, pos)))
+        }
+    }
+    .Ok(.None)
+}
+
+/// Checks whether an `EHLO` reply advertises capability token `cap` (case-insensitive)
+/// on any line after the initial domain greeting line.
+pub fn reply_has_ehlo_cap(reply: SmtpReply, cap: str) -> bool {
+    let want = std.text.ascii_lower_str(cap.trim())
+    if want.is_empty() { return false }
+    for i: u64 in 1..reply.lines.len() {
+        let line = reply.lines[i].trim()
+        if line.is_empty() { continue }
+        let sp = line.find(" ") catch { _ => line.len() }
+        let tok = std.text.ascii_lower_str(line[0u64..sp].clone())
+        if tok == want { return true }
+    }
+    false
+}
+
+/// Checks whether an `EHLO` reply advertises `AUTH` with the `PLAIN` mechanism.
+pub fn reply_supports_auth_plain(reply: SmtpReply) -> bool {
+    for i: u64 in 1..reply.lines.len() {
+        let parts = reply.lines[i].trim().split(" ")
+        if parts.len() < 2u64 { continue }
+        if std.text.ascii_lower_str(parts[0].trim()) != "auth" { continue }
+        for j: u64 in 1..parts.len() {
+            if std.text.ascii_lower_str(parts[j].trim()) == "plain" {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn expect_smtp_code(stage: str, reply: SmtpReply, want: u16) -> Result<(), SmtpError> {
+    if reply.code == want {
+        .Ok(())
+    } else {
+        .Err(.Rejected { stage: stage.clone(), code: reply.code, message: reply.message.clone() })
+    }
+}
+
+pub fn expect_smtp_2xx(stage: str, reply: SmtpReply) -> Result<(), SmtpError> {
+    if reply.code >= 200u16 && reply.code < 300u16 {
+        .Ok(())
+    } else {
+        .Err(.Rejected { stage: stage.clone(), code: reply.code, message: reply.message.clone() })
+    }
+}
+
+/// RFC 5321 allows both 250 (OK) and 251 (User not local; will forward) for `RCPT TO`.
+pub fn expect_smtp_rcpt_ok(reply: SmtpReply) -> Result<(), SmtpError> {
+    if reply.code == 250u16 || reply.code == 251u16 {
+        .Ok(())
+    } else {
+        .Err(.Rejected { stage: "RCPT TO", code: reply.code, message: reply.message.clone() })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Non-blocking TCP / TLS 1.3 transport with shared monotonic deadline
+// ---------------------------------------------------------------------------
+
+const SMTP_LINUX_EINTR: i32 = 4i32
+const SMTP_POLL_SLICE_NS: u64 = 100_000_000u64
+
+fn smtp_is_eintr(err: std.sys.IoError) -> bool {
+    match err.kind {
+        .Other { code } => code == SMTP_LINUX_EINTR,
+        _ => false,
+    }
+}
+
+fn smtp_is_would_block(err: std.sys.IoError) -> bool {
+    (err.kind is .WouldBlock) || smtp_is_eintr(err)
+}
+
+fn smtp_compute_deadline_ns(timeout_ms: u64) -> u64 needs { std.sys.Clock } {
+    if timeout_ms == 0u64 {
+        std.u64.MAX
+    } else {
+        std.u64.saturating_add(std.sys.Clock.now(), std.u64.saturating_mul(timeout_ms, 1_000_000u64))
+    }
+}
+
+fn smtp_remaining_ms(deadline_ns: u64) -> Option<u64> needs { std.sys.Clock } {
+    if deadline_ns == std.u64.MAX { return .Some(0u64) }
+    let now = std.sys.Clock.now()
+    if now >= deadline_ns { return .None }
+    let rem_ns = deadline_ns - now
+    .Some((rem_ns - 1u64) / 1_000_000u64 + 1u64)
+}
+
+fn smtp_timespec_from_ms(ms: u64) -> std.os.Timespec {
+    std.os.Timespec {
+        sec: (ms / 1000u64).to_i64(),
+        nsec: ((ms % 1000u64) * 1_000_000u64).to_i64(),
+    }
+}
+
+fn smtp_parse_ip_opt(host: str) -> Option<std.sys.IpAddr> {
+    try { .Some(std.sys.IpAddr.parse(host)?) } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+fn smtp_dial_ip(ip: std.sys.IpAddr, port: u16, deadline_ns: u64) -> Result<std.os.Fd, SmtpError> needs { std.sys.Net, std.sys.Clock } {
+    let ts_opt: Option<std.os.Timespec> = match smtp_remaining_ms(deadline_ns) {
+        .None => return .Err(.Timeout("connect deadline expired")),
+        .Some(0u64) => .None,
+        .Some(ms) => .Some(smtp_timespec_from_ms(ms)),
+    }
+    match (try std.sys.Net.connect(std.sys.SocketAddr.from_ip(ip, port), ts_opt)) {
+        .Ok(fd) => .Ok(move fd),
+        .Err(err) => .Err(.Io(std.text.show(err))),
+    }
+}
+
+fn smtp_dial_tcp(host: str, port: u16, deadline_ns: u64) -> Result<std.os.Fd, SmtpError> needs { std.sys.Net, std.sys.Dns, std.sys.Clock } {
+    if smtp_parse_ip_opt(host) is .Some(ip) {
+        return smtp_dial_ip(ip, port, deadline_ns)
+    }
+    if host.contains(":") {
+        return .Err(.InvalidConfig("invalid or bracketed IPv6 host literal"))
+    }
+    let addrs = std.sys.Dns.resolve(host) catch {
+        err => return .Err(.Dns(std.text.show(err))),
+    }
+    if addrs.is_empty() {
+        return .Err(.Dns("DNS lookup returned no addresses"))
+    }
+    // Try IPv4 before IPv6 so a blackholed IPv6 route does not consume the whole connect deadline.
+    let first_err: Option<SmtpError> = .None
+    for want_v6 in [false, true] {
+        for i: u64 in 0..addrs.len() {
+            if smtp_parse_ip_opt(addrs[i]) is .Some(ip) && (ip is .V6(_)) == want_v6 {
+                match smtp_dial_ip(ip, port, deadline_ns) {
+                    .Ok(fd) => return .Ok(move fd),
+                    .Err(e) => if first_err is .None { first_err = .Some(move e) },
+                }
+            }
+        }
+    }
+    match move first_err {
+        .Some(e) => .Err(move e),
+        .None => .Err(.Dns("DNS lookup yielded no connectable IP addresses")),
+    }
+}
+
+linear enum SmtpConnInner {
+    Plain { fd: std.os.Fd }
+    Tls { stream: tls.io.Stream }
+    Closed
+}
+
+linear struct SmtpConn {
+    inner: SmtpConnInner
+    poll: std.sys.Poller
+    events: Vec<std.sys.PollEvent>
+    rx: std.bytes.Bytes
+    deadline_ns: u64
+    broken: bool
+}
+
+fn smtp_poll_wait(
+    fd: std.os.BorrowedFd,
+    mut poll: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+    want: std.sys.Interest,
+    deadline_ns: u64,
+) -> Result<(), SmtpError> needs { std.sys.Poll, std.sys.Clock } {
+    if (try std.sys.Poll.modify_fd(mut poll, fd, std.sys.Token { raw: 1u64 }, want)) is .Err(e) {
+        return .Err(.Io(std.text.show(e)))
+    }
+    loop {
+        let now = std.sys.Clock.now()
+        if deadline_ns != std.u64.MAX && now >= deadline_ns {
+            return .Err(.Timeout("SMTP I/O deadline expired"))
+        }
+        let wait_ns = if deadline_ns == std.u64.MAX {
+            SMTP_POLL_SLICE_NS
+        } else {
+            let rem = deadline_ns - now
+            if rem > SMTP_POLL_SLICE_NS { SMTP_POLL_SLICE_NS } else { rem }
+        }
+        events.clear()
+        match (try std.sys.Poll.wait(mut poll, mut events, .Some(wait_ns))) {
+            .Ok(n) => if n > 0u64 { return .Ok(()) },
+            .Err(e) => if smtp_is_eintr(e) { continue } else { return .Err(.Io(std.text.show(e))) },
+        }
+    }
+}
+
+fn smtp_open_poller(fd: std.os.BorrowedFd) -> Result<std.sys.Poller, SmtpError> needs { std.sys.Poll } {
+    let poll = std.sys.Poll.open() catch {
+        e => return .Err(.Io(std.text.show(e))),
+    }
+    if (try std.sys.Poll.register_fd(mut poll, fd, std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))) is .Err(e) {
+        let _ = try std.sys.Poll.close(mut poll)
+        return .Err(.Io(std.text.show(e)))
+    }
+    .Ok(move poll)
+}
+
+fn smtp_close_conn(move conn: SmtpConn) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    let SmtpConn { inner, poll, events: _, rx: _, deadline_ns: _, broken } = move conn
+    match move inner {
+        .Plain { fd } => {
+            let _ = try std.sys.Poll.deregister_fd(mut poll, fd.borrow())
+            let _ = try std.sys.Poll.close(mut poll)
+            std.sys.Net.close_quiet(move fd)
+        },
+        .Tls { stream } => {
+            let _ = try std.sys.Poll.deregister_fd(mut poll, stream.borrow_fd())
+            let _ = try std.sys.Poll.close(mut poll)
+            if broken {
+                stream.close()
+            } else {
+                let sd = stream.shutdown_write()
+                let _ = sd.close()
+            }
+        },
+        .Closed => {
+            let _ = try std.sys.Poll.close(mut poll)
+        },
+    }
+}
+
+fn smtp_tls_handshake(
+    move fd: std.os.Fd,
+    move poll: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+    host: str,
+    move roots: tls.TrustStore,
+    deadline_ns: u64,
+) -> Result<(tls.io.Stream, std.sys.Poller), SmtpError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    if roots.len() == 0u64 {
+        let _ = try std.sys.Poll.deregister_fd(mut poll, fd.borrow())
+        let _ = try std.sys.Poll.close(mut poll)
+        std.sys.Net.close_quiet(move fd)
+        return .Err(.Tls("TLS trust store is empty"))
+    }
+    let server_name = match (try tls.ServerName.parse(host.trim())) {
+        .Ok(sn) => move sn,
+        .Err(_) => {
+            let _ = try std.sys.Poll.deregister_fd(mut poll, fd.borrow())
+            let _ = try std.sys.Poll.close(mut poll)
+            std.sys.Net.close_quiet(move fd)
+            return .Err(.Tls("invalid TLS server name: ${host}"))
+        },
+    }
+    let seed_vec = match (try std.sys.Random.bytes(32u64)) {
+        .Ok(v) => move v,
+        .Err(_) => {
+            let _ = try std.sys.Poll.deregister_fd(mut poll, fd.borrow())
+            let _ = try std.sys.Poll.close(mut poll)
+            std.sys.Net.close_quiet(move fd)
+            return .Err(.Tls("failed to draw CSPRNG seed for TLS handshake"))
+        },
+    }
+    let seed: [u8; 32] = [0u8; 32]
+    for i: u64 in 0..32u64 { seed[i] = seed_vec[i] }
+    std.crypto.Wipe.wipe_in_place(mut seed_vec)
+    let _ = try std.sys.Poll.deregister_fd(mut poll, fd.borrow())
+    let tls_cfg = tls.ClientConfig { server_name: move server_name, roots: move roots }
+    let hs_res = try tls.io.Handshake.client_manual(move tls_cfg, move fd, seed, std.sys.Clock.wall())
+    std.mem.volatile_zero(mut seed)
+    let initial = match move hs_res {
+        .Ok(h) => move h,
+        .Err(err) => {
+            let _ = try std.sys.Poll.close(mut poll)
+            return .Err(.Tls(std.text.show(err)))
+        },
+    }
+    if (try std.sys.Poll.register_fd(mut poll, initial.borrow_fd(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))) is .Err(e) {
+        initial.close()
+        let _ = try std.sys.Poll.close(mut poll)
+        return .Err(.Io(std.text.show(e)))
+    }
+    loop (hs: tls.io.Handshake = initial) {
+        if deadline_ns != std.u64.MAX && std.sys.Clock.now() >= deadline_ns {
+            let _ = try std.sys.Poll.deregister_fd(mut poll, hs.borrow_fd())
+            hs.close()
+            let _ = try std.sys.Poll.close(mut poll)
+            return .Err(.Timeout("SMTP TLS handshake timed out"))
+        }
+        let step = match (try hs.advance()) {
+            .Ok(st) => move st,
+            .Err(err) => {
+                let _ = try std.sys.Poll.close(mut poll)
+                return .Err(.Tls(std.text.show(err)))
+            },
+        }
+        match move step {
+            tls.io.Drive.Open { stream } => {
+                return .Ok((move stream, move poll))
+            },
+            tls.io.Drive.Waiting { hs: next } => {
+                let want = if next.wants_write() { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
+                if smtp_poll_wait(next.borrow_fd(), mut poll, mut events, want, deadline_ns) is .Err(e) {
+                    let _ = try std.sys.Poll.deregister_fd(mut poll, next.borrow_fd())
+                    next.close()
+                    let _ = try std.sys.Poll.close(mut poll)
+                    return .Err(move e)
+                }
+                continue(next)
+            },
+        }
+    }
+}
+
+fn smtp_send_all(mut conn: SmtpConn, data: [u8]) -> Result<(), SmtpError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    if conn.broken { return .Err(.Io("SMTP connection is closed")) }
+    let off: u64 = 0u64
+    let tx_buf = std.bytes.Bytes.from_vec(std.slice.to_vec(data))
+    let taken = std.mem.replace<SmtpConnInner>(mut conn.inner, .Closed)
+    match move taken {
+        .Plain { fd } => {
+            let res: Result<(), SmtpError> = .Ok(())
+            while off < tx_buf.len() {
+                match (try std.sys.Net.send_from(fd, tx_buf, off)) {
+                    .Ok(0u64) => {
+                        conn.broken = true
+                        res = .Err(.Io("peer closed SMTP socket during send"))
+                        break
+                    },
+                    .Ok(n) => off += n,
+                    .Err(e) => {
+                        if smtp_is_would_block(e) {
+                            if smtp_poll_wait(fd.borrow(), mut conn.poll, mut conn.events, std.sys.Interest.of(.Writable), conn.deadline_ns) is .Err(pe) {
+                                conn.broken = true
+                                res = .Err(move pe)
+                                break
+                            }
+                        } else {
+                            conn.broken = true
+                            res = .Err(.Io(std.text.show(e)))
+                            break
+                        }
+                    },
+                }
+            }
+            let prev = std.mem.replace<SmtpConnInner>(mut conn.inner, .Plain { fd: move fd })
+            match move prev {
+                .Closed => {},
+                .Plain { fd: old_fd } => std.sys.Net.close_quiet(move old_fd),
+                .Tls { stream: old_s } => old_s.close(),
+            }
+            res
+        },
+        .Tls { stream } => {
+            let cur: tls.io.Stream = move stream
+            let res: Result<(), SmtpError> = .Ok(())
+            while off < data.len() {
+                let slice: [u8] = data[off..data.len()]
+                let (next_s, flow): (tls.io.Stream, tls.io.Flow) = smtp_tls_write_step(move cur, slice)
+                cur = next_s
+                match move flow {
+                    tls.io.Flow.Moved { n } => {
+                        if n == 0u64 {
+                            if smtp_poll_wait(cur.borrow_fd(), mut conn.poll, mut conn.events, std.sys.Interest.of(.Writable), conn.deadline_ns) is .Err(pe) {
+                                conn.broken = true
+                                res = .Err(move pe)
+                                break
+                            }
+                        } else {
+                            off += n
+                        }
+                    },
+                    tls.io.Flow.Blocked => {
+                        if smtp_poll_wait(cur.borrow_fd(), mut conn.poll, mut conn.events, std.sys.Interest.of(.Writable), conn.deadline_ns) is .Err(pe) {
+                            conn.broken = true
+                            res = .Err(move pe)
+                            break
+                        }
+                    },
+                    tls.io.Flow.Ended => {
+                        conn.broken = true
+                        res = .Err(.Io("peer closed TLS stream during send"))
+                        break
+                    },
+                    tls.io.Flow.Failed { error } => {
+                        conn.broken = true
+                        res = .Err(.Tls(std.text.show(error)))
+                        break
+                    },
+                }
+            }
+            if res is .Ok(_) {
+                while cur.wants_write() {
+                    match cur.flush() {
+                        tls.io.Flush.Done => break,
+                        tls.io.Flush.Pending => {
+                            if smtp_poll_wait(cur.borrow_fd(), mut conn.poll, mut conn.events, std.sys.Interest.of(.Writable), conn.deadline_ns) is .Err(pe) {
+                                conn.broken = true
+                                res = .Err(move pe)
+                                break
+                            }
+                        },
+                        tls.io.Flush.Failed { error } => {
+                            conn.broken = true
+                            res = .Err(.Tls(std.text.show(error)))
+                            break
+                        },
+                    }
+                }
+            }
+            let prev = std.mem.replace<SmtpConnInner>(mut conn.inner, .Tls { stream: move cur })
+            match move prev {
+                .Closed => {},
+                .Plain { fd } => std.sys.Net.close_quiet(move fd),
+                .Tls { stream: old_s } => old_s.close(),
+            }
+            res
+        },
+        .Closed => {
+            conn.broken = true
+            .Err(.Io("SMTP connection is closed"))
+        },
+    }
+}
+
+fn smtp_tls_write_step(move s: tls.io.Stream, chunk: [u8]) -> (tls.io.Stream, tls.io.Flow) needs { std.sys.Net, tls.Tls } {
+    s.write(chunk)
+}
+
+fn smtp_tls_read_step(move s: tls.io.Stream, mut rx: std.bytes.Bytes) -> (tls.io.Stream, tls.io.Flow) needs { std.sys.Net, tls.Tls } {
+    s.read(mut rx)
+}
+
+fn smtp_read_reply(mut conn: SmtpConn) -> Result<SmtpReply, SmtpError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    if conn.broken { return .Err(.Io("SMTP connection is closed")) }
+    loop {
+        let cur_str = conn.rx.to_str() ?? ""
+        match parse_smtp_reply(cur_str) {
+            .Ok(.Some((reply, consumed))) => {
+                let rem = conn.rx.len() - consumed
+                if rem > 0u64 {
+                    conn.rx.copy_within(0u64, consumed, rem)
+                }
+                conn.rx.truncate(rem)
+                return .Ok(move reply)
+            },
+            .Ok(.None) => {},
+            .Err(e) => {
+                conn.broken = true
+                return .Err(move e)
+            },
+        }
+        if conn.rx.len() >= MAX_SMTP_REPLY_BYTES {
+            conn.broken = true
+            return .Err(.Protocol("SMTP reply exceeds ${MAX_SMTP_REPLY_BYTES} bytes"))
+        }
+        let want = MAX_SMTP_REPLY_BYTES - conn.rx.len()
+        let chunk = if want > 4096u64 { 4096u64 } else { want }
+        let taken = std.mem.replace<SmtpConnInner>(mut conn.inner, .Closed)
+        match move taken {
+            .Plain { fd } => {
+                let err_opt: Option<SmtpError> = match (try std.sys.Net.recv_upto(fd, mut conn.rx, chunk)) {
+                    .Ok(0u64) => .Some(.Io("unexpected EOF from SMTP server")),
+                    .Ok(_) => .None,
+                    .Err(e) => {
+                        if smtp_is_would_block(e) {
+                            match smtp_poll_wait(fd.borrow(), mut conn.poll, mut conn.events, std.sys.Interest.of(.Readable), conn.deadline_ns) {
+                                .Ok(_) => .None,
+                                .Err(pe) => .Some(move pe),
+                            }
+                        } else {
+                            .Some(.Io(std.text.show(e)))
+                        }
+                    },
+                }
+                let prev = std.mem.replace<SmtpConnInner>(mut conn.inner, .Plain { fd: move fd })
+                match move prev {
+                    .Closed => {},
+                    .Plain { fd: old_fd } => std.sys.Net.close_quiet(move old_fd),
+                    .Tls { stream: old_s } => old_s.close(),
+                }
+                if err_opt is .Some(e) {
+                    conn.broken = true
+                    return .Err(move e)
+                }
+            },
+            .Tls { stream } => {
+                let cur: tls.io.Stream = move stream
+                let (next_s, flow): (tls.io.Stream, tls.io.Flow) = smtp_tls_read_step(move cur, mut conn.rx)
+                cur = next_s
+                let err_opt: Option<SmtpError> = match move flow {
+                    tls.io.Flow.Moved { .. } => .None,
+                    tls.io.Flow.Blocked => {
+                        let interest = if cur.wants_write() { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
+                        match smtp_poll_wait(cur.borrow_fd(), mut conn.poll, mut conn.events, interest, conn.deadline_ns) {
+                            .Ok(_) => .None,
+                            .Err(pe) => .Some(move pe),
+                        }
+                    },
+                    tls.io.Flow.Ended => .Some(.Io("unexpected TLS close_notify from SMTP server")),
+                    tls.io.Flow.Failed { error } => .Some(.Tls(std.text.show(error))),
+                }
+                let prev = std.mem.replace<SmtpConnInner>(mut conn.inner, .Tls { stream: move cur })
+                match move prev {
+                    .Closed => {},
+                    .Plain { fd: old_fd } => std.sys.Net.close_quiet(move old_fd),
+                    .Tls { stream: old_s } => old_s.close(),
+                }
+                if err_opt is .Some(e) {
+                    conn.broken = true
+                    return .Err(move e)
+                }
+            },
+            .Closed => {
+                conn.broken = true
+                return .Err(.Io("SMTP connection is closed"))
+            },
+        }
+    }
+}
+
+fn smtp_send_str_and_read(mut conn: SmtpConn, cmd: str) -> Result<SmtpReply, SmtpError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let cb: [u8] = cmd
+    smtp_send_all(mut conn, cb)?
+    smtp_read_reply(mut conn)
+}
+
+fn smtp_try_quit(mut conn: SmtpConn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    if conn.broken { return }
+    let qb: [u8] = "QUIT\r\n"
+    let _ = smtp_send_all(mut conn, qb)
+}
+
+fn smtp_upgrade_starttls(
+    move conn: SmtpConn,
+    host: str,
+    move roots: tls.TrustStore,
+) -> (Option<SmtpConn>, Result<(), SmtpError>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    let SmtpConn { inner, poll, events, rx, deadline_ns, broken: _ } = move conn
+    // RFC 3207 §4.2 / STARTTLS injection defense: reject any buffered pre-TLS trailing bytes.
+    if !rx.is_empty() {
+        let tmp = SmtpConn { inner: move inner, poll: move poll, events: move events, rx: move rx, deadline_ns: deadline_ns, broken: true }
+        smtp_close_conn(move tmp)
+        return (.None, .Err(.Protocol("unexpected trailing bytes buffered after 220 STARTTLS")))
+    }
+    match move inner {
+        .Plain { fd } => {
+            match smtp_tls_handshake(move fd, move poll, mut events, host, move roots, deadline_ns) {
+                .Ok((stream, next_poll)) => {
+                    let upgraded = SmtpConn {
+                        inner: .Tls { stream: move stream },
+                        poll: move next_poll,
+                        events: Vec.with_capacity<std.sys.PollEvent>(4u64),
+                        rx: std.bytes.Bytes.with_capacity(1024u64),
+                        deadline_ns: deadline_ns,
+                        broken: false,
+                    }
+                    (.Some(move upgraded), .Ok(()))
+                },
+                .Err(e) => (.None, .Err(move e)),
+            }
+        },
+        .Tls { stream } => {
+            let tmp = SmtpConn { inner: .Tls { stream: move stream }, poll: move poll, events: move events, rx: move rx, deadline_ns: deadline_ns, broken: true }
+            smtp_close_conn(move tmp)
+            (.None, .Err(.Protocol("STARTTLS requested on already encrypted connection")))
+        },
+        .Closed => {
+            let _ = try std.sys.Poll.close(mut poll)
+            (.None, .Err(.Io("SMTP connection is closed")))
+        },
+    }
+}
+
+fn smtp_run_session(
+    move conn: SmtpConn,
+    cfg: SmtpConfig,
+    msg: EmailMessage,
+    opts: SmtpClientOptions,
+    move starttls_roots: Option<tls.TrustStore>,
+) -> Result<(), SmtpError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    let ehlo_cmd = match format_smtp_ehlo(cfg.helo_domain) {
+        .Ok(c) => c,
+        .Err(e) => { smtp_close_conn(move conn); return .Err(move e) },
+    }
+    let mail_from_cmd = match format_smtp_mail_from(msg.from_addr) {
+        .Ok(c) => c,
+        .Err(e) => { smtp_close_conn(move conn); return .Err(move e) },
+    }
+    let rcpt_cmds = Vec.with_capacity<str>(msg.to_addrs.len())
+    for i: u64 in 0..msg.to_addrs.len() {
+        match format_smtp_rcpt_to(msg.to_addrs[i]) {
+            .Ok(c) => rcpt_cmds.push(move c),
+            .Err(e) => { smtp_close_conn(move conn); return .Err(move e) },
+        }
+    }
+    let rfc5322 = match format_email_rfc5322(msg) {
+        .Ok(body) => move body,
+        .Err(m) => { smtp_close_conn(move conn); return .Err(.InvalidMessage(move m)) },
+    }
+    let data_payload = build_smtp_data_payload(rfc5322)
+
+    let greeting = match smtp_read_reply(mut conn) {
+        .Ok(r) => move r,
+        .Err(e) => { smtp_close_conn(move conn); return .Err(move e) },
+    }
+    if expect_smtp_code("greeting", greeting, 220u16) is .Err(e) {
+        smtp_try_quit(mut conn)
+        smtp_close_conn(move conn)
+        return .Err(move e)
+    }
+
+    let ehlo = match smtp_send_str_and_read(mut conn, ehlo_cmd) {
+        .Ok(r) => move r,
+        .Err(e) => { smtp_close_conn(move conn); return .Err(move e) },
+    }
+    if expect_smtp_code("EHLO", ehlo, 250u16) is .Err(e) {
+        smtp_try_quit(mut conn)
+        smtp_close_conn(move conn)
+        return .Err(move e)
+    }
+
+    if opts.tls_mode is .StartTls {
+        if !reply_has_ehlo_cap(ehlo, "STARTTLS") {
+            smtp_try_quit(mut conn)
+            smtp_close_conn(move conn)
+            return .Err(.Tls("SMTP server did not advertise STARTTLS"))
+        }
+        let st_reply = match smtp_send_str_and_read(mut conn, "STARTTLS\r\n") {
+            .Ok(r) => move r,
+            .Err(e) => { smtp_close_conn(move conn); return .Err(move e) },
+        }
+        if expect_smtp_code("STARTTLS", st_reply, 220u16) is .Err(e) {
+            smtp_try_quit(mut conn)
+            smtp_close_conn(move conn)
+            return .Err(move e)
+        }
+        let .Some(roots) = move starttls_roots else {
+            smtp_close_conn(move conn)
+            return .Err(.Tls("missing TLS trust store for STARTTLS"))
+        }
+        let (maybe_conn, up_res) = smtp_upgrade_starttls(move conn, cfg.host, move roots)
+        match move maybe_conn {
+            .Some(next_conn) => { conn = move next_conn },
+            .None => return match up_res { .Err(e) => .Err(move e), .Ok(_) => .Err(.Tls("STARTTLS upgrade failed")) },
+        }
+        ehlo = match smtp_send_str_and_read(mut conn, ehlo_cmd) {
+            .Ok(r) => move r,
+            .Err(e) => { smtp_close_conn(move conn); return .Err(move e) },
+        }
+        if expect_smtp_code("EHLO(TLS)", ehlo, 250u16) is .Err(e) {
+            smtp_try_quit(mut conn)
+            smtp_close_conn(move conn)
+            return .Err(move e)
+        }
+    }
+
+    if !opts.username.is_empty() {
+        if !reply_supports_auth_plain(ehlo) {
+            smtp_try_quit(mut conn)
+            smtp_close_conn(move conn)
+            return .Err(.Auth("SMTP server did not advertise AUTH PLAIN"))
+        }
+        let auth_cmd = match format_smtp_auth_plain(opts.username, opts.password) {
+            .Ok(c) => move c,
+            .Err(e) => { smtp_try_quit(mut conn); smtp_close_conn(move conn); return .Err(move e) },
+        }
+        let auth_bytes: [u8] = auth_cmd
+        let send_res = smtp_send_all(mut conn, auth_bytes)
+        let auth_reply: Result<SmtpReply, SmtpError> = match send_res {
+            .Ok(_) => smtp_read_reply(mut conn),
+            .Err(e) => .Err(move e),
+        }
+        let ar = match move auth_reply {
+            .Ok(r) => move r,
+            .Err(e) => { smtp_close_conn(move conn); return .Err(move e) },
+        }
+        if expect_smtp_code("AUTH PLAIN", ar, 235u16) is .Err(e) {
+            smtp_try_quit(mut conn)
+            smtp_close_conn(move conn)
+            return .Err(move e)
+        }
+    }
+
+    let mf = match smtp_send_str_and_read(mut conn, mail_from_cmd) {
+        .Ok(r) => move r,
+        .Err(e) => { smtp_close_conn(move conn); return .Err(move e) },
+    }
+    if expect_smtp_2xx("MAIL FROM", mf) is .Err(e) {
+        smtp_try_quit(mut conn)
+        smtp_close_conn(move conn)
+        return .Err(move e)
+    }
+
+    for i: u64 in 0..rcpt_cmds.len() {
+        let rc = match smtp_send_str_and_read(mut conn, rcpt_cmds[i]) {
+            .Ok(r) => move r,
+            .Err(e) => { smtp_close_conn(move conn); return .Err(move e) },
+        }
+        if expect_smtp_rcpt_ok(rc) is .Err(e) {
+            smtp_try_quit(mut conn)
+            smtp_close_conn(move conn)
+            return .Err(move e)
+        }
+    }
+
+    let dr = match smtp_send_str_and_read(mut conn, "DATA\r\n") {
+        .Ok(r) => move r,
+        .Err(e) => { smtp_close_conn(move conn); return .Err(move e) },
+    }
+    if expect_smtp_code("DATA", dr, 354u16) is .Err(e) {
+        smtp_try_quit(mut conn)
+        smtp_close_conn(move conn)
+        return .Err(move e)
+    }
+
+    let done = match smtp_send_str_and_read(mut conn, data_payload) {
+        .Ok(r) => move r,
+        .Err(e) => { smtp_close_conn(move conn); return .Err(move e) },
+    }
+    if expect_smtp_2xx("DATA-END", done) is .Err(e) {
+        smtp_try_quit(mut conn)
+        smtp_close_conn(move conn)
+        return .Err(move e)
+    }
+
+    smtp_try_quit(mut conn)
+    let _ = smtp_read_reply(mut conn)
+    smtp_close_conn(move conn)
+    .Ok(())
+}
+
+/// Sends an email over plaintext TCP SMTP (`SmtpTlsMode.Plain` only; fails closed if TLS is requested).
+pub fn send_smtp_email_plain(
+    cfg: SmtpConfig,
+    msg: EmailMessage,
+    opts: SmtpClientOptions,
+) -> Result<(), SmtpError> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    if !(opts.tls_mode is .Plain) {
+        return .Err(.InvalidConfig("TLS mode requires send_smtp_email or send_smtp_email_with_roots"))
+    }
+    validate_smtp_config(cfg, opts)?
+    let deadline_ns = smtp_compute_deadline_ns(opts.timeout_ms)
+    let fd = smtp_dial_tcp(cfg.host.trim(), cfg.port, deadline_ns)?
+    if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        return .Err(.Io(std.text.show(e)))
+    }
+    let poll = match smtp_open_poller(fd.borrow()) {
+        .Ok(p) => move p,
+        .Err(e) => { std.sys.Net.close_quiet(move fd); return .Err(move e) },
+    }
+    let conn = SmtpConn {
+        inner: .Plain { fd: move fd },
+        poll: move poll,
+        events: Vec.with_capacity<std.sys.PollEvent>(4u64),
+        rx: std.bytes.Bytes.with_capacity(1024u64),
+        deadline_ns: deadline_ns,
+        broken: false,
+    }
+    provide { tls.Disabled } {
+        smtp_run_session(move conn, cfg, msg, opts, .None)
+    }
+}
+
+/// Sends an email over SMTP with an explicit `tls.TrustStore` (supports Plain, StartTls, ImplicitTls).
+pub fn send_smtp_email_with_roots(
+    cfg: SmtpConfig,
+    msg: EmailMessage,
+    opts: SmtpClientOptions,
+    move roots: tls.TrustStore,
+) -> Result<(), SmtpError> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    validate_smtp_config(cfg, opts)?
+    let deadline_ns = smtp_compute_deadline_ns(opts.timeout_ms)
+    let fd = smtp_dial_tcp(cfg.host.trim(), cfg.port, deadline_ns)?
+    if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        return .Err(.Io(std.text.show(e)))
+    }
+    let poll = match smtp_open_poller(fd.borrow()) {
+        .Ok(p) => move p,
+        .Err(e) => { std.sys.Net.close_quiet(move fd); return .Err(move e) },
+    }
+    match opts.tls_mode {
+        .ImplicitTls => {
+            let events = Vec.with_capacity<std.sys.PollEvent>(4u64)
+            match smtp_tls_handshake(move fd, move poll, mut events, cfg.host.trim(), move roots, deadline_ns) {
+                .Ok((stream, next_poll)) => {
+                    let conn = SmtpConn {
+                        inner: .Tls { stream: move stream },
+                        poll: move next_poll,
+                        events: Vec.with_capacity<std.sys.PollEvent>(4u64),
+                        rx: std.bytes.Bytes.with_capacity(1024u64),
+                        deadline_ns: deadline_ns,
+                        broken: false,
+                    }
+                    smtp_run_session(move conn, cfg, msg, opts, .None)
+                },
+                .Err(e) => .Err(move e),
+            }
+        },
+        .StartTls => {
+            let conn = SmtpConn {
+                inner: .Plain { fd: move fd },
+                poll: move poll,
+                events: Vec.with_capacity<std.sys.PollEvent>(4u64),
+                rx: std.bytes.Bytes.with_capacity(1024u64),
+                deadline_ns: deadline_ns,
+                broken: false,
+            }
+            smtp_run_session(move conn, cfg, msg, opts, .Some(move roots))
+        },
+        .Plain => {
+            let conn = SmtpConn {
+                inner: .Plain { fd: move fd },
+                poll: move poll,
+                events: Vec.with_capacity<std.sys.PollEvent>(4u64),
+                rx: std.bytes.Bytes.with_capacity(1024u64),
+                deadline_ns: deadline_ns,
+                broken: false,
+            }
+            smtp_run_session(move conn, cfg, msg, opts, .None)
+        },
+    }
+}
+
+/// Sends an email over SMTP loading system trust roots on demand when TLS is enabled.
+pub fn send_smtp_email(
+    cfg: SmtpConfig,
+    msg: EmailMessage,
+    opts: SmtpClientOptions,
+) -> Result<(), SmtpError> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
+    if opts.tls_mode is .Plain {
+        return send_smtp_email_plain(cfg, msg, opts)
+    }
+    let roots = match (try tls.TrustStore.system()) {
+        .Ok(r) => move r,
+        .Err(err) => return .Err(.Tls("failed to load system trust roots: ${std.text.show(err)}")),
+    }
+    send_smtp_email_with_roots(cfg, msg, opts, move roots)
+}

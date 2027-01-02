@@ -1,0 +1,311 @@
+/// Offline unit tests for `smtp_client.blood` and `pg_pool.blood` running under
+/// `test_caps: [.Env, .Fs, .Clock, .Random, .Stdio]` without external network services.
+namespace transfusion
+
+test "smtp reply parser handles single-line, bare, multiline, pipelined, and incomplete replies" {
+    let r1 = parse_smtp_reply("220 smtp.example.com ESMTP ready\r\n")
+    assert r1 is .Ok(.Some(_))
+    if r1 is .Ok(.Some((rep, used))) {
+        assert rep.code == 220u16
+        assert rep.message == "smtp.example.com ESMTP ready"
+        assert rep.lines.len() == 1u64
+        assert used == 34u64
+    }
+
+    // RFC 5321 allows a bare 3-digit reply code with no trailing text.
+    let bare = parse_smtp_reply("250\r\n")
+    assert bare is .Ok(.Some(_))
+    if bare is .Ok(.Some((rep, used))) {
+        assert rep.code == 250u16
+        assert rep.message == ""
+        assert used == 5u64
+    }
+
+    let multi_raw = "250-smtp.example.com Hello\r\n250-SIZE 262144\r\n250-STARTTLS\r\n250-AUTH LOGIN PLAIN\r\n250 OK\r\n221 Bye\r\n"
+    let m = parse_smtp_reply(multi_raw)
+    assert m is .Ok(.Some(_))
+    if m is .Ok(.Some((rep, used))) {
+        assert rep.code == 250u16
+        assert rep.lines.len() == 5u64
+        assert reply_has_ehlo_cap(rep, "starttls")
+        assert reply_has_ehlo_cap(rep, "SIZE")
+        assert !reply_has_ehlo_cap(rep, "hello")
+        assert !reply_has_ehlo_cap(rep, "CHUNKING")
+        assert reply_supports_auth_plain(rep)
+        let tail = multi_raw[used..multi_raw.len()].clone()
+        assert tail == "221 Bye\r\n"
+        let r2 = parse_smtp_reply(tail)
+        assert r2 is .Ok(.Some(_))
+        if r2 is .Ok(.Some((rep2, used2))) {
+            assert rep2.code == 221u16
+            assert used2 == 9u64
+        }
+    }
+
+    // Incomplete buffers return Ok(None) rather than failing.
+    assert parse_smtp_reply("") is .Ok(.None)
+    assert parse_smtp_reply("220 partial") is .Ok(.None)
+    assert parse_smtp_reply("220 partial\r") is .Ok(.None)
+    assert parse_smtp_reply("250-first line\r\n250-second line\r\n") is .Ok(.None)
+}
+
+test "smtp reply parser rejects malformed framing, mismatched codes, and oversized input" {
+    assert parse_smtp_reply("250 bare lf\n") is .Err(.Protocol(_))
+    assert parse_smtp_reply("250 bare cr\rX\r\n") is .Err(.Protocol(_))
+    assert parse_smtp_reply("2X0 bad code\r\n") is .Err(.Protocol(_))
+    assert parse_smtp_reply("25\r\n") is .Err(.Protocol(_))
+    assert parse_smtp_reply("250Xbad sep\r\n") is .Err(.Protocol(_))
+    assert parse_smtp_reply("250-line1\r\n251 mismatch\r\n") is .Err(.Protocol(_))
+
+    let big = std.bytes.Bytes.with_capacity(MAX_SMTP_REPLY_BYTES + 16u64)
+    big.push_str("250 ")
+    while big.len() <= MAX_SMTP_REPLY_BYTES {
+        big.push_byte('a')
+    }
+    big.push_str("\r\n")
+    assert parse_smtp_reply(big.to_str() ?? "") is .Err(.Protocol(_))
+
+    let many = std.bytes.Bytes.new()
+    for _: u64 in 0..(MAX_SMTP_REPLY_LINES + 1u64) {
+        many.push_str("250-cap\r\n")
+    }
+    many.push_str("250 ok\r\n")
+    assert parse_smtp_reply(many.to_str() ?? "") is .Err(.Protocol(_))
+}
+
+test "smtp status assertions accept exact, 2xx, and 250/251 for RCPT TO" {
+    let ok250 = SmtpReply { code: 250u16, message: "OK", lines: ["OK"] }
+    let ok251 = SmtpReply { code: 251u16, message: "Forward", lines: ["Forward"] }
+    let err550 = SmtpReply { code: 550u16, message: "User unknown", lines: ["User unknown"] }
+    assert expect_smtp_code("EHLO", ok250, 250u16) is .Ok(_)
+    assert expect_smtp_code("DATA", ok250, 354u16) is .Err(.Rejected { stage: "DATA", code: 250u16, .. })
+    assert expect_smtp_2xx("MAIL FROM", ok250) is .Ok(_)
+    assert expect_smtp_2xx("MAIL FROM", err550) is .Err(.Rejected { stage: "MAIL FROM", code: 550u16, .. })
+    assert expect_smtp_rcpt_ok(ok250) is .Ok(_)
+    assert expect_smtp_rcpt_ok(ok251) is .Ok(_)
+    assert expect_smtp_rcpt_ok(err550) is .Err(.Rejected { stage: "RCPT TO", code: 550u16, .. })
+}
+
+test "smtp command formatting, CRLF injection guards, AUTH PLAIN, and DATA termination" {
+    assert format_smtp_ehlo("app.example.com") == .Ok("EHLO app.example.com\r\n")
+    assert format_smtp_ehlo("::1") == .Ok("EHLO [::1]\r\n")
+    assert format_smtp_ehlo("bad\r\nRSET") is .Err(.InvalidConfig(_))
+    assert format_smtp_ehlo("bad host") is .Err(.InvalidConfig(_))
+
+    assert format_smtp_mail_from("sender@example.com") == .Ok("MAIL FROM:<sender@example.com>\r\n")
+    assert format_smtp_rcpt_to("rcpt@example.com") == .Ok("RCPT TO:<rcpt@example.com>\r\n")
+    assert format_smtp_mail_from("a@example.com>\r\nRCPT TO:<evil@example.com") is .Err(.InvalidAddress(_))
+    assert format_smtp_mail_from("sender@example.com\r\n") is .Err(.InvalidAddress(_))
+    assert format_smtp_rcpt_to("rcpt@example.com\r\n") is .Err(.InvalidAddress(_))
+    assert format_smtp_rcpt_to("bad\nbcc@example.com") is .Err(.InvalidAddress(_))
+    assert format_smtp_rcpt_to("not-an-email") is .Err(.InvalidAddress(_))
+
+    // RFC 4616 test vector: "\0alice\0secret" -> "AGFsaWNlAHNlY3JldA=="
+    assert format_smtp_auth_plain("alice", "secret") == .Ok("AUTH PLAIN AGFsaWNlAHNlY3JldA==\r\n")
+    assert format_smtp_auth_plain("alice\r\n", "secret") is .Err(.InvalidConfig(_))
+    assert format_smtp_auth_plain("alice", "sec\0ret") is .Err(.InvalidConfig(_))
+    assert format_smtp_auth_plain("", "secret") is .Err(.InvalidConfig(_))
+
+    let msg = EmailMessage {
+        from_addr: "sender@example.com",
+        to_addrs: ["rcpt@example.com"],
+        subject: "Wave 6 SMTP",
+        body_text: "hello\n.dotline",
+        reply_to: "",
+    }
+    let formatted = format_email_rfc5322(msg)
+    assert formatted is .Ok(_)
+    if formatted is .Ok(raw) {
+        let data_wire = build_smtp_data_payload(raw)
+        assert data_wire.contains("\r\n..dotline\r\n")
+        assert data_wire.ends_with("..dotline\r\n.\r\n")
+        assert !data_wire.ends_with("\r\n\r\n.\r\n")
+    }
+    assert build_smtp_data_payload("bare") == "bare\r\n.\r\n"
+
+    let injected_msg = EmailMessage {
+        from_addr: "sender@example.com",
+        to_addrs: ["rcpt@example.com"],
+        subject: "hi\r\nBcc: evil@example.com",
+        body_text: "body",
+        reply_to: "",
+    }
+    assert format_email_rfc5322(injected_msg) is .Err(_)
+}
+
+test "smtp config validation fails closed on unsafe hosts, plaintext auth, and redacts password" {
+    let base_cfg = SmtpConfig { host: "smtp.example.com", port: 587u16, helo_domain: "app.example.com" }
+    let plain_no_auth = SmtpClientOptions { tls_mode: .Plain }
+    assert validate_smtp_config(base_cfg, plain_no_auth) is .Ok(_)
+
+    // Port 0 and injected host fail closed.
+    assert validate_smtp_config(SmtpConfig { host: "smtp.example.com", port: 0u16, helo_domain: "localhost" }, plain_no_auth) is .Err(.InvalidConfig(_))
+    assert validate_smtp_config(SmtpConfig { host: "smtp.example.com\r\n", port: 25u16, helo_domain: "localhost" }, plain_no_auth) is .Err(.InvalidConfig(_))
+
+    // Half-configured credentials fail closed.
+    assert validate_smtp_config(base_cfg, SmtpClientOptions { tls_mode: .StartTls, username: "u", password: "" }) is .Err(.InvalidConfig(_))
+
+    // Credentials over unencrypted Plain transport fail closed unless explicitly allowed.
+    let plain_auth = SmtpClientOptions { tls_mode: .Plain, username: "u", password: "super-secret-password" }
+    assert validate_smtp_config(base_cfg, plain_auth) is .Err(.InvalidConfig(_))
+    assert validate_smtp_config(base_cfg, SmtpClientOptions { tls_mode: .Plain, username: "u", password: "pw", allow_insecure_auth_on_plain: true }) is .Ok(_)
+    assert validate_smtp_config(base_cfg, SmtpClientOptions { tls_mode: .StartTls, username: "u", password: "pw" }) is .Ok(_)
+    assert validate_smtp_config(base_cfg, SmtpClientOptions { tls_mode: .ImplicitTls, username: "u", password: "pw" }) is .Ok(_)
+
+    let shown = std.text.show(plain_auth)
+    assert shown.contains("<REDACTED>")
+    assert !shown.contains("super-secret-password")
+}
+
+test "pg pool config validation fails closed on SQLite URLs, invalid bounds, and redacts secrets" {
+    let ok_cfg = PgPoolConfig {
+        database_url: "postgresql://app:s3cr3tpass@db.example.com:5432/transfusion?sslmode=require",
+        min_idle: 1u64,
+        max_size: 8u64,
+        connect_timeout_ms: 4000u64,
+    }
+    let parsed = validate_pg_pool_config(ok_cfg)
+    assert parsed is .Ok(_)
+    if parsed is .Ok(pg_cfg) {
+        assert pg_cfg.host == "db.example.com"
+        assert pg_cfg.port == 5432u16
+        assert pg_cfg.user == "app"
+        assert pg_cfg.database == "transfusion"
+        assert pg_cfg.sslmode is .Require
+        assert pg_cfg.connect_timeout_ms == 4000u64
+        let pg_shown = std.text.show(pg_cfg)
+        assert pg_shown.contains("<REDACTED>")
+        assert !pg_shown.contains("s3cr3tpass")
+    }
+
+    let pool_shown = std.text.show(ok_cfg)
+    assert pool_shown.contains("***@")
+    assert !pool_shown.contains("s3cr3tpass")
+
+    // Explicit URL connect_timeout query parameter must be preserved.
+    let url_to = validate_pg_pool_config(PgPoolConfig {
+        database_url: "postgres://u:p@localhost:5432/app?connect_timeout=7",
+        connect_timeout_ms: 15_000u64,
+    })
+    assert url_to is .Ok(_)
+    if url_to is .Ok(pg_cfg) {
+        assert pg_cfg.connect_timeout_ms == 7000u64
+    }
+
+    // Refuse SQLite fallback and invalid URLs / bounds.
+    assert validate_pg_pool_config(PgPoolConfig { database_url: "" }) is .Err(.InvalidUrl(_))
+    assert validate_pg_pool_config(PgPoolConfig { database_url: "sqlite:///tmp/transfusion.db" }) is .Err(.InvalidUrl(_))
+    assert validate_pg_pool_config(PgPoolConfig { database_url: "transfusion.db" }) is .Err(.InvalidUrl(_))
+    assert validate_pg_pool_config(PgPoolConfig { database_url: "postgres://u@localhost/app?sslmode=verify-ca" }) is .Err(.InvalidUrl(_))
+    assert validate_pg_pool_config(PgPoolConfig { database_url: "postgres://u@localhost/app", max_size: 0u64 }) is .Err(.InvalidConfig(_))
+    assert validate_pg_pool_config(PgPoolConfig { database_url: "postgres://u@localhost/app", max_size: MAX_PG_POOL_SIZE + 1u64 }) is .Err(.InvalidConfig(_))
+    assert validate_pg_pool_config(PgPoolConfig { database_url: "postgres://u@localhost/app", min_idle: 5u64, max_size: 4u64 }) is .Err(.InvalidConfig(_))
+    assert validate_pg_pool_config(PgPoolConfig { database_url: "postgres://u@localhost/app", connect_timeout_ms: MAX_PG_CONNECT_TIMEOUT_MS + 1u64 }) is .Err(.InvalidConfig(_))
+}
+
+test "pg pool tracker enforces checkout, reuse, exhaustion, discard, eviction, and close" {
+    assert PoolTracker.new(0u64) is .Err(.InvalidConfig(_))
+    let tr_res = PoolTracker.new(2u64)
+    assert tr_res is .Ok(_)
+    if tr_res is .Ok(t) {
+        // Empty pool: no idle slot, capacity available -> reserve two fresh slots.
+        assert t.try_acquire_idle() == .Ok(.None)
+        let l1 = t.reserve_new()
+        let l2 = t.reserve_new()
+        assert l1 == .Ok(1u64)
+        assert l2 == .Ok(2u64)
+        assert t.active == 2u64
+        assert t.total() == 2u64
+
+        // Pool at capacity: both try_acquire_idle and reserve_new fail closed with Exhausted.
+        assert t.try_acquire_idle() is .Err(.Exhausted { active: 2u64, max_size: 2u64 })
+        assert t.reserve_new() is .Err(.Exhausted { active: 2u64, max_size: 2u64 })
+        assert t.total_exhausted == 2u64
+
+        // Reusable checkin moves active -> idle and permits reuse without new connect.
+        t.release(true)
+        assert t.active == 1u64
+        assert t.idle == 1u64
+        let l3 = t.try_acquire_idle()
+        assert l3 == .Ok(.Some(3u64))
+        assert t.active == 2u64
+        assert t.idle == 0u64
+        assert t.total_connects == 2u64
+        assert t.total_checkouts == 3u64
+
+        // Non-reusable discard frees the slot without re-pooling.
+        t.release(false)
+        assert t.active == 1u64
+        assert t.idle == 0u64
+        assert t.total_discards == 1u64
+
+        // Return final active slot to idle, then evict (clamped).
+        t.release(true)
+        assert t.idle == 1u64
+        assert t.evict_idle(5u64) == 1u64
+        assert t.idle == 0u64
+        assert t.total_discards == 2u64
+
+        // Extra release on zero active must not underflow.
+        t.release(false)
+        assert t.active == 0u64
+
+        // Once closed, acquires fail with Closed and in-flight release discards.
+        let _ = t.reserve_new()
+        t.mark_closed()
+        assert t.try_acquire_idle() is .Err(.Closed)
+        assert t.reserve_new() is .Err(.Closed)
+        t.release(true)
+        assert t.active == 0u64
+        assert t.idle == 0u64
+        let st = t.stats()
+        assert st.closed
+        assert st.total_exhausted == 2u64
+    }
+}
+
+test "pg pool expiry, dialect guard, SQL validation, ORM param encoding, and cell decoders" {
+    assert !pool_slot_expired(100u64, 200u64, 250u64, 100u64, 500u64)
+    assert pool_slot_expired(100u64, 200u64, 300u64, 100u64, 500u64)
+    assert pool_slot_expired(100u64, 590u64, 600u64, 100u64, 500u64)
+    assert !pool_slot_expired(100u64, 200u64, 9999u64, 0u64, 0u64)
+    // Clock moving backwards must not falsely expire slots.
+    assert !pool_slot_expired(500u64, 500u64, 100u64, 10u64, 10u64)
+
+    assert pg_pool_check_dialect(.Postgres) is .Ok(_)
+    assert pg_pool_check_dialect(.Sqlite) is .Err(.WrongDialect(_))
+
+    assert pg_validate_sql("SELECT $1") is .Ok(_)
+    assert pg_validate_sql("   ") is .Err(.InvalidStatement(_))
+    assert pg_validate_sql("SELECT 1\0; DROP TABLE x") is .Err(.InvalidStatement(_))
+
+    let params = pg_params_from_orm([.Int(42i64), .Real(3.5), .Text("hi"), .Bool(true), .Null])
+    assert params.len() == 5u64
+    assert params[0].oid == pg.INT8
+    assert params[1].oid == pg.FLOAT8
+    assert params[2].oid == pg.TEXT
+    assert params[3].oid == pg.BOOL
+    assert params[4].oid == pg.UNSPECIFIED
+    assert params[4].bytes is .None
+
+    let row: Vec<Option<Vec<u8>>> = [
+        .Some(std.bytes.of_str("hello")),
+        .Some(std.bytes.of_str("12345")),
+        .Some(std.bytes.of_str("t")),
+        .Some(std.bytes.of_str("false")),
+        .None,
+    ]
+    assert pg_cell_str(row.view_of(), 0u64) == "hello"
+    assert pg_cell_str(row.view_of(), 4u64) == ""
+    assert pg_cell_str(row.view_of(), 99u64) == ""
+    assert pg_cell_i64(row.view_of(), 1u64) == .Some(12345i64)
+    assert pg_cell_i64(row.view_of(), 0u64) is .None
+    assert pg_cell_bool(row.view_of(), 2u64) == .Some(true)
+    assert pg_cell_bool(row.view_of(), 3u64) == .Some(false)
+    assert pg_cell_bool(row.view_of(), 4u64) is .None
+
+    let h1 = stmt_hash_u64("SELECT 1")
+    let h2 = stmt_hash_u64("SELECT 2")
+    assert h1 != 0u64 && h2 != 0u64 && h1 != h2
+    assert h1 == stmt_hash_u64("SELECT 1")
+}

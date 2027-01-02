@@ -71,6 +71,8 @@ pub struct ModelAdminSpec {
     pub list_editable: Vec<str> = []
     pub raw_id_fields: Vec<str> = []
     pub date_hierarchy: str = ""
+    pub save_model_hooks: Vec<fn(mut SignalContext) -> Result<(), str>> = []
+    pub queryset_filters: Vec<fn(str, str) -> Option<(str, str)>> = []
     pub tenant_scoped: bool = true
     pub builtin: bool = false
     pub has_timestamps: bool = true
@@ -134,6 +136,50 @@ pub fn ModelAdminSpec.is_sortable(spec: ModelAdminSpec, col: str) -> bool {
         if spec.sortable_fields[i] == col { return true }
     }
     false
+}
+
+pub fn ModelAdminSpec.is_list_editable(spec: ModelAdminSpec, col: str) -> bool {
+    if is_readonly_field(spec, col) || col == "id" || col == "tenant_id" { return false }
+    for i: u64 in 0..spec.list_editable.len() {
+        if spec.list_editable[i] == col { return true }
+    }
+    false
+}
+
+/// Applies registered `queryset_filters` (`get_queryset` hooks) without letting them weaken existing tenant isolation.
+pub fn ModelAdminSpec.apply_queryset_filters(spec: ModelAdminSpec, actor: str, role: str, mut filters: Map<str, str>) {
+    for i: u64 in 0..spec.queryset_filters.len() {
+        let f = spec.queryset_filters[i]
+        if f(actor, role) is .Some((k, v)) {
+            if !k.is_empty() && !v.is_empty() && spec.model.has_field(k) && k != "tenant_id" {
+                filters.insert(k.clone(), v.clone())
+            }
+        }
+    }
+}
+
+/// Returns up to 24 distinct YYYY-MM prefixes for `spec.date_hierarchy` (tenant-isolated, allowlisted column).
+pub fn registry_date_hierarchy_options(mut db: bsqlite.Database, spec: ModelAdminSpec, tenant_id: str) -> Vec<str> needs { std.sys.Fs } {
+    let out = Vec.new<str>()
+    let col = spec.date_hierarchy.trim()
+    if col.is_empty() || !spec.model.has_field(col) || !transfusion_orm.is_safe_ident(col) || !transfusion_orm.is_safe_ident(spec.model.table) {
+        return move out
+    }
+    let rs = if spec.tenant_scoped {
+        db.query_params(
+            "SELECT DISTINCT substr(CAST(${col} AS TEXT), 1, 7) FROM ${spec.model.table} WHERE tenant_id = ? AND ${col} IS NOT NULL AND CAST(${col} AS TEXT) != '' ORDER BY 1 DESC LIMIT 24",
+            [.Text(std.bytes.of_str(tenant_id))],
+        ) catch { _ => return move out }
+    } else {
+        db.query("SELECT DISTINCT substr(CAST(${col} AS TEXT), 1, 7) FROM ${spec.model.table} WHERE ${col} IS NOT NULL AND CAST(${col} AS TEXT) != '' ORDER BY 1 DESC LIMIT 24") catch { _ => return move out }
+    }
+    for i: u64 in 0..rs.len() {
+        if rs.get(i) is .Some(row) {
+            let v = cell_str(row, 0u64)
+            if !v.is_empty() { out.push(move v) }
+        }
+    }
+    move out
 }
 
 pub fn ModelAdminSpec.is_filterable(spec: ModelAdminSpec, col: str) -> bool {
