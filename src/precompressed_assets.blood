@@ -1,0 +1,431 @@
+/// RFC 9110 §12.5.3 `Accept-Encoding` quality-value negotiator and safe
+/// pre-compressed static asset sidecar selector (`.br` > `.gz` > identity).
+///
+/// Blood 0.0.30 stdlib natively provides gzip/deflate/zstd *encoding* via
+/// `std.compress.gzip.compress`, `std.compress.deflate.deflate`, and
+/// `std.compress.zstd.compress`. Brotli encoding lives in the external `brotli`
+/// package (not in `std` and not currently declared in `transfusion/package.blood`),
+/// so `.br` is served from pre-compressed sidecars when present.
+namespace transfusion
+
+pub const MAX_ACCEPT_ENCODING_LEN: u64 = 4096u64
+pub const VARY_ACCEPT_ENCODING: str = "Accept-Encoding"
+
+pub enum ContentCoding {
+    Br
+    Gzip
+    Identity
+}
+
+pub fn ContentCoding.header_value(coding: ContentCoding) -> str {
+    match coding {
+        .Br => "br",
+        .Gzip => "gzip",
+        .Identity => "",
+    }
+}
+
+/// Parsed RFC 9110 `Accept-Encoding` weights in integer milli-units (`0..=1000`).
+pub struct AcceptedEncodings {
+    pub br_q: u16
+    pub gzip_q: u16
+    pub identity_q: u16
+    pub identity_allowed: bool
+    pub malformed: bool
+}
+
+/// Selected asset path and response headers for static sidecar delivery.
+pub struct PrecompressedSelection {
+    pub encoding: ContentCoding
+    pub path: str
+    pub content_encoding: str
+    pub vary: str
+    pub identity_allowed: bool
+    pub malformed_header: bool
+}
+
+/// Returns exact response headers (`Content-Encoding` when compressed, always `Vary: Accept-Encoding`).
+pub fn PrecompressedSelection.headers(sel: PrecompressedSelection) -> Vec<(str, str)> {
+    let hdrs: Vec<(str, str)> = Vec.new<(str, str)>()
+    if !sel.content_encoding.is_empty() {
+        hdrs.push(("Content-Encoding", sel.content_encoding.clone()))
+    }
+    hdrs.push(("Vary", sel.vary.clone()))
+    hdrs
+}
+
+/// Compresses bytes using Blood 0.0.30 stdlib's native gzip encoder.
+pub fn precompress_gzip(input: [u8]) -> Vec<u8> {
+    std.compress.gzip.compress(input)
+}
+
+fn precomp_is_ows(b: u8) -> bool {
+    b == ' ' || b == '\t'
+}
+
+fn precomp_has_ctl(s: str) -> bool {
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if (b < 0x20u8 && b != '\t') || b == 0x7fu8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+fn precomp_is_tchar(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '!' || b == '#' || b == '$' || b == '%' || b == '&'
+        || b == '\'' || b == '*' || b == '+' || b == '-' || b == '.'
+        || b == '^' || b == '_' || b == '`' || b == '|' || b == '~'
+}
+
+fn precomp_ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+fn precomp_slice_lower(s: str, from: u64, to: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(to - from)
+    let i = from
+    while i < to {
+        out.push_byte(precomp_ascii_lower_byte(s.byte(i)))
+        i += 1u64
+    }
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+fn precomp_slice_str(s: str, from: u64, to: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(to - from)
+    let i = from
+    while i < to {
+        out.push_byte(s.byte(i))
+        i += 1u64
+    }
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+/// Parses an RFC 9110 §12.4.2 `qvalue` strictly into milli-units (`0..=1000`):
+/// - `"0"` [ `"."` 0*3DIGIT ]
+/// - `"1"` [ `"."` 0*3("0") ]
+fn precomp_parse_qvalue(s: str) -> Option<u16> {
+    let n = s.len()
+    if n == 0u64 || n > 5u64 {
+        return .None
+    }
+    let first = s.byte(0u64)
+    if first == '1' {
+        if n == 1u64 {
+            return .Some(1000u16)
+        }
+        if s.byte(1u64) != '.' {
+            return .None
+        }
+        let i: u64 = 2u64
+        while i < n {
+            if s.byte(i) != '0' {
+                return .None
+            }
+            i += 1u64
+        }
+        return .Some(1000u16)
+    }
+    if first == '0' {
+        if n == 1u64 {
+            return .Some(0u16)
+        }
+        if s.byte(1u64) != '.' {
+            return .None
+        }
+        let q: u16 = 0u16
+        let place: u16 = 100u16
+        let i: u64 = 2u64
+        while i < n {
+            let b = s.byte(i)
+            if b < '0' || b > '9' {
+                return .None
+            }
+            q += (b - '0').to_u16() * place
+            place = place / 10u16
+            i += 1u64
+        }
+        return .Some(q)
+    }
+    .None
+}
+
+fn precomp_default_encodings(malformed: bool) -> AcceptedEncodings {
+    AcceptedEncodings {
+        br_q: 0u16,
+        gzip_q: 0u16,
+        identity_q: 1000u16,
+        identity_allowed: true,
+        malformed,
+    }
+}
+
+/// Strictly parses an RFC 9110 §12.5.3 `Accept-Encoding` header value.
+/// Any CTL character, invalid token/param syntax, invalid qvalue, or conflicting
+/// duplicate entry returns a safe identity-only fallback with `malformed: true`.
+pub fn parse_accept_encoding(header: str) -> AcceptedEncodings {
+    if header.is_empty() {
+        return precomp_default_encodings(false)
+    }
+    if header.len() > MAX_ACCEPT_ENCODING_LEN || precomp_has_ctl(header) {
+        return precomp_default_encodings(true)
+    }
+
+    let br_opt: Option<u16> = .None
+    let gzip_opt: Option<u16> = .None
+    let id_opt: Option<u16> = .None
+    let star_opt: Option<u16> = .None
+    let saw_item = false
+
+    let i: u64 = 0u64
+    let n = header.len()
+    while i < n {
+        while i < n && precomp_is_ows(header.byte(i)) { i += 1u64 }
+        if i >= n { break }
+        if header.byte(i) == ',' {
+            i += 1u64
+            continue
+        }
+
+        let item_start = i
+        while i < n && header.byte(i) != ',' { i += 1u64 }
+        let item_end = i
+        while item_end > item_start && precomp_is_ows(header.byte(item_end - 1u64)) {
+            item_end -= 1u64
+        }
+        if item_end <= item_start {
+            return precomp_default_encodings(true)
+        }
+        saw_item = true
+
+        let semi = item_start
+        while semi < item_end && header.byte(semi) != ';' {
+            semi += 1u64
+        }
+        let tok_end = semi
+        while tok_end > item_start && precomp_is_ows(header.byte(tok_end - 1u64)) {
+            tok_end -= 1u64
+        }
+        if tok_end <= item_start {
+            return precomp_default_encodings(true)
+        }
+        let j = item_start
+        while j < tok_end {
+            if !precomp_is_tchar(header.byte(j)) {
+                return precomp_default_encodings(true)
+            }
+            j += 1u64
+        }
+        let coding = precomp_slice_lower(header, item_start, tok_end)
+
+        let q: u16 = 1000u16
+        if semi < item_end {
+            let p_start = semi + 1u64
+            while p_start < item_end && precomp_is_ows(header.byte(p_start)) {
+                p_start += 1u64
+            }
+            // Reject multiple parameters (e.g. extra `;`) or empty trailing `;`.
+            if p_start >= item_end {
+                return precomp_default_encodings(true)
+            }
+            let scan = p_start
+            while scan < item_end {
+                if header.byte(scan) == ';' {
+                    return precomp_default_encodings(true)
+                }
+                scan += 1u64
+            }
+            let eq = p_start
+            while eq < item_end && header.byte(eq) != '=' {
+                eq += 1u64
+            }
+            if eq >= item_end || eq != p_start + 1u64 {
+                return precomp_default_encodings(true)
+            }
+            let pname = precomp_ascii_lower_byte(header.byte(p_start))
+            if pname != 'q' {
+                return precomp_default_encodings(true)
+            }
+            let q_str = precomp_slice_str(header, eq + 1u64, item_end)
+            let .Some(parsed_q) = precomp_parse_qvalue(q_str) else {
+                return precomp_default_encodings(true)
+            }
+            q = parsed_q
+        }
+
+        if coding == "br" {
+            if br_opt is .Some(_) { return precomp_default_encodings(true) }
+            br_opt = .Some(q)
+        } else if coding == "gzip" || coding == "x-gzip" {
+            if gzip_opt is .Some(prev) {
+                if prev != q { return precomp_default_encodings(true) }
+            }
+            gzip_opt = .Some(q)
+        } else if coding == "identity" {
+            if id_opt is .Some(_) { return precomp_default_encodings(true) }
+            id_opt = .Some(q)
+        } else if coding == "*" {
+            if star_opt is .Some(_) { return precomp_default_encodings(true) }
+            star_opt = .Some(q)
+        }
+
+        if i < n && header.byte(i) == ',' {
+            i += 1u64
+        }
+    }
+
+    if !saw_item {
+        return precomp_default_encodings(false)
+    }
+
+    let star_q = star_opt ?? 0u16
+    let br_q = match br_opt {
+        .Some(v) => v,
+        .None => star_q,
+    }
+    let gzip_q = match gzip_opt {
+        .Some(v) => v,
+        .None => star_q,
+    }
+    let identity_q = match id_opt {
+        .Some(v) => v,
+        .None => {
+            if star_opt is .Some(sv) { sv } else { 1000u16 }
+        }
+    }
+    let identity_allowed = identity_q > 0u16
+
+    AcceptedEncodings {
+        br_q,
+        gzip_q,
+        identity_q,
+        identity_allowed,
+        malformed: false,
+    }
+}
+
+/// Validates a relative static asset path, rejecting empty paths, leading/trailing
+/// slashes, backslashes, CTL bytes, empty segments, `.`, `..`, and dotfiles/hidden dirs.
+pub fn precomp_validate_asset_path(rel_path: str) -> Result<str, str> {
+    if rel_path.is_empty() || precomp_has_ctl(rel_path) {
+        return .Err("invalid asset path")
+    }
+    if rel_path.byte(0u64) == '/' || rel_path.byte(rel_path.len() - 1u64) == '/' {
+        return .Err("asset path must be relative")
+    }
+    let i: u64 = 0u64
+    let seg_start: u64 = 0u64
+    while i <= rel_path.len() {
+        let at_end = i == rel_path.len()
+        if !at_end && rel_path.byte(i) == '\\' {
+            return .Err("backslash forbidden in asset path")
+        }
+        if at_end || rel_path.byte(i) == '/' {
+            if i == seg_start {
+                return .Err("empty segment in asset path")
+            }
+            let seg = precomp_slice_str(rel_path, seg_start, i)
+            if seg == "." || seg == ".." || seg.byte(0u64) == '.' {
+                return .Err("traversal or dotfile segment forbidden")
+            }
+            seg_start = i + 1u64
+        }
+        i += 1u64
+    }
+    .Ok(rel_path.clone())
+}
+
+fn precomp_is_already_compressed(rel_path: str) -> bool {
+    let low = precomp_slice_lower(rel_path, 0u64, rel_path.len())
+    low.ends_with(".br") || low.ends_with(".gz") || low.ends_with(".zst")
+}
+
+/// Pure sidecar selector choosing `.br` > `.gz` > identity according to RFC 9110
+/// `Accept-Encoding` quality weights and sidecar availability.
+pub fn select_precompressed_asset(rel_path: str, accept_encoding: str, has_br: bool, has_gz: bool) -> Result<PrecompressedSelection, str> {
+    let safe_rel = precomp_validate_asset_path(rel_path)?
+    let parsed = parse_accept_encoding(accept_encoding)
+    if precomp_is_already_compressed(safe_rel.clone()) {
+        return .Ok(PrecompressedSelection {
+            encoding: .Identity,
+            path: safe_rel,
+            content_encoding: "",
+            vary: VARY_ACCEPT_ENCODING,
+            identity_allowed: parsed.identity_allowed,
+            malformed_header: parsed.malformed,
+        })
+    }
+
+    let br_eff = if has_br { parsed.br_q } else { 0u16 }
+    let gz_eff = if has_gz { parsed.gzip_q } else { 0u16 }
+
+    if br_eff > 0u16 && br_eff >= gz_eff {
+        let br_path = precomp_validate_asset_path("${safe_rel}.br")?
+        return .Ok(PrecompressedSelection {
+            encoding: .Br,
+            path: br_path,
+            content_encoding: "br",
+            vary: VARY_ACCEPT_ENCODING,
+            identity_allowed: parsed.identity_allowed,
+            malformed_header: parsed.malformed,
+        })
+    }
+    if gz_eff > 0u16 {
+        let gz_path = precomp_validate_asset_path("${safe_rel}.gz")?
+        return .Ok(PrecompressedSelection {
+            encoding: .Gzip,
+            path: gz_path,
+            content_encoding: "gzip",
+            vary: VARY_ACCEPT_ENCODING,
+            identity_allowed: parsed.identity_allowed,
+            malformed_header: parsed.malformed,
+        })
+    }
+
+    .Ok(PrecompressedSelection {
+        encoding: .Identity,
+        path: safe_rel,
+        content_encoding: "",
+        vary: VARY_ACCEPT_ENCODING,
+        identity_allowed: parsed.identity_allowed,
+        malformed_header: parsed.malformed,
+    })
+}
+
+fn precomp_is_regular_file(full_path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(full_path)?
+        st.kind is std.sys.FileKind.File
+    } catch {
+        _ => false,
+    }
+}
+
+/// Checks `<static_root>/<rel_path>.br` and `.gz` (regular files only, never
+/// symlinks/dirs) and selects the negotiated safe sidecar path and headers.
+pub fn select_precompressed_sidecar(static_root: str, rel_path: str, accept_encoding: str) -> Result<PrecompressedSelection, str> needs { std.sys.Fs } {
+    if static_root.is_empty() || precomp_has_ctl(static_root) {
+        return .Err("invalid static root")
+    }
+    let safe_rel = precomp_validate_asset_path(rel_path)?
+    let root_end = static_root.len()
+    while root_end > 1u64 && static_root.byte(root_end - 1u64) == '/' {
+        root_end -= 1u64
+    }
+    let root_clean = precomp_slice_str(static_root, 0u64, root_end)
+    let base_full = if root_clean == "/" {
+        "/${safe_rel}"
+    } else {
+        "${root_clean}/${safe_rel}"
+    }
+    let has_br = precomp_is_regular_file("${base_full}.br")
+    let has_gz = precomp_is_regular_file("${base_full}.gz")
+    select_precompressed_asset(safe_rel, accept_encoding, has_br, has_gz)
+}

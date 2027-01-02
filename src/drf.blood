@@ -321,3 +321,97 @@ pub fn DrfRouter.api_root_json(dr: DrfRouter) -> str {
     out.push_byte('}')
     out.to_str() ?? "{}"
 }
+
+/// Custom DRF `@action` route attached to a registered viewset (collection or detail).
+pub struct DrfCustomAction {
+    pub prefix: str
+    pub action_name: str
+    pub method: str
+    pub detail: bool
+    pub handler_tag: str
+    pub auth_policy: str = "auth"
+}
+
+/// Registers a custom `@action` on `DrfRouter`, mounted as `<prefix>-<action_name>` on `UrlRouter`.
+pub fn DrfRouter.mount_action(dr: DrfRouter, mut url_router: UrlRouter, act: DrfCustomAction) -> Result<(), str> {
+    if act.prefix.is_empty() || act.action_name.is_empty() || act.prefix.contains("/") || act.action_name.contains("/") || has_ctl_chars(act.action_name) {
+        return .Err("invalid DRF custom action name or prefix")
+    }
+    let pat = if act.detail {
+        "${dr.api_prefix}/${act.prefix}/<int:id>/${act.action_name}"
+    } else {
+        "${dr.api_prefix}/${act.prefix}/${act.action_name}"
+    }
+    url_router.add(
+        "${act.prefix}-${act.action_name}",
+        act.method,
+        pat,
+        .StatefulView { tag: act.handler_tag.clone() },
+        "DRF action ${act.prefix}.${act.action_name}",
+        act.auth_policy,
+    )
+    .Ok(())
+}
+
+/// Serializes one row as JSON embedding pre-fetched nested relation JSON snippets (zero N+1).
+pub fn DrfSerializer.serialize_row_with_relations(
+    ser: DrfSerializer,
+    row_id: i64,
+    cells: Map<str, str>,
+    relations: [(str, str)],
+) -> str {
+    let base = ser.serialize_row(row_id, cells)
+    if relations.is_empty() || !base.ends_with("}") { return base }
+    let out = std.bytes.Bytes.new()
+    out.push_str(base[0u64..base.len() - 1u64].clone())
+    for i: u64 in 0..relations.len() {
+        out.push_byte(',')
+        push_json_str(mut out, relations[i].0)
+        out.push_byte(':')
+        out.push_str(relations[i].1)
+    }
+    out.push_byte('}')
+    out.to_str() ?? base
+}
+
+/// DRF-style per-scope request throttling policy helper.
+pub struct DrfThrottleConfig {
+    pub scope: str
+    pub max_requests: u64
+    pub window_s: u64
+}
+
+pub fn drf_check_throttle(cfg: DrfThrottleConfig, current_count: u64) -> Result<(), RouteResponse> {
+    if cfg.max_requests == 0u64 || current_count < cfg.max_requests {
+        return .Ok(())
+    }
+    let retry = if cfg.window_s == 0u64 { 60u64 } else { cfg.window_s }
+    let resp = drf_error_response(429u16, "Request was throttled. Expected available in ${retry} seconds.")
+    resp.headers.push(("Retry-After", "${retry}"))
+    .Err(move resp)
+}
+
+/// Renders a zero-JS, autoescaped browsable HTML API view (DRF `BrowsableAPIRenderer` style).
+pub fn drf_render_browsable_html(
+    title: str,
+    method: str,
+    path: str,
+    status: u16,
+    json_body: str,
+    prev_url: str,
+    next_url: str,
+) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>${html.escape_text(title)} · API</title></head>")
+    out.push_str("<body><main><nav aria-label=\"Breadcrumb\"><a href=\"/api\">API Root</a> / <span>${html.escape_text(title)}</span></nav>")
+    out.push_str("<h1>${html.escape_text(title)}</h1><p><strong>${html.escape_text(method)}</strong> <code>${html.escape_text(path)}</code> — HTTP ${status}</p>")
+    out.push_str("<pre><code>${html.escape_text(json_body)}</code></pre>")
+    if !prev_url.is_empty() || !next_url.is_empty() {
+        out.push_str("<nav aria-label=\"Pagination\">")
+        if !prev_url.is_empty() { out.push_str("<a href=\"${html.escape_attr(prev_url)}\">Previous</a> ") }
+        if !next_url.is_empty() { out.push_str("<a href=\"${html.escape_attr(next_url)}\">Next</a>") }
+        out.push_str("</nav>")
+    }
+    out.push_str("</main></body></html>")
+    out.to_str() ?? ""
+}

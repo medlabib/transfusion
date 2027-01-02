@@ -1,0 +1,448 @@
+/// Offline unit tests for `realtime_ws.blood`, `webhook_supervisor.blood`,
+/// and `precompressed_assets.blood`. Runs cleanly under `test_caps: [.Env, .Fs, .Clock, .Random, .Stdio]`.
+namespace transfusion
+
+fn make_ws_headers(upgrade: str, conn: str, version: str, key: str, origin: str, host: str) -> Map<str, str> {
+    let h = Map.new<str, str>()
+    if !upgrade.is_empty() { h.insert("Upgrade", upgrade.clone()) }
+    if !conn.is_empty() { h.insert("Connection", conn.clone()) }
+    if !version.is_empty() { h.insert("Sec-WebSocket-Version", version.clone()) }
+    if !key.is_empty() { h.insert("Sec-WebSocket-Key", key.clone()) }
+    if !origin.is_empty() { h.insert("Origin", origin.clone()) }
+    if !host.is_empty() { h.insert("Host", host.clone()) }
+    h
+}
+
+fn ws_encode_client(fin: bool, opcode: u8, payload: [u8]) -> std.bytes.Bytes {
+    http.ws_encode_frame(fin, opcode, payload, .Some([0x37u8, 0xfau8, 0x21u8, 0x3du8]))
+}
+
+test "websocket upgrade handshake validation" {
+    let rfc_key = "dGhlIHNhbXBsZSBub25jZQ=="
+    let rfc_accept = "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+
+    // Valid RFC 6455 upgrade with default-port Origin normalization and multi-token Connection.
+    let ok_req = WsUpgradeRequest {
+        method: "GET",
+        headers: make_ws_headers("WebSocket", "keep-alive, Upgrade", "13", rfc_key, "https://App.Example.COM:443", "app.example.com"),
+        expected_origin: "https://app.example.com",
+        require_auth: true,
+        authenticated: true,
+    }
+    match validate_ws_upgrade(ok_req) {
+        .Accepted { accept_key, response_bytes } => {
+            assert accept_key == rfc_accept
+            let resp = std.bytes.to_str(response_bytes.view_of()) ?? ""
+            assert resp.starts_with("HTTP/1.1 101 Switching Protocols\r\n")
+            assert resp.contains("Sec-WebSocket-Accept: ${rfc_accept}\r\n")
+            assert resp.contains("Upgrade: websocket\r\n")
+            assert resp.contains("Connection: Upgrade\r\n")
+            assert resp.ends_with("\r\n\r\n")
+        }
+        .Rejected { status, reason, response_bytes } => {
+            let _ = status
+            let _ = reason
+            let _ = response_bytes
+            assert false
+        }
+    }
+
+    // IPv6 origin normalization works cleanly.
+    let ipv6_req = WsUpgradeRequest {
+        method: "GET",
+        headers: make_ws_headers("websocket", "upgrade", "13", rfc_key, "http://[::1]:8080", "[::1]:8080"),
+        expected_origin: "http://[::1]:8080",
+        require_auth: false,
+        authenticated: false,
+    }
+    assert validate_ws_upgrade(ipv6_req) is .Accepted { .. }
+
+    // Wrong HTTP method -> 400.
+    let post_req = WsUpgradeRequest {
+        method: "POST",
+        headers: make_ws_headers("websocket", "upgrade", "13", rfc_key, "https://app.example.com", "app.example.com"),
+        expected_origin: "https://app.example.com",
+        require_auth: false,
+        authenticated: false,
+    }
+    assert validate_ws_upgrade(post_req) is .Rejected { status: 400u16, .. }
+
+    // Missing Upgrade / Connection / wrong version / invalid key -> 400.
+    let no_up = WsUpgradeRequest {
+        method: "GET",
+        headers: make_ws_headers("", "upgrade", "13", rfc_key, "https://app.example.com", "app.example.com"),
+        expected_origin: "https://app.example.com",
+        require_auth: false,
+        authenticated: false,
+    }
+    assert validate_ws_upgrade(no_up) is .Rejected { status: 400u16, .. }
+
+    let no_conn = WsUpgradeRequest {
+        method: "GET",
+        headers: make_ws_headers("websocket", "keep-alive", "13", rfc_key, "https://app.example.com", "app.example.com"),
+        expected_origin: "https://app.example.com",
+        require_auth: false,
+        authenticated: false,
+    }
+    assert validate_ws_upgrade(no_conn) is .Rejected { status: 400u16, .. }
+
+    let bad_ver = WsUpgradeRequest {
+        method: "GET",
+        headers: make_ws_headers("websocket", "upgrade", "12", rfc_key, "https://app.example.com", "app.example.com"),
+        expected_origin: "https://app.example.com",
+        require_auth: false,
+        authenticated: false,
+    }
+    assert validate_ws_upgrade(bad_ver) is .Rejected { status: 400u16, .. }
+
+    let bad_key = WsUpgradeRequest {
+        method: "GET",
+        headers: make_ws_headers("websocket", "upgrade", "13", "not-a-valid-key", "https://app.example.com", "app.example.com"),
+        expected_origin: "https://app.example.com",
+        require_auth: false,
+        authenticated: false,
+    }
+    assert validate_ws_upgrade(bad_key) is .Rejected { status: 400u16, .. }
+
+    // CTL header injection -> 400.
+    let ctl_req = WsUpgradeRequest {
+        method: "GET",
+        headers: make_ws_headers("websocket\r\nX-Evil: 1", "upgrade", "13", rfc_key, "https://app.example.com", "app.example.com"),
+        expected_origin: "https://app.example.com",
+        require_auth: false,
+        authenticated: false,
+    }
+    assert validate_ws_upgrade(ctl_req) is .Rejected { status: 400u16, .. }
+
+    // Unauthenticated upgrade rejected with 401.
+    let unauth_req = WsUpgradeRequest {
+        method: "GET",
+        headers: make_ws_headers("websocket", "upgrade", "13", rfc_key, "https://app.example.com", "app.example.com"),
+        expected_origin: "https://app.example.com",
+        require_auth: true,
+        authenticated: false,
+    }
+    assert validate_ws_upgrade(unauth_req) is .Rejected { status: 401u16, .. }
+
+    // Cross-origin CSRF, null origin, missing expected origin, and Host fallback mismatch -> 403.
+    let csrf_req = WsUpgradeRequest {
+        method: "GET",
+        headers: make_ws_headers("websocket", "upgrade", "13", rfc_key, "https://evil.example.com", "app.example.com"),
+        expected_origin: "https://app.example.com",
+        require_auth: true,
+        authenticated: true,
+    }
+    assert validate_ws_upgrade(csrf_req) is .Rejected { status: 403u16, .. }
+
+    let null_req = WsUpgradeRequest {
+        method: "GET",
+        headers: make_ws_headers("websocket", "upgrade", "13", rfc_key, "null", "app.example.com"),
+        expected_origin: "https://app.example.com",
+        require_auth: false,
+        authenticated: false,
+    }
+    assert validate_ws_upgrade(null_req) is .Rejected { status: 403u16, .. }
+
+    let missing_orig = WsUpgradeRequest {
+        method: "GET",
+        headers: make_ws_headers("websocket", "upgrade", "13", rfc_key, "", "app.example.com"),
+        expected_origin: "https://app.example.com",
+        require_auth: false,
+        authenticated: false,
+    }
+    assert validate_ws_upgrade(missing_orig) is .Rejected { status: 403u16, .. }
+
+    let host_mismatch = WsUpgradeRequest {
+        method: "GET",
+        headers: make_ws_headers("websocket", "upgrade", "13", rfc_key, "https://evil.example.com", "app.example.com"),
+        expected_origin: "",
+        require_auth: false,
+        authenticated: false,
+    }
+    assert validate_ws_upgrade(host_mismatch) is .Rejected { status: 403u16, .. }
+}
+
+test "websocket frame state machine masking ping close fragmentation utf8 and bounds" {
+    // Masked TEXT accepted.
+    let st = WsConnState.default()
+    let f_hello = ws_encode_client(true, http.WS_OPCODE_TEXT, b"hello")
+    let out1 = st.feed(f_hello.view_of())
+    assert out1.close_error is .None
+    assert out1.consumed == f_hello.len()
+    assert out1.events.len() == 1u64
+    assert out1.events[0u64] is .TextMessage { text: "hello" }
+
+    // Unmasked client frame rejected with CLOSE 1002.
+    let st_unmasked = WsConnState.default()
+    let bad_unmasked = http.ws_encode_frame(true, http.WS_OPCODE_TEXT, b"oops", .None)
+    let out_um = st_unmasked.feed(bad_unmasked.view_of())
+    assert out_um.close_error is .Some(.UnmaskedClientFrame)
+    assert st_unmasked.is_closed()
+    let um_tx = st_unmasked.take_outbound()
+    match http.ws_decode_frame(um_tx.view_of(), 125u64) {
+        http.WsDecoded.Frame { frame, consumed } => {
+            let _ = consumed
+            assert !frame.masked && frame.opcode == http.WS_OPCODE_CLOSE
+            assert frame.payload.len() == 2u64
+            assert frame.payload[0u64] == 0x03u8 && frame.payload[1u64] == 0xeau8
+        }
+        _ => assert false,
+    }
+
+    // PING -> automatic unmasked server PONG reply.
+    let f_ping = ws_encode_client(true, http.WS_OPCODE_PING, b"beat")
+    let out_ping = st.feed(f_ping.view_of())
+    assert out_ping.close_error is .None
+    assert out_ping.events.len() == 1u64
+    assert out_ping.events[0u64] is .Ping { .. }
+    let pong_tx = st.take_outbound()
+    match http.ws_decode_frame(pong_tx.view_of(), 125u64) {
+        http.WsDecoded.Frame { frame, consumed } => {
+            let _ = consumed
+            assert !frame.masked && frame.opcode == http.WS_OPCODE_PONG
+            assert std.bytes.eq(frame.payload.view_of(), b"beat")
+        }
+        _ => assert false,
+    }
+
+    // Fragmentation reassembly with split multi-byte UTF-8 ("café" -> 0xc3 0xa9) and interleaved PING.
+    let frag_wire = std.bytes.Bytes.new()
+    http.ws_encode_frame_into(mut frag_wire, false, http.WS_OPCODE_TEXT, b"caf\xc3", .Some([1u8, 2u8, 3u8, 4u8]))
+    http.ws_encode_frame_into(mut frag_wire, true, http.WS_OPCODE_PING, b"mid", .Some([5u8, 6u8, 7u8, 8u8]))
+    http.ws_encode_frame_into(mut frag_wire, true, http.WS_OPCODE_CONTINUATION, b"\xa9", .Some([9u8, 10u8, 11u8, 12u8]))
+    let out_frag = st.feed(frag_wire.view_of())
+    assert out_frag.close_error is .None
+    assert out_frag.events.len() == 2u64
+    assert out_frag.events[0u64] is .Ping { .. }
+    assert out_frag.events[1u64] is .TextMessage { text: "café" }
+    let _ = st.take_outbound()
+
+    // CLOSE echo with valid RFC 6455 close code 1000 + reason.
+    let f_close = ws_encode_client(true, http.WS_OPCODE_CLOSE, b"\x03\xe8bye")
+    let out_close = st.feed(f_close.view_of())
+    assert out_close.close_error is .None
+    assert st.is_closed()
+    assert out_close.events.len() == 1u64
+    assert out_close.events[0u64] is .CloseReceived { code: .Some(1000u16), reason: "bye" }
+    let close_tx = st.take_outbound()
+    match http.ws_decode_frame(close_tx.view_of(), 125u64) {
+        http.WsDecoded.Frame { frame, consumed } => {
+            let _ = consumed
+            assert !frame.masked && frame.opcode == http.WS_OPCODE_CLOSE
+            assert std.bytes.eq(frame.payload.view_of(), b"\x03\xe8bye")
+        }
+        _ => assert false,
+    }
+    // Feeding after close returns ConnectionClosed.
+    let after = st.feed(f_ping.view_of())
+    assert after.close_error is .Some(.ConnectionClosed)
+
+    // Fragmentation max-message cap enforced.
+    let st_cap = WsConnState.new(WsConfig { max_frame_bytes: 16u64, max_message_bytes: 10u64, max_outbound_bytes: 128u64, require_masked: true })
+    let big_frag = std.bytes.Bytes.new()
+    http.ws_encode_frame_into(mut big_frag, false, http.WS_OPCODE_BINARY, b"123456", .Some([1u8, 1u8, 1u8, 1u8]))
+    http.ws_encode_frame_into(mut big_frag, true, http.WS_OPCODE_CONTINUATION, b"78901", .Some([2u8, 2u8, 2u8, 2u8]))
+    let out_cap = st_cap.feed(big_frag.view_of())
+    assert out_cap.close_error is .Some(.MessageTooLarge { .. })
+    assert st_cap.is_closed()
+
+    // Unexpected continuation rejected.
+    let st_cont = WsConnState.default()
+    let orphan_cont = ws_encode_client(true, http.WS_OPCODE_CONTINUATION, b"x")
+    assert st_cont.feed(orphan_cont.view_of()).close_error is .Some(.UnexpectedContinuation)
+
+    // Invalid UTF-8 rejected on unfragmented TEXT (with CLOSE 1007).
+    let st_utf8 = WsConnState.default()
+    let bad_utf8 = ws_encode_client(true, http.WS_OPCODE_TEXT, b"\xff\xfe")
+    assert st_utf8.feed(bad_utf8.view_of()).close_error is .Some(.InvalidUtf8)
+    let utf8_tx = st_utf8.take_outbound()
+    match http.ws_decode_frame(utf8_tx.view_of(), 125u64) {
+        http.WsDecoded.Frame { frame, consumed } => {
+            let _ = consumed
+            assert frame.opcode == http.WS_OPCODE_CLOSE
+            assert frame.payload.len() == 2u64
+            assert frame.payload[0u64] == 0x03u8 && frame.payload[1u64] == 0xefu8
+        }
+        _ => assert false,
+    }
+
+    // Invalid UTF-8 split across fragments rejected (with CLOSE 1007).
+    let st_futf8 = WsConnState.default()
+    let bad_futf8 = std.bytes.Bytes.new()
+    http.ws_encode_frame_into(mut bad_futf8, false, http.WS_OPCODE_TEXT, b"\xc3", .Some([3u8, 3u8, 3u8, 3u8]))
+    http.ws_encode_frame_into(mut bad_futf8, true, http.WS_OPCODE_CONTINUATION, b"\x28", .Some([4u8, 4u8, 4u8, 4u8]))
+    assert st_futf8.feed(bad_futf8.view_of()).close_error is .Some(.InvalidUtf8)
+
+    // Invalid close code 1005 rejected.
+    let st_code = WsConnState.default()
+    let bad_code = ws_encode_client(true, http.WS_OPCODE_CLOSE, b"\x03\xed")
+    assert st_code.feed(bad_code.view_of()).close_error is .Some(.InvalidCloseCode { code: 1005u16 })
+
+    // Bounded outbound queue enforced.
+    let st_q = WsConnState.new(WsConfig { max_frame_bytes: 1024u64, max_message_bytes: 1024u64, max_outbound_bytes: 10u64, require_masked: true })
+    assert st_q.send_text("hello") is .Ok(_) // 2 + 5 = 7 bytes
+    assert st_q.queued_outbound_bytes() == 7u64
+    assert st_q.send_text("world") is .Err(.OutboundQueueFull { .. })
+    let drained = st_q.take_outbound()
+    assert drained.len() == 7u64
+    assert st_q.queued_outbound_bytes() == 0u64
+}
+
+test "webhook supervisor single flight timeout backoff reset and drain" {
+    let sup = WebhookSupervisor.new(100u64, 500u64, 1000u64)
+    assert sup.should_spawn(0u64)
+    assert !sup.is_timed_out(0u64)
+
+    // Single-flight guard prevents overlapping spawn.
+    sup.mark_spawned(1000u64)
+    assert sup.inflight
+    assert !sup.should_spawn(5000u64)
+
+    // Timeout boundary and clock-regression safety.
+    assert !sup.is_timed_out(999u64)
+    assert !sup.is_timed_out(1499u64)
+    assert sup.is_timed_out(1500u64)
+    assert sup.is_timed_out(2000u64)
+
+    // Failure #1 -> 200ns backoff.
+    sup.mark_finished(false, 2000u64)
+    assert !sup.inflight
+    assert sup.failures == 1u32
+    assert sup.next_run_ns == 2200u64
+    assert !sup.should_spawn(2199u64)
+    assert sup.should_spawn(2200u64)
+
+    // Failure #2 -> 400ns backoff.
+    sup.mark_spawned(2200u64)
+    sup.mark_finished(false, 2300u64)
+    assert sup.failures == 2u32
+    assert sup.next_run_ns == 2700u64
+
+    // Failure #3 -> 800ns backoff.
+    sup.mark_spawned(2700u64)
+    sup.mark_finished(false, 2800u64)
+    assert sup.failures == 3u32
+    assert sup.next_run_ns == 3600u64
+
+    // Failure #4 -> capped at max_backoff_ns (1000ns, not 1600ns).
+    sup.mark_spawned(3600u64)
+    sup.mark_finished(false, 3700u64)
+    assert sup.failures == 4u32
+    assert sup.next_run_ns == 4700u64
+
+    // Huge failure count still saturates cleanly.
+    assert sup.compute_backoff_ns(1000000u32) == 1000u64
+
+    // Success resets failure counter and schedules regular interval.
+    sup.mark_spawned(4700u64)
+    sup.mark_finished(true, 4800u64)
+    assert sup.failures == 0u32
+    assert sup.next_run_ns == 4900u64
+    assert sup.should_spawn(4900u64)
+
+    // Drain stops spawning immediately while tracking inflight until finished.
+    sup.mark_spawned(5000u64)
+    sup.begin_drain()
+    assert !sup.should_spawn(99999u64)
+    assert !sup.is_idle_drained()
+    sup.mark_finished(true, 5100u64)
+    assert !sup.should_spawn(99999u64)
+    assert sup.is_idle_drained()
+}
+
+test "precompressed asset negotiation headers malformed rejection and traversal" {
+    // Prefer br over gz on equal weight when both exist.
+    let .Ok(sel_br) = select_precompressed_asset("js/app.js", "gzip, br", true, true) else { assert false; return }
+    assert sel_br.encoding is .Br
+    assert sel_br.path == "js/app.js.br"
+    assert sel_br.content_encoding == "br"
+    assert sel_br.vary == VARY_ACCEPT_ENCODING
+    let br_hdrs = sel_br.headers()
+    assert br_hdrs.len() == 2u64
+    assert br_hdrs[0u64].0 == "Content-Encoding" && br_hdrs[0u64].1 == "br"
+    assert br_hdrs[1u64].0 == "Vary" && br_hdrs[1u64].1 == "Accept-Encoding"
+
+    // Higher q prefers gz over br.
+    let .Ok(sel_gz) = select_precompressed_asset("js/app.js", "br;q=0.5, gzip;q=0.9", true, true) else { assert false; return }
+    assert sel_gz.encoding is .Gzip
+    assert sel_gz.path == "js/app.js.gz"
+    assert sel_gz.content_encoding == "gzip"
+
+    // Fallback to gz when br sidecar is absent.
+    let .Ok(sel_fb) = select_precompressed_asset("js/app.js", "br;q=1.0, gzip;q=0.2", false, true) else { assert false; return }
+    assert sel_fb.encoding is .Gzip
+
+    // x-gzip alias accepted as gzip.
+    let .Ok(sel_xgz) = select_precompressed_asset("css/site.css", "x-gzip", false, true) else { assert false; return }
+    assert sel_xgz.encoding is .Gzip
+
+    // q=0 strictly excludes br even when wildcard allows everything else.
+    let .Ok(sel_ex) = select_precompressed_asset("js/app.js", "br;q=0, *;q=0.8", true, true) else { assert false; return }
+    assert sel_ex.encoding is .Gzip
+
+    // *;q=0 forbids all unlisted encodings including identity.
+    let .Ok(sel_none) = select_precompressed_asset("js/app.js", "*;q=0", true, true) else { assert false; return }
+    assert sel_none.encoding is .Identity
+    assert !sel_none.identity_allowed
+    assert sel_none.headers().len() == 1u64
+
+    // Malformed / CTL headers ignored safely (identity, malformed_header == true).
+    let bad_headers = [
+        "br\r\nX-Inject: 1",
+        "br;q=1.5",
+        "br;q=0.1234",
+        "br;q = 0.5",
+        "br;q=abc",
+        "br;foo=bar",
+        "br, br;q=0",
+        "br;q=.5",
+        "gzip;q=01",
+    ]
+    let i: u64 = 0u64
+    while i < bad_headers.len() {
+        let .Ok(sel_bad) = select_precompressed_asset("js/app.js", bad_headers[i], true, true) else { assert false; return }
+        assert sel_bad.encoding is .Identity
+        assert sel_bad.malformed_header
+        assert sel_bad.content_encoding.is_empty()
+        assert sel_bad.vary == VARY_ACCEPT_ENCODING
+        i += 1u64
+    }
+
+    // Already-compressed files are never double-selected with sidecars.
+    let .Ok(sel_done) = select_precompressed_asset("js/app.js.gz", "br, gzip", true, true) else { assert false; return }
+    assert sel_done.encoding is .Identity
+
+    // Path traversal and dotfiles strictly rejected.
+    assert select_precompressed_asset("../secret.js", "br, gzip", true, true) is .Err(_)
+    assert select_precompressed_asset("css/../app.css", "br, gzip", true, true) is .Err(_)
+    assert select_precompressed_asset("/etc/passwd", "br, gzip", true, true) is .Err(_)
+    assert select_precompressed_asset("css\\app.css", "br, gzip", true, true) is .Err(_)
+    assert select_precompressed_asset(".env", "br, gzip", true, true) is .Err(_)
+    assert select_precompressed_asset("css/.hidden.css", "br, gzip", true, true) is .Err(_)
+    assert select_precompressed_asset(".git/config", "br, gzip", true, true) is .Err(_)
+
+    // Filesystem sidecar check via MemFs + real std.compress.gzip roundtrip.
+    let payload = b"body { color: black; background: white; font-size: 14px; }"
+    let gz_bytes = precompress_gzip(payload)
+    let gz_rt = std.compress.gzip.decompress(gz_bytes.view_of(), 4096u64)?
+    assert std.bytes.eq(gz_rt.view_of(), payload)
+
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/static/js")?
+        let raw_vec: Vec<u8> = Vec.new<u8>()
+        raw_vec.push_bytes(payload)
+        std.sys.Fs.write("/static/js/app.js", raw_vec)?
+        std.sys.Fs.write("/static/js/app.js.gz", gz_bytes)?
+        let .Ok(fs_sel) = select_precompressed_sidecar("/static/", "js/app.js", "br, gzip") else { assert false; return }
+        assert fs_sel.encoding is .Gzip
+        assert fs_sel.path == "js/app.js.gz"
+
+        let br_vec: Vec<u8> = Vec.new<u8>()
+        br_vec.push_bytes(b"fake-br")
+        std.sys.Fs.write("/static/js/app.js.br", br_vec)?
+        let .Ok(fs_br) = select_precompressed_sidecar("/static", "js/app.js", "br, gzip") else { assert false; return }
+        assert fs_br.encoding is .Br
+        assert fs_br.path == "js/app.js.br"
+        assert select_precompressed_sidecar("/static", "../secret", "br") is .Err(_)
+    }
+}

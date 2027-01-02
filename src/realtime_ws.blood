@@ -1,0 +1,940 @@
+/// RFC 6455 WebSocket upgrade handshake validator and frame state machine.
+/// Reuses Blood's installed `http.websocket_accept_key`, `http.ws_encode_frame_into`,
+/// `http.ws_decode_frame`, and `http.WS_OPCODE_*` APIs with strict server-side checks.
+namespace transfusion
+
+pub const WS_DEFAULT_MAX_FRAME_BYTES: u64 = 65536u64
+pub const WS_DEFAULT_MAX_MESSAGE_BYTES: u64 = 262144u64
+pub const WS_DEFAULT_MAX_OUTBOUND_BYTES: u64 = 524288u64
+
+pub const WS_CLOSE_NORMAL: u16 = 1000u16
+pub const WS_CLOSE_PROTOCOL_ERROR: u16 = 1002u16
+pub const WS_CLOSE_INVALID_DATA: u16 = 1007u16
+pub const WS_CLOSE_POLICY_VIOLATION: u16 = 1008u16
+pub const WS_CLOSE_TOO_BIG: u16 = 1009u16
+pub const WS_CLOSE_INTERNAL_ERROR: u16 = 1011u16
+
+/// Returns true for valid RFC 6455 §7.4.1 and IANA-registered (1012-1014) Close status codes.
+pub fn ws_is_valid_close_code(code: u16) -> bool {
+    (code >= 1000u16 && code <= 1003u16)
+        || (code >= 1007u16 && code <= 1014u16)
+        || (code >= 3000u16 && code <= 4999u16)
+}
+
+fn ws_is_ows(b: u8) -> bool {
+    b == ' ' || b == '\t'
+}
+
+fn ws_has_ctl(s: str) -> bool {
+    let i: u64 = 0u64
+    let n = s.len()
+    while i < n {
+        let b = s.byte(i)
+        if (b < 0x20u8 && b != '\t') || b == 0x7fu8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+fn ws_ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+fn ws_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    while i < s.len() {
+        out.push_byte(ws_ascii_lower_byte(s.byte(i)))
+        i += 1u64
+    }
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+fn ws_trim_ows(s: str) -> str {
+    let lo: u64 = 0u64
+    let hi = s.len()
+    while lo < hi && ws_is_ows(s.byte(lo)) { lo += 1u64 }
+    while hi > lo && ws_is_ows(s.byte(hi - 1u64)) { hi -= 1u64 }
+    if lo == 0u64 && hi == s.len() {
+        return s.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(hi - lo)
+    let i = lo
+    while i < hi {
+        out.push_byte(s.byte(i))
+        i += 1u64
+    }
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+fn ws_slice_str(s: str, from: u64, to: u64) -> str {
+    if from >= to || to > s.len() {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(to - from)
+    let i = from
+    while i < to {
+        out.push_byte(s.byte(i))
+        i += 1u64
+    }
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+fn ws_is_tchar(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '!' || b == '#' || b == '$' || b == '%' || b == '&'
+        || b == '\'' || b == '*' || b == '+' || b == '-' || b == '.'
+        || b == '^' || b == '_' || b == '`' || b == '|' || b == '~'
+}
+
+fn ws_header_has_token(value: str, expected_lower: str) -> bool {
+    let i: u64 = 0u64
+    let n = value.len()
+    while i < n {
+        while i < n && (ws_is_ows(value.byte(i)) || value.byte(i) == ',') {
+            i += 1u64
+        }
+        let start = i
+        while i < n && value.byte(i) != ',' {
+            i += 1u64
+        }
+        let end = i
+        while end > start && ws_is_ows(value.byte(end - 1u64)) {
+            end -= 1u64
+        }
+        if end > start {
+            let valid_tok = true
+            let j = start
+            while j < end {
+                if !ws_is_tchar(value.byte(j)) {
+                    valid_tok = false
+                    break
+                }
+                j += 1u64
+            }
+            if valid_tok && (end - start) == expected_lower.len() {
+                let matched = true
+                let k: u64 = 0u64
+                while k < expected_lower.len() {
+                    if ws_ascii_lower_byte(value.byte(start + k)) != expected_lower.byte(k) {
+                        matched = false
+                        break
+                    }
+                    k += 1u64
+                }
+                if matched {
+                    return true
+                }
+            }
+        }
+        if i < n && value.byte(i) == ',' {
+            i += 1u64
+        }
+    }
+    false
+}
+
+fn ws_parse_port(port_str: str) -> Option<u16> {
+    if port_str.is_empty() || port_str.len() > 5u64 {
+        return .None
+    }
+    let val: u32 = 0u32
+    let i: u64 = 0u64
+    while i < port_str.len() {
+        let b = port_str.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        val = val * 10u32 + (b - '0').to_u32()
+        i += 1u64
+    }
+    if val == 0u32 || val > 65535u32 {
+        return .None
+    }
+    .Some(val.to_u16())
+}
+
+fn ws_is_valid_host_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '-' || b == '.'
+}
+
+fn ws_is_valid_ipv6_byte(b: u8) -> bool {
+    (b >= '0' && b <= '9')
+        || (b >= 'a' && b <= 'f')
+        || (b >= 'A' && b <= 'F')
+        || b == ':' || b == '.'
+}
+
+fn ws_normalize_authority(raw_authority: str, default_port: Option<u16>) -> Option<str> {
+    let auth = ws_trim_ows(raw_authority)
+    if auth.is_empty() || ws_has_ctl(auth) {
+        return .None
+    }
+    let i: u64 = 0u64
+    while i < auth.len() {
+        let b = auth.byte(i)
+        if b == '@' || b == '/' || b == '?' || b == '#' || b == '\\' || b == ' ' || b == '\t' {
+            return .None
+        }
+        i += 1u64
+    }
+    let host_part = ""
+    let port_opt: Option<u16> = .None
+    if auth.byte(0u64) == '[' {
+        let close_idx: u64 = 0u64
+        let found = false
+        let j: u64 = 1u64
+        while j < auth.len() {
+            let b = auth.byte(j)
+            if b == ']' {
+                close_idx = j
+                found = true
+                break
+            }
+            if !ws_is_valid_ipv6_byte(b) {
+                return .None
+            }
+            j += 1u64
+        }
+        if !found || close_idx <= 1u64 {
+            return .None
+        }
+        host_part = ws_ascii_lower(ws_slice_str(auth, 0u64, close_idx + 1u64))
+        if close_idx + 1u64 < auth.len() {
+            if auth.byte(close_idx + 1u64) != ':' {
+                return .None
+            }
+            let p_str = ws_slice_str(auth, close_idx + 2u64, auth.len())
+            let .Some(p) = ws_parse_port(p_str) else { return .None }
+            port_opt = .Some(p)
+        }
+    } else {
+        let colon_idx: u64 = auth.len()
+        let j: u64 = 0u64
+        while j < auth.len() {
+            let b = auth.byte(j)
+            if b == ':' {
+                if colon_idx != auth.len() {
+                    return .None
+                }
+                colon_idx = j
+            } else if !ws_is_valid_host_byte(b) {
+                return .None
+            }
+            j += 1u64
+        }
+        if colon_idx == 0u64 {
+            return .None
+        }
+        host_part = ws_ascii_lower(ws_slice_str(auth, 0u64, colon_idx))
+        if colon_idx < auth.len() {
+            let p_str = ws_slice_str(auth, colon_idx + 1u64, auth.len())
+            let .Some(p) = ws_parse_port(p_str) else { return .None }
+            port_opt = .Some(p)
+        }
+    }
+    match port_opt {
+        .Some(p) => {
+            if default_port is .Some(dp) && p == dp {
+                .Some(host_part)
+            } else {
+                .Some("${host_part}:${p}")
+            }
+        }
+        .None => .Some(host_part),
+    }
+}
+
+struct WsParsedOrigin {
+    scheme: str
+    authority: str
+    canonical: str
+}
+
+fn ws_parse_origin(raw: str) -> Option<WsParsedOrigin> {
+    let trimmed = ws_trim_ows(raw)
+    if trimmed.is_empty() || ws_has_ctl(trimmed) {
+        return .None
+    }
+    let low = ws_ascii_lower(trimmed)
+    if low == "null" {
+        return .None
+    }
+    let scheme = ""
+    let rest_start: u64 = 0u64
+    let default_port: Option<u16> = .None
+    if low.starts_with("http://") {
+        scheme = "http"
+        rest_start = 7u64
+        default_port = .Some(80u16)
+    } else if low.starts_with("https://") {
+        scheme = "https"
+        rest_start = 8u64
+        default_port = .Some(443u16)
+    } else {
+        return .None
+    }
+    let rest = ws_slice_str(trimmed, rest_start, trimmed.len())
+    let .Some(authority) = ws_normalize_authority(rest, default_port) else { return .None }
+    .Some(WsParsedOrigin {
+        scheme: scheme.clone(),
+        authority: authority.clone(),
+        canonical: "${scheme}://${authority}",
+    })
+}
+
+/// Strict same-origin check normalizing scheme/host case and default ports (:80/:443).
+pub fn ws_origin_matches(origin: str, expected_origin: str) -> bool {
+    let .Some(got) = ws_parse_origin(origin) else { return false }
+    let .Some(exp) = ws_parse_origin(expected_origin) else { return false }
+    got.canonical == exp.canonical
+}
+
+fn ws_build_http_error(status: u16, status_text: str, reason: str) -> std.bytes.Bytes {
+    let body = "${reason}\n"
+    let raw = "HTTP/1.1 ${status} ${status_text}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    out.push_bytes(raw)
+    out
+}
+
+fn ws_build_101_response(accept_key: str) -> std.bytes.Bytes {
+    let raw = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept_key}\r\n\r\n"
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    out.push_bytes(raw)
+    out
+}
+
+/// Input describing an HTTP/1.1 WebSocket upgrade request.
+pub struct WsUpgradeRequest {
+    pub method: str
+    pub headers: Map<str, str>
+    pub expected_origin: str = ""
+    pub require_auth: bool = true
+    pub authenticated: bool = false
+}
+
+/// Result of `validate_ws_upgrade`: either `101 Switching Protocols` response bytes
+/// or a strict `400`/`401`/`403` HTTP/1.1 rejection response.
+pub enum WsUpgradeResult {
+    Accepted {
+        accept_key: str
+        response_bytes: std.bytes.Bytes
+    }
+    Rejected {
+        status: u16
+        reason: str
+        response_bytes: std.bytes.Bytes
+    }
+}
+
+fn ws_reject(status: u16, status_text: str, reason: str) -> WsUpgradeResult {
+    WsUpgradeResult.Rejected {
+        status,
+        reason: reason.clone(),
+        response_bytes: ws_build_http_error(status, status_text, reason),
+    }
+}
+
+fn ws_collect_header_values(headers: Map<str, str>, name_lower: str) -> Result<Vec<str>, str> {
+    let vals: Vec<str> = Vec.new<str>()
+    let keys = headers.keys()
+    let i: u64 = 0u64
+    while i < keys.len() {
+        let k = keys[i].clone()
+        if ws_ascii_lower(k.clone()) == name_lower {
+            if ws_has_ctl(k.clone()) {
+                return .Err("header name contains control characters")
+            }
+            let v_opt: Option<str> = try { .Some(headers.get(k)?) } catch { _ => .None }
+            if v_opt is .Some(v) {
+                if ws_has_ctl(v.clone()) {
+                    return .Err("header value contains control characters")
+                }
+                vals.push(v)
+            }
+        }
+        i += 1u64
+    }
+    .Ok(vals)
+}
+
+fn ws_single_header(headers: Map<str, str>, name_lower: str) -> Result<Option<str>, str> {
+    let vals = ws_collect_header_values(headers, name_lower)?
+    if vals.len() > 1u64 {
+        return .Err("duplicate header")
+    }
+    if vals.is_empty() {
+        return .Ok(.None)
+    }
+    .Ok(.Some(vals[0u64].clone()))
+}
+
+/// Validates an RFC 6455 HTTP/1.1 WebSocket upgrade handshake:
+/// - `method == "GET"` (else `400`)
+/// - no CTL characters or conflicting duplicate single-value headers (else `400`)
+/// - `Upgrade` includes `websocket` token, case-insensitive (else `400`)
+/// - `Connection` includes `upgrade` token, case-insensitive (else `400`)
+/// - `Sec-WebSocket-Version` is exactly `13` (else `400`)
+/// - `Sec-WebSocket-Key` is non-empty canonical 24-char base64 of 16 bytes via
+///   `http.websocket_accept_key` (else `400`)
+/// - auth guard when `require_auth && !authenticated` (else `401`)
+/// - same-origin CSRF check on `Origin` vs `expected_origin` (or vs `Host` if
+///   `expected_origin` is empty and `Origin` is present) (else `403`)
+pub fn validate_ws_upgrade(req: WsUpgradeRequest) -> WsUpgradeResult {
+    if req.method != "GET" {
+        return ws_reject(400u16, "Bad Request", "websocket upgrade requires GET")
+    }
+
+    let .Ok(upgrade_vals) = ws_collect_header_values(req.headers.clone(), "upgrade") else {
+        return ws_reject(400u16, "Bad Request", "invalid Upgrade header")
+    }
+    let has_ws_upgrade = false
+    let i: u64 = 0u64
+    while i < upgrade_vals.len() {
+        if ws_header_has_token(upgrade_vals[i].clone(), "websocket") {
+            has_ws_upgrade = true
+        }
+        i += 1u64
+    }
+    if !has_ws_upgrade {
+        return ws_reject(400u16, "Bad Request", "missing Upgrade: websocket")
+    }
+
+    let .Ok(conn_vals) = ws_collect_header_values(req.headers.clone(), "connection") else {
+        return ws_reject(400u16, "Bad Request", "invalid Connection header")
+    }
+    let has_conn_upgrade = false
+    let j: u64 = 0u64
+    while j < conn_vals.len() {
+        if ws_header_has_token(conn_vals[j].clone(), "upgrade") {
+            has_conn_upgrade = true
+        }
+        j += 1u64
+    }
+    if !has_conn_upgrade {
+        return ws_reject(400u16, "Bad Request", "missing Connection: upgrade")
+    }
+
+    let .Ok(ver_opt) = ws_single_header(req.headers.clone(), "sec-websocket-version") else {
+        return ws_reject(400u16, "Bad Request", "invalid Sec-WebSocket-Version header")
+    }
+    let .Some(ver_raw) = ver_opt else {
+        return ws_reject(400u16, "Bad Request", "missing Sec-WebSocket-Version")
+    }
+    if ws_trim_ows(ver_raw) != "13" {
+        return ws_reject(400u16, "Bad Request", "unsupported Sec-WebSocket-Version")
+    }
+
+    let .Ok(key_opt) = ws_single_header(req.headers.clone(), "sec-websocket-key") else {
+        return ws_reject(400u16, "Bad Request", "invalid Sec-WebSocket-Key header")
+    }
+    let .Some(key_raw) = key_opt else {
+        return ws_reject(400u16, "Bad Request", "missing Sec-WebSocket-Key")
+    }
+    let key_trimmed = ws_trim_ows(key_raw)
+    if key_trimmed.is_empty() {
+        return ws_reject(400u16, "Bad Request", "empty Sec-WebSocket-Key")
+    }
+    let accept_key = http.websocket_accept_key(key_trimmed)
+    if accept_key.is_empty() {
+        return ws_reject(400u16, "Bad Request", "invalid Sec-WebSocket-Key")
+    }
+
+    if req.require_auth && !req.authenticated {
+        return ws_reject(401u16, "Unauthorized", "authentication required for websocket")
+    }
+
+    let .Ok(origin_opt) = ws_single_header(req.headers.clone(), "origin") else {
+        return ws_reject(400u16, "Bad Request", "invalid Origin header")
+    }
+    let exp_origin = ws_trim_ows(req.expected_origin)
+    if !exp_origin.is_empty() {
+        let .Some(origin_val) = origin_opt else {
+            return ws_reject(403u16, "Forbidden", "missing Origin header")
+        }
+        if !ws_origin_matches(origin_val, exp_origin) {
+            return ws_reject(403u16, "Forbidden", "cross-origin websocket rejected")
+        }
+    } else if origin_opt is .Some(origin_val) {
+        let .Some(parsed_origin) = ws_parse_origin(origin_val) else {
+            return ws_reject(403u16, "Forbidden", "invalid Origin header")
+        }
+        let .Ok(host_opt) = ws_single_header(req.headers.clone(), "host") else {
+            return ws_reject(400u16, "Bad Request", "invalid Host header")
+        }
+        let .Some(host_val) = host_opt else {
+            return ws_reject(403u16, "Forbidden", "missing Host header for Origin check")
+        }
+        let default_port = if parsed_origin.scheme == "https" {
+            Option.Some(443u16)
+        } else {
+            Option.Some(80u16)
+        }
+        let .Some(norm_host) = ws_normalize_authority(host_val, default_port) else {
+            return ws_reject(403u16, "Forbidden", "invalid Host header")
+        }
+        if parsed_origin.authority != norm_host {
+            return ws_reject(403u16, "Forbidden", "cross-origin websocket rejected")
+        }
+    }
+
+    WsUpgradeResult.Accepted {
+        accept_key: accept_key.clone(),
+        response_bytes: ws_build_101_response(accept_key),
+    }
+}
+
+/// Limits and policy for `WsConnState`.
+pub struct WsConfig {
+    pub max_frame_bytes: u64 = WS_DEFAULT_MAX_FRAME_BYTES
+    pub max_message_bytes: u64 = WS_DEFAULT_MAX_MESSAGE_BYTES
+    pub max_outbound_bytes: u64 = WS_DEFAULT_MAX_OUTBOUND_BYTES
+    pub require_masked: bool = true
+}
+
+/// Application-facing events emitted when feeding inbound bytes to `WsConnState`.
+pub enum WsInboundEvent {
+    TextMessage { text: str }
+    BinaryMessage { data: Vec<u8> }
+    Ping { payload: Vec<u8> }
+    Pong { payload: Vec<u8> }
+    CloseReceived { code: Option<u16>, reason: str }
+}
+
+/// Protocol or resource error raised while stepping `WsConnState`.
+pub enum WsStepError {
+    UnmaskedClientFrame
+    UnexpectedContinuation
+    ExpectedContinuation
+    InvalidControlFrame
+    InvalidCloseCode { code: u16 }
+    InvalidUtf8
+    FrameTooLarge { len: u64, max: u64 }
+    MessageTooLarge { len: u64, max: u64 }
+    OutboundQueueFull { queued: u64, add: u64, max: u64 }
+    MalformedFrame
+    ConnectionClosed
+}
+
+/// Result of one `WsConnState.feed` call.
+pub struct WsStepOutput {
+    pub consumed: u64
+    pub events: Vec<WsInboundEvent>
+    pub close_error: Option<WsStepError> = .None
+}
+
+/// Stateful RFC 6455 server-side frame state machine.
+/// Enforces client masking, fragmentation reassembly with strict byte caps,
+/// UTF-8 validation on text/close frames, automatic `PING`→`PONG` replies,
+/// `CLOSE` echo with valid close-code checking, and bounded outbound queuing.
+pub struct WsConnState {
+    config: WsConfig
+    frag_opcode: Option<u8>
+    frag_buf: Vec<u8>
+    outbound: std.bytes.Bytes
+    close_sent: bool
+    close_received: bool
+    closed: bool
+}
+
+/// Creates a new server-side WebSocket connection state machine.
+pub fn WsConnState.new(config: WsConfig) -> WsConnState {
+    WsConnState {
+        config: WsConfig {
+            max_frame_bytes: config.max_frame_bytes,
+            max_message_bytes: config.max_message_bytes,
+            max_outbound_bytes: config.max_outbound_bytes,
+            require_masked: config.require_masked,
+        },
+        frag_opcode: .None,
+        frag_buf: Vec.new<u8>(),
+        outbound: std.bytes.Bytes.new(),
+        close_sent: false,
+        close_received: false,
+        closed: false,
+    }
+}
+
+/// Creates a server-side WebSocket connection state machine with default RFC 6455 limits.
+pub fn WsConnState.default() -> WsConnState {
+    WsConnState.new(WsConfig {})
+}
+
+pub fn WsConnState.is_closed(state: WsConnState) -> bool {
+    state.closed
+}
+
+pub fn WsConnState.queued_outbound_bytes(state: WsConnState) -> u64 {
+    state.outbound.len()
+}
+
+/// Drains and returns all queued unmasked outbound server frame bytes.
+pub fn WsConnState.take_outbound(mut state: WsConnState) -> std.bytes.Bytes {
+    let out = state.outbound.clone()
+    state.outbound.clear()
+    out
+}
+
+fn ws_encoded_frame_len(payload_len: u64) -> Option<u64> {
+    let header_len = if payload_len < 126u64 {
+        2u64
+    } else if payload_len <= 0xffffu64 {
+        4u64
+    } else {
+        10u64
+    }
+    if payload_len > (0xffffffffffffffffu64 - header_len) {
+        return .None
+    }
+    .Some(header_len + payload_len)
+}
+
+fn ws_enqueue_server_frame(mut state: WsConnState, fin: bool, opcode: u8, payload: [u8]) -> Result<(), WsStepError> {
+    let queued = state.outbound.len()
+    let max_out = state.config.max_outbound_bytes
+    let .Some(add) = ws_encoded_frame_len(payload.len()) else {
+        return .Err(.OutboundQueueFull { queued, add: max_out, max: max_out })
+    }
+    if add > max_out || queued > max_out - add {
+        return .Err(.OutboundQueueFull { queued, add, max: max_out })
+    }
+    http.ws_encode_frame_into(mut state.outbound, fin, opcode, payload, .None)
+    .Ok(())
+}
+
+fn ws_enqueue_close_code(mut state: WsConnState, code: u16) -> Result<(), WsStepError> {
+    let payload: [u8; 2] = [((code >> 8) & 0xffu16).to_u8(), (code & 0xffu16).to_u8()]
+    let res = ws_enqueue_server_frame(mut state, true, http.WS_OPCODE_CLOSE, payload)
+    state.close_sent = true
+    res
+}
+
+fn ws_fail_and_close(mut state: WsConnState, close_code: u16, err: WsStepError) -> WsStepError {
+    state.frag_opcode = .None
+    state.frag_buf.clear()
+    if !state.close_sent {
+        let _ = ws_enqueue_close_code(mut state, close_code)
+        state.close_sent = true
+    }
+    state.closed = true
+    err
+}
+
+/// Inspects a frame that `http.ws_decode_frame` rejected as `Malformed` so the state
+/// machine can emit RFC 6455 §7.4 close code 1007 for invalid UTF-8 and report exact errors.
+fn ws_classify_malformed(rx: [u8], max_payload: u64, require_masked: bool) -> (u16, WsStepError) {
+    if rx.len() < 2u64 {
+        return (WS_CLOSE_PROTOCOL_ERROR, .MalformedFrame)
+    }
+    let b0 = rx[0u64]
+    let b1 = rx[1u64]
+    if (b0 & 0x70u8) != 0u8 {
+        return (WS_CLOSE_PROTOCOL_ERROR, .MalformedFrame)
+    }
+    let fin = (b0 & 0x80u8) != 0u8
+    let opcode = b0 & 0x0fu8
+    if opcode > 0x0au8 || (opcode >= 0x03u8 && opcode <= 0x07u8) {
+        return (WS_CLOSE_PROTOCOL_ERROR, .MalformedFrame)
+    }
+    let masked = (b1 & 0x80u8) != 0u8
+    if require_masked && !masked {
+        return (WS_CLOSE_PROTOCOL_ERROR, .UnmaskedClientFrame)
+    }
+    let len7 = b1 & 0x7fu8
+    let at: u64 = 2u64
+    let plen: u64 = if len7 < 126u8 {
+        len7.to_u64()
+    } else if len7 == 126u8 {
+        if rx.len() < 4u64 { return (WS_CLOSE_PROTOCOL_ERROR, .MalformedFrame) }
+        at = 4u64
+        (rx[2u64].to_u64() << 8) | rx[3u64].to_u64()
+    } else {
+        if rx.len() < 10u64 { return (WS_CLOSE_PROTOCOL_ERROR, .MalformedFrame) }
+        let v = std.bytes.load_u64_be(rx, 2u64)
+        if (v >> 63) != 0u64 { return (WS_CLOSE_PROTOCOL_ERROR, .MalformedFrame) }
+        at = 10u64
+        v
+    }
+    if len7 == 126u8 && plen < 126u64 {
+        return (WS_CLOSE_PROTOCOL_ERROR, .MalformedFrame)
+    }
+    if len7 == 127u8 && plen <= 0xffffu64 {
+        return (WS_CLOSE_PROTOCOL_ERROR, .MalformedFrame)
+    }
+    if opcode >= 0x08u8 && (!fin || plen > 125u64) {
+        return (WS_CLOSE_PROTOCOL_ERROR, .InvalidControlFrame)
+    }
+    if opcode == http.WS_OPCODE_CLOSE && plen == 1u64 {
+        return (WS_CLOSE_PROTOCOL_ERROR, .InvalidControlFrame)
+    }
+    if plen > max_payload {
+        return (WS_CLOSE_TOO_BIG, .FrameTooLarge { len: plen, max: max_payload })
+    }
+    let key: [u8; 4] = [0u8; 4]
+    if masked {
+        if rx.len() < at + 4u64 { return (WS_CLOSE_PROTOCOL_ERROR, .MalformedFrame) }
+        key = [rx[at], rx[at + 1u64], rx[at + 2u64], rx[at + 3u64]]
+        at += 4u64
+    }
+    if at > rx.len() || plen > rx.len() - at {
+        return (WS_CLOSE_PROTOCOL_ERROR, .MalformedFrame)
+    }
+    let payload: Vec<u8> = Vec.with_capacity(plen)
+    let i: u64 = 0u64
+    while i < plen {
+        let raw_b = rx[at + i]
+        payload.push(if masked { raw_b ^ key[i & 3u64] } else { raw_b })
+        i += 1u64
+    }
+    if opcode == http.WS_OPCODE_CLOSE && plen >= 2u64 {
+        let code: u16 = (payload[0u64].to_u16() << 8) | payload[1u64].to_u16()
+        if !ws_is_valid_close_code(code) {
+            return (WS_CLOSE_PROTOCOL_ERROR, .InvalidCloseCode { code })
+        }
+        if plen > 2u64 && !std.bytes.is_valid_utf8(payload.view_of()[2u64..plen]) {
+            return (WS_CLOSE_INVALID_DATA, .InvalidUtf8)
+        }
+    }
+    if opcode == http.WS_OPCODE_TEXT && fin && !std.bytes.is_valid_utf8(payload.view_of()) {
+        return (WS_CLOSE_INVALID_DATA, .InvalidUtf8)
+    }
+    (WS_CLOSE_PROTOCOL_ERROR, .MalformedFrame)
+}
+
+/// Queues an unmasked server TEXT frame.
+pub fn WsConnState.send_text(mut state: WsConnState, text: str) -> Result<(), WsStepError> {
+    if state.closed || state.close_sent {
+        return .Err(.ConnectionClosed)
+    }
+    let raw: [u8] = text
+    if raw.len() > state.config.max_message_bytes {
+        return .Err(.MessageTooLarge { len: raw.len(), max: state.config.max_message_bytes })
+    }
+    ws_enqueue_server_frame(mut state, true, http.WS_OPCODE_TEXT, raw)
+}
+
+/// Queues an unmasked server BINARY frame.
+pub fn WsConnState.send_binary(mut state: WsConnState, data: [u8]) -> Result<(), WsStepError> {
+    if state.closed || state.close_sent {
+        return .Err(.ConnectionClosed)
+    }
+    if data.len() > state.config.max_message_bytes {
+        return .Err(.MessageTooLarge { len: data.len(), max: state.config.max_message_bytes })
+    }
+    ws_enqueue_server_frame(mut state, true, http.WS_OPCODE_BINARY, data)
+}
+
+/// Queues an unmasked server PING control frame (payload ≤ 125 bytes).
+pub fn WsConnState.send_ping(mut state: WsConnState, payload: [u8]) -> Result<(), WsStepError> {
+    if state.closed || state.close_sent {
+        return .Err(.ConnectionClosed)
+    }
+    if payload.len() > 125u64 {
+        return .Err(.InvalidControlFrame)
+    }
+    ws_enqueue_server_frame(mut state, true, http.WS_OPCODE_PING, payload)
+}
+
+/// Queues an unmasked server CLOSE frame after validating code, UTF-8, and ≤ 125-byte cap.
+pub fn WsConnState.send_close(mut state: WsConnState, code: Option<u16>, reason: str) -> Result<(), WsStepError> {
+    if state.closed || state.close_sent {
+        return .Err(.ConnectionClosed)
+    }
+    let payload: Vec<u8> = Vec.new<u8>()
+    match code {
+        .Some(c) => {
+            if !ws_is_valid_close_code(c) {
+                return .Err(.InvalidCloseCode { code: c })
+            }
+            if reason.len() > 123u64 {
+                return .Err(.InvalidControlFrame)
+            }
+            let rb: [u8] = reason
+            if !std.bytes.is_valid_utf8(rb) {
+                return .Err(.InvalidUtf8)
+            }
+            payload.push(((c >> 8) & 0xffu16).to_u8())
+            payload.push((c & 0xffu16).to_u8())
+            payload.push_bytes(rb)
+        }
+        .None => {
+            if !reason.is_empty() {
+                return .Err(.InvalidControlFrame)
+            }
+        }
+    }
+    ws_enqueue_server_frame(mut state, true, http.WS_OPCODE_CLOSE, payload.view_of())?
+    state.close_sent = true
+    state.closed = true
+    .Ok(())
+}
+
+/// Feeds inbound client bytes through RFC 6455 decoding and state validation.
+/// Returns bytes consumed from `rx`, emitted application/control events, and any
+/// terminal protocol error (having already queued an appropriate server `CLOSE` frame).
+pub fn WsConnState.feed(mut state: WsConnState, rx: [u8]) -> WsStepOutput {
+    let events: Vec<WsInboundEvent> = Vec.new<WsInboundEvent>()
+    let offset: u64 = 0u64
+    let close_error: Option<WsStepError> = .None
+
+    if state.closed && !rx.is_empty() {
+        return WsStepOutput {
+            consumed: 0u64,
+            events,
+            close_error: .Some(.ConnectionClosed),
+        }
+    }
+
+    while offset < rx.len() {
+        if state.closed {
+            break
+        }
+        let slice = rx[offset..rx.len()]
+        match http.ws_decode_frame(slice, state.config.max_frame_bytes) {
+            http.WsDecoded.Incomplete => {
+                break
+            }
+            http.WsDecoded.TooLarge { len, max } => {
+                close_error = .Some(ws_fail_and_close(mut state, WS_CLOSE_TOO_BIG, .FrameTooLarge { len, max }))
+                break
+            }
+            http.WsDecoded.Malformed => {
+                let (close_code, err) = ws_classify_malformed(slice, state.config.max_frame_bytes, state.config.require_masked)
+                close_error = .Some(ws_fail_and_close(mut state, close_code, err))
+                break
+            }
+            http.WsDecoded.Frame { frame, consumed } => {
+                if state.config.require_masked && !frame.masked {
+                    close_error = .Some(ws_fail_and_close(mut state, WS_CLOSE_PROTOCOL_ERROR, .UnmaskedClientFrame))
+                    break
+                }
+                offset += consumed
+                if frame.opcode == http.WS_OPCODE_PING {
+                    if !frame.fin || frame.payload.len() > 125u64 {
+                        close_error = .Some(ws_fail_and_close(mut state, WS_CLOSE_PROTOCOL_ERROR, .InvalidControlFrame))
+                        break
+                    }
+                    let ping_copy = frame.payload.clone()
+                    events.push(.Ping { payload: ping_copy })
+                    if !state.close_sent {
+                        if ws_enqueue_server_frame(mut state, true, http.WS_OPCODE_PONG, frame.payload.view_of()) is .Err(qerr) {
+                            close_error = .Some(ws_fail_and_close(mut state, WS_CLOSE_INTERNAL_ERROR, qerr))
+                            break
+                        }
+                    }
+                } else if frame.opcode == http.WS_OPCODE_PONG {
+                    if !frame.fin || frame.payload.len() > 125u64 {
+                        close_error = .Some(ws_fail_and_close(mut state, WS_CLOSE_PROTOCOL_ERROR, .InvalidControlFrame))
+                        break
+                    }
+                    events.push(.Pong { payload: frame.payload })
+                } else if frame.opcode == http.WS_OPCODE_CLOSE {
+                    let plen = frame.payload.len()
+                    if !frame.fin || plen > 125u64 || plen == 1u64 {
+                        close_error = .Some(ws_fail_and_close(mut state, WS_CLOSE_PROTOCOL_ERROR, .InvalidControlFrame))
+                        break
+                    }
+                    let code_opt: Option<u16> = .None
+                    let reason = ""
+                    if plen >= 2u64 {
+                        let code: u16 = (frame.payload[0u64].to_u16() << 8) | frame.payload[1u64].to_u16()
+                        if !ws_is_valid_close_code(code) {
+                            close_error = .Some(ws_fail_and_close(mut state, WS_CLOSE_PROTOCOL_ERROR, .InvalidCloseCode { code }))
+                            break
+                        }
+                        code_opt = .Some(code)
+                        if plen > 2u64 {
+                            let reason_bytes = frame.payload.view_of()[2u64..plen]
+                            if !std.bytes.is_valid_utf8(reason_bytes) {
+                                close_error = .Some(ws_fail_and_close(mut state, WS_CLOSE_INVALID_DATA, .InvalidUtf8))
+                                break
+                            }
+                            reason = std.bytes.to_str(reason_bytes) ?? ""
+                        }
+                    }
+                    events.push(.CloseReceived { code: code_opt, reason })
+                    if !state.close_sent {
+                        if ws_enqueue_server_frame(mut state, true, http.WS_OPCODE_CLOSE, frame.payload.view_of()) is .Err(qerr) {
+                            close_error = .Some(qerr)
+                        }
+                        state.close_sent = true
+                    }
+                    state.close_received = true
+                    state.closed = true
+                    state.frag_opcode = .None
+                    state.frag_buf.clear()
+                    break
+                } else if frame.opcode == http.WS_OPCODE_TEXT || frame.opcode == http.WS_OPCODE_BINARY {
+                    if state.frag_opcode is .Some(_) {
+                        close_error = .Some(ws_fail_and_close(mut state, WS_CLOSE_PROTOCOL_ERROR, .ExpectedContinuation))
+                        break
+                    }
+                    let plen = frame.payload.len()
+                    if plen > state.config.max_message_bytes {
+                        close_error = .Some(ws_fail_and_close(mut state, WS_CLOSE_TOO_BIG, .MessageTooLarge { len: plen, max: state.config.max_message_bytes }))
+                        break
+                    }
+                    if frame.fin {
+                        if frame.opcode == http.WS_OPCODE_TEXT {
+                            if !std.bytes.is_valid_utf8(frame.payload.view_of()) {
+                                close_error = .Some(ws_fail_and_close(mut state, WS_CLOSE_INVALID_DATA, .InvalidUtf8))
+                                break
+                            }
+                            let text = std.bytes.to_str(frame.payload.view_of()) ?? ""
+                            events.push(.TextMessage { text })
+                        } else {
+                            events.push(.BinaryMessage { data: frame.payload })
+                        }
+                    } else {
+                        state.frag_opcode = .Some(frame.opcode)
+                        state.frag_buf = frame.payload
+                    }
+                } else if frame.opcode == http.WS_OPCODE_CONTINUATION {
+                    let .Some(start_op) = state.frag_opcode else {
+                        close_error = .Some(ws_fail_and_close(mut state, WS_CLOSE_PROTOCOL_ERROR, .UnexpectedContinuation))
+                        break
+                    }
+                    let add_len = frame.payload.len()
+                    let cur_len = state.frag_buf.len()
+                    if add_len > state.config.max_message_bytes || cur_len > state.config.max_message_bytes - add_len {
+                        close_error = .Some(ws_fail_and_close(mut state, WS_CLOSE_TOO_BIG, .MessageTooLarge { len: state.config.max_message_bytes + 1u64, max: state.config.max_message_bytes }))
+                        break
+                    }
+                    state.frag_buf.push_bytes(frame.payload.view_of())
+                    if frame.fin {
+                        let full = state.frag_buf.clone()
+                        state.frag_buf.clear()
+                        state.frag_opcode = .None
+                        if start_op == http.WS_OPCODE_TEXT {
+                            if !std.bytes.is_valid_utf8(full.view_of()) {
+                                close_error = .Some(ws_fail_and_close(mut state, WS_CLOSE_INVALID_DATA, .InvalidUtf8))
+                                break
+                            }
+                            let text = std.bytes.to_str(full.view_of()) ?? ""
+                            events.push(.TextMessage { text })
+                        } else {
+                            events.push(.BinaryMessage { data: full })
+                        }
+                    }
+                } else {
+                    close_error = .Some(ws_fail_and_close(mut state, WS_CLOSE_PROTOCOL_ERROR, .MalformedFrame))
+                    break
+                }
+            }
+        }
+    }
+
+    WsStepOutput {
+        consumed: offset,
+        events,
+        close_error,
+    }
+}

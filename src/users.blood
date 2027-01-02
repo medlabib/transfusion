@@ -92,6 +92,36 @@ pub fn is_superuser_role(role: str) -> bool {
     role == "admin"
 }
 
+/// Django-style `AUTH_USER_MODEL` descriptor enabling swappable user table/column mappings.
+pub struct AuthUserSpec {
+    pub user_table: str
+    pub username_col: str
+    pub email_col: str
+    pub active_col: str
+    pub role_col: str
+}
+
+pub fn default_auth_user_spec() -> AuthUserSpec {
+    AuthUserSpec {
+        user_table: "transfusion_users",
+        username_col: "username",
+        email_col: "email",
+        active_col: "is_active",
+        role_col: "role",
+    }
+}
+
+pub fn AuthUserSpec.validate(spec: AuthUserSpec) -> Result<(), str> {
+    if !transfusion_orm.is_safe_ident(spec.user_table)
+        || !transfusion_orm.is_safe_ident(spec.username_col)
+        || !transfusion_orm.is_safe_ident(spec.email_col)
+        || !transfusion_orm.is_safe_ident(spec.active_col)
+        || !transfusion_orm.is_safe_ident(spec.role_col) {
+        return .Err("AuthUserSpec contains unsafe SQL identifier")
+    }
+    .Ok(())
+}
+
 pub fn is_valid_username(name: str) -> bool {
     let n = name.len()
     if n < 2u64 || n > 64u64 { return false }

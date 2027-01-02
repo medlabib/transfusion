@@ -1,0 +1,88 @@
+namespace transfusion
+
+test "template {% static %} resolves hashed paths from StaticManifest" {
+    let sha = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+    let .Ok(manifest) = StaticManifest.from_json("{\"version\":1,\"assets\":{\"css/site.css\":\"__tf_hashed/${sha}/css/site.css\"}}") else { assert false; return }
+    let ctx = TemplateContext.new()
+    ctx.set_static_manifest(manifest)
+    assert render_template_str("{% static 'css/site.css' %}|{% static 'js/app.js' %}", ctx) == .Ok("/static/__tf_hashed/${sha}/css/site.css|/static/js/app.js")
+}
+
+test "DRF browsable HTML, throttle, custom @action, and nested relation serialization" {
+    let ser = DrfSerializer { fields: ["title"], read_only_fields: [], write_only_fields: [], required_fields: [] }
+    let cells = Map.new<str, str>()
+    cells.insert("title", "Hello")
+    let nested = ser.serialize_row_with_relations(1i64, cells, [("author", "{\"id\":7,\"name\":\"Ada\"}")])
+    assert nested == "{\"id\":1,\"title\":\"Hello\",\"author\":{\"id\":7,\"name\":\"Ada\"}}"
+
+    let th = DrfThrottleConfig { scope: "anon", max_requests: 5u64, window_s: 60u64 }
+    assert drf_check_throttle(th, 4u64) is .Ok(_)
+    let limited = drf_check_throttle(th, 5u64)
+    assert limited is .Err(_)
+    if limited is .Err(resp) {
+        assert resp.status == 429u16
+        assert resp.headers.len() == 1u64 && resp.headers[0].0 == "Retry-After" && resp.headers[0].1 == "60"
+    }
+
+    let dr = DrfRouter.new("/api/v2")
+    let r = UrlRouter.new()
+    assert dr.mount_action(mut r, DrfCustomAction { prefix: "posts", action_name: "publish", method: "POST", detail: true, handler_tag: "posts_publish" }) is .Ok(_)
+    assert r.reverse("posts-publish", [("id", "3")]) == .Some("/api/v2/posts/3/publish")
+
+    let html_api = drf_render_browsable_html("Posts", "GET", "/api/v2/posts", 200u16, "[{\"x\":\"<script>\"}]", "/api/v2/posts?page=1", "/api/v2/posts?page=3")
+    assert html_api.contains("&lt;script&gt;") && !html_api.contains("<script>")
+    assert html_api.contains("Previous") && html_api.contains("Next")
+}
+
+test "batched select_related graph hydration, data migrations, auto_rebuild, datalist widget, and AuthUserSpec" {
+    assert default_auth_user_spec().validate() is .Ok(_)
+    let bad_user_spec = AuthUserSpec { user_table: "users; DROP TABLE x", username_col: "u", email_col: "e", active_col: "a", role_col: "r" }
+    assert bad_user_spec.validate() is .Err(_)
+
+    let dl = render_fk_datalist_html("project_id", "Project", "1", [(1i64, "Alpha <1>"), (2i64, "Beta")], "Pick parent", .None)
+    assert dl.contains("<datalist") && dl.contains("Alpha &lt;1&gt;") && !dl.contains("<script")
+
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let db = bsqlite.Database.open_writer("/parity_complete.db", "")?
+        defer bsqlite.Database.close(move db)
+        let _ = migrate(mut db)?
+
+        // Idempotent data migration runs once and skips on repeat.
+        let steps = [DataMigrationStep { id: "0001_seed", app_label: "workspace", description: "seed project", sql: "INSERT INTO projects (name, slug, description, tenant_id, created_at, updated_at) VALUES ('Seeded', 'seeded', 'from data migration', 'default', 0, 0)" }]
+        assert apply_data_migrations(mut db, steps) == .Ok(1u64)
+        assert apply_data_migrations(mut db, steps) == .Ok(0u64)
+
+        // Batched select_related loads parent project map without N+1.
+        let _ = db.exec("INSERT INTO items (project_id, title, status, priority, notes, tenant_id, created_at, updated_at) VALUES (1, 'Task', 'open', 2, '', 'default', 0, 0)")?
+        let reg = default_app_registry()
+        let .Some(item_spec) = reg.find_model("workspace", "items") else { assert false; return }
+        let .Ok(list_res) = registry_list_rows(mut db, item_spec, "default", "", Map.new<str, str>(), "id", 1u64, 10u64, "") else { assert false; return }
+        let graph = registry_select_related_rows(mut db, item_spec, "default", list_res.rows.view_of(), ["project_id"])
+        assert graph.len() == 1u64
+        let .Some(pmap) = graph[0].related.lookup("project_id") else { assert false; return }
+        assert pmap.lookup("name") == .Some("Seeded")
+
+        // auto_rebuild_table_if_needed refuses destructive change unless explicitly opted in.
+        let old_m = transfusion_orm.Model {
+            table: "temp_ar",
+            fields: [
+                transfusion_orm.Field { name: "id", kind: .Integer, primary_key: true, autoincrement: true },
+                transfusion_orm.Field { name: "keep_col", kind: .Text },
+                transfusion_orm.Field { name: "drop_col", kind: .Text },
+            ],
+        }
+        let new_m = transfusion_orm.Model {
+            table: "temp_ar",
+            fields: [
+                transfusion_orm.Field { name: "id", kind: .Integer, primary_key: true, autoincrement: true },
+                transfusion_orm.Field { name: "keep_col", kind: .Text },
+            ],
+        }
+        if old_m.create_table_sql(.Sqlite) is .Ok(ddl) {
+            let _ = db.exec(ddl)?
+            let _ = db.exec("INSERT INTO temp_ar (keep_col, drop_col) VALUES ('ok', 'bye')")?
+            assert auto_rebuild_table_if_needed(mut db, old_m.clone(), new_m.clone(), false) is .Err(_)
+            assert auto_rebuild_table_if_needed(mut db, old_m, new_m, true) == .Ok(true)
+        }
+    }
+}

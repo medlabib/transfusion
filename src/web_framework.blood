@@ -724,6 +724,7 @@ pub struct TemplateContext {
     priv router: UrlRouter
     priv csrf_token: str
     priv filters: Vec<(str, fn(str, str) -> str)>
+    priv static_manifest: Map<str, str>
 }
 
 pub fn TemplateContext.new() -> TemplateContext {
@@ -735,7 +736,12 @@ pub fn TemplateContext.new() -> TemplateContext {
         router: UrlRouter.new(),
         csrf_token: "",
         filters: Vec.new<(str, fn(str, str) -> str)>(),
+        static_manifest: Map.new<str, str>(),
     }
+}
+
+pub fn TemplateContext.set_static_manifest(mut ctx: TemplateContext, manifest: StaticManifest) {
+    ctx.static_manifest = manifest.assets.clone()
 }
 
 pub fn TemplateContext.set(mut ctx: TemplateContext, key: str, val: str) {
@@ -1328,7 +1334,8 @@ fn template_static(args: str, ctx: TemplateContext, bindings: [(str, TemplateVal
     if words.len() != 1u64 { return .Err("expected one static asset path") }
     let raw = template_value_text(template_operand(words[0], ctx, bindings))
     let rel = validate_safe_rel_path(raw)?
-    let parts = rel.split("/")
+    let resolved = ctx.static_manifest.lookup(rel) ?? rel
+    let parts = resolved.split("/")
     let out = std.bytes.Bytes.new()
     out.push_str("/static/")
     for i: u64 in 0..parts.len() {

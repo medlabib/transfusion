@@ -728,3 +728,35 @@ pub fn render_date_hierarchy_html(base_url: str, field_name: str, options: [str]
     out.push_str("</nav>")
     out.to_str() ?? ""
 }
+
+/// Renders a zero-JS searchable ForeignKey autocomplete input using native HTML5 `<datalist>`
+/// (CSP-safe, keyboard-accessible, no inline script).
+pub fn render_fk_datalist_html(
+    field_name: str,
+    label: str,
+    cur_val: str,
+    opts: [(i64, str)],
+    help_text: str,
+    err_opt: Option<str>,
+) -> str {
+    let id_attr = "id_${html.escape_attr(field_name)}"
+    let list_id = "dl_${html.escape_attr(field_name)}"
+    let out = std.bytes.Bytes.new()
+    out.push_str("<div class=\"field\"><label for=\"${id_attr}\">${html.escape_text(label)}</label>")
+    if !help_text.is_empty() {
+        out.push_str("<span class=\"hint\">${html.escape_text(help_text)}</span>")
+    }
+    out.push_str("<input id=\"${id_attr}\" type=\"text\" list=\"${list_id}\" name=\"${html.escape_attr(field_name)}\" value=\"${html.escape_attr(cur_val)}\" autocomplete=\"off\">")
+    out.push_str("<datalist id=\"${list_id}\">")
+    for i: u64 in 0..opts.len() {
+        let oid = opts[i].0
+        let lbl = opts[i].1
+        out.push_str("<option value=\"${oid}\">${html.escape_text(lbl)}</option>")
+    }
+    out.push_str("</datalist>")
+    if err_opt is .Some(em) {
+        out.push_str("<div class=\"field-err\">Error: ${html.escape_text(em)}</div>")
+    }
+    out.push_str("</div>")
+    out.to_str() ?? ""
+}

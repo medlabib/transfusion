@@ -1,0 +1,112 @@
+/// Single-flight supervised webhook outbox dispatch scheduler state machine.
+/// Pure deterministic state transitions suitable for driving non-blocking child
+/// dispatch via `std.sys.spawn_io` + `IoChild.try_wait` + `IoChild.abort`.
+namespace transfusion
+
+fn sup_sat_add(a: u64, b: u64) -> u64 {
+    if b > 0xffffffffffffffffu64 - a {
+        0xffffffffffffffffu64
+    } else {
+        a + b
+    }
+}
+
+/// Pure single-flight scheduler tracking dispatch interval, timeout, capped
+/// exponential failure backoff, and graceful drain state.
+pub struct WebhookSupervisor {
+    pub interval_ns: u64
+    pub timeout_ns: u64
+    pub max_backoff_ns: u64
+    pub inflight: bool
+    pub started_at_ns: u64
+    pub failures: u32
+    pub next_run_ns: u64
+    pub draining: bool
+}
+
+/// Creates a supervisor ready to spawn immediately at `now_ns == 0` (or any timestamp).
+pub fn WebhookSupervisor.new(interval_ns: u64, timeout_ns: u64, max_backoff_ns: u64) -> WebhookSupervisor {
+    WebhookSupervisor {
+        interval_ns,
+        timeout_ns,
+        max_backoff_ns,
+        inflight: false,
+        started_at_ns: 0u64,
+        failures: 0u32,
+        next_run_ns: 0u64,
+        draining: false,
+    }
+}
+
+/// Returns true only when not draining, no dispatch is currently inflight,
+/// and the monotonic clock has reached `next_run_ns`.
+pub fn WebhookSupervisor.should_spawn(sup: WebhookSupervisor, now_ns: u64) -> bool {
+    !sup.draining && !sup.inflight && now_ns >= sup.next_run_ns
+}
+
+/// Records that a single dispatch worker has been spawned at `now_ns`.
+pub fn WebhookSupervisor.mark_spawned(mut sup: WebhookSupervisor, now_ns: u64) {
+    sup.inflight = true
+    sup.started_at_ns = now_ns
+}
+
+/// Returns true when an inflight dispatch has reached or exceeded `timeout_ns`.
+/// Clock regressions (`now_ns < started_at_ns`) and `timeout_ns == 0` return false.
+pub fn WebhookSupervisor.is_timed_out(sup: WebhookSupervisor, now_ns: u64) -> bool {
+    sup.inflight
+        && sup.timeout_ns > 0u64
+        && now_ns >= sup.started_at_ns
+        && (now_ns - sup.started_at_ns) >= sup.timeout_ns
+}
+
+/// Computes the overflow-safe dispatch delay for `failures` consecutive failures:
+/// `interval_ns` when `failures == 0`, otherwise `min(interval_ns * 2^failures, max_backoff_ns)`.
+pub fn WebhookSupervisor.compute_backoff_ns(sup: WebhookSupervisor, failures: u32) -> u64 {
+    if failures == 0u32 {
+        return sup.interval_ns
+    }
+    if sup.interval_ns == 0u64 || sup.max_backoff_ns == 0u64 {
+        return 0u64
+    }
+    let delay = sup.interval_ns
+    if delay >= sup.max_backoff_ns {
+        return sup.max_backoff_ns
+    }
+    let step: u32 = 0u32
+    while step < failures {
+        if delay > sup.max_backoff_ns / 2u64 {
+            return sup.max_backoff_ns
+        }
+        delay = delay * 2u64
+        step += 1u32
+    }
+    delay
+}
+
+/// Marks the inflight dispatch complete at `now_ns`.
+/// On success, clears `failures` and schedules `now_ns + interval_ns`.
+/// On failure, increments `failures` (saturating) and applies capped exponential backoff.
+pub fn WebhookSupervisor.mark_finished(mut sup: WebhookSupervisor, ok: bool, now_ns: u64) {
+    sup.inflight = false
+    sup.started_at_ns = 0u64
+    if ok {
+        sup.failures = 0u32
+        sup.next_run_ns = sup_sat_add(now_ns, sup.interval_ns)
+    } else {
+        if sup.failures < 0xffffffffu32 {
+            sup.failures += 1u32
+        }
+        let backoff = sup.compute_backoff_ns(sup.failures)
+        sup.next_run_ns = sup_sat_add(now_ns, backoff)
+    }
+}
+
+/// Transitions into graceful drain mode, immediately stopping future spawns.
+pub fn WebhookSupervisor.begin_drain(mut sup: WebhookSupervisor) {
+    sup.draining = true
+}
+
+/// Returns true once draining has begun and no inflight dispatch remains.
+pub fn WebhookSupervisor.is_idle_drained(sup: WebhookSupervisor) -> bool {
+    sup.draining && !sup.inflight
+}

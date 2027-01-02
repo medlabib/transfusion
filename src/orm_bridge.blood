@@ -137,3 +137,120 @@ fn returning_resource_stmt(mut db: bsqlite.Database, move plan: Result<transfusi
     let params = orm_params_to_sqlite(stmt.params.view_of())
     db.returning_params(stmt.sql, params.view_of())?
 }
+
+/// Hydrated row graph carrying base columns, batched FK parent maps (`select_related`),
+/// and batched M2M target IDs (`prefetch_related`).
+pub struct GraphRow {
+    pub id: i64
+    pub cells: Map<str, str>
+    pub related: Map<str, Map<str, str>>
+    pub m2m_ids: Map<str, Vec<i64>>
+}
+
+/// Batches FK parent lookups with a single `IN (...)` query per relation column (zero N+1),
+/// strictly honoring tenant isolation.
+pub fn registry_select_related_rows(
+    mut db: bsqlite.Database,
+    spec: ModelAdminSpec,
+    tenant_id: str,
+    rows: [ModelListRow],
+    fk_cols: [str],
+) -> Vec<GraphRow> needs { std.sys.Fs } {
+    let graph = Vec.new<GraphRow>()
+    for i: u64 in 0..rows.len() {
+        graph.push(GraphRow {
+            id: rows[i].id,
+            cells: rows[i].cells.clone(),
+            related: Map.new<str, Map<str, str>>(),
+            m2m_ids: Map.new<str, Vec<i64>>(),
+        })
+    }
+    for ci: u64 in 0..fk_cols.len() {
+        let col = fk_cols[ci]
+        let .Some(fs) = spec.find_field_spec(col) else { continue }
+        if fs.fk_table.is_empty() || !transfusion_orm.is_safe_ident(fs.fk_table) || !transfusion_orm.is_safe_ident(fs.fk_display_col) {
+            continue
+        }
+        let ids = Vec.new<i64>()
+        for ri: u64 in 0..rows.len() {
+            let raw = rows[ri].cells.lookup(col) ?? ""
+            if raw.is_empty() || !is_ascii_digits(raw) { continue }
+            let id = std.num.parse_i64(raw) catch { _ => 0i64 }
+            if id <= 0i64 { continue }
+            let seen = false
+            for k: u64 in 0..ids.len() { if ids[k] == id { seen = true; break } }
+            if !seen { ids.push(id) }
+        }
+        if ids.is_empty() { continue }
+        let ph = std.bytes.Bytes.new()
+        let params = Vec.new<bsqlite.OwnedVal>()
+        for k: u64 in 0..ids.len() {
+            if k > 0u64 { ph.push_str(",") }
+            ph.push_str("?")
+            params.push(.Int(ids[k]))
+        }
+        let sql = if fs.fk_tenant_scoped {
+            params.push(.Text(std.bytes.of_str(tenant_id)))
+            "SELECT id, ${fs.fk_display_col} FROM ${fs.fk_table} WHERE id IN (${ph.to_str() ?? ""}) AND tenant_id = ?"
+        } else {
+            "SELECT id, ${fs.fk_display_col} FROM ${fs.fk_table} WHERE id IN (${ph.to_str() ?? ""})"
+        }
+        let rs = db.query_params(sql, params.view_of()) catch { _ => continue }
+        let lookup = Map.new<str, Map<str, str>>()
+        for k: u64 in 0..rs.len() {
+            if rs.get(k) is .Some(r) {
+                let pid = "${cell_i64(r, 0u64)}"
+                let pmap = Map.new<str, str>()
+                pmap.insert("id", pid.clone())
+                pmap.insert(fs.fk_display_col.clone(), cell_str(r, 1u64))
+                lookup.insert(move pid, move pmap)
+            }
+        }
+        for ri: u64 in 0..graph.len() {
+            let raw = graph[ri].cells.lookup(col) ?? ""
+            if lookup.lookup(raw) is .Some(pmap) {
+                graph[ri].related.insert(col.clone(), pmap.clone())
+            }
+        }
+    }
+    move graph
+}
+
+/// Batches M2M join-table IDs onto `GraphRow` items in a single `IN (...)` query (zero N+1),
+/// strictly honoring tenant isolation.
+pub fn registry_prefetch_related_m2m(
+    mut db: bsqlite.Database,
+    parent_table: str,
+    target_table: str,
+    tenant_id: str,
+    mut graph: Vec<GraphRow>,
+) -> Result<(), str> needs { std.sys.Fs } {
+    if graph.is_empty() { return .Ok(()) }
+    if !transfusion_orm.is_safe_ident(parent_table) || !transfusion_orm.is_safe_ident(target_table) {
+        return .Err("unsafe M2M identifier")
+    }
+    let join_table = "${parent_table}_${target_table}_m2m"
+    if !transfusion_orm.is_safe_ident(join_table) { return .Err("unsafe join table name") }
+    let ph = std.bytes.Bytes.new()
+    let params = Vec.new<bsqlite.OwnedVal>()
+    for i: u64 in 0..graph.len() {
+        if i > 0u64 { ph.push_str(",") }
+        ph.push_str("?")
+        params.push(.Int(graph[i].id))
+    }
+    params.push(.Text(std.bytes.of_str(tenant_id)))
+    let sql = "SELECT parent_id, target_id FROM ${join_table} WHERE parent_id IN (${ph.to_str() ?? ""}) AND tenant_id = ? ORDER BY parent_id, target_id"
+    let rs = db.query_params(sql, params.view_of()) catch {
+        e => return .Err("cannot prefetch M2M ${join_table}: ${bsqlite.error_text(e)}"),
+    }
+    for i: u64 in 0..graph.len() {
+        let tids = Vec.new<i64>()
+        for ri: u64 in 0..rs.len() {
+            if rs.get(ri) is .Some(r) && cell_i64(r, 0u64) == graph[i].id {
+                tids.push(cell_i64(r, 1u64))
+            }
+        }
+        graph[i].m2m_ids.insert(target_table.clone(), move tids)
+    }
+    .Ok(())
+}

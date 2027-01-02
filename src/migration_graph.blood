@@ -436,3 +436,31 @@ pub fn execute_sqlite_rebuild(
     let _ = try db.exec("PRAGMA foreign_keys=ON;")
     if ok { .Ok(count) } else { .Err(if reason.is_empty() { "sqlite rebuild transaction failed" } else { move reason }) }
 }
+
+/// Applies `diff_models` forward SQL when non-destructive, or invokes `execute_sqlite_rebuild`
+/// when destructive changes are detected and `allow_destructive` is explicitly enabled.
+/// Returns `Ok(true)` if a full table rebuild was performed, `Ok(false)` otherwise.
+pub fn auto_rebuild_table_if_needed(
+    mut db: bsqlite.Database,
+    old_m: transfusion_orm.Model,
+    new_m: transfusion_orm.Model,
+    allow_destructive: bool,
+) -> Result<bool, str> needs { std.sys.Fs } {
+    let diff = match transfusion_orm.diff_models(old_m.clone(), new_m.clone(), .Sqlite) {
+        .Ok(d) => move d,
+        .Err(e) => return .Err(transfusion_orm.format_error(e)),
+    }
+    if diff.warnings.is_empty() {
+        for i: u64 in 0..diff.up_sql.len() {
+            let _ = db.exec(diff.up_sql[i]) catch {
+                e => return .Err("migration SQL failed: ${bsqlite.error_text(e)}"),
+            }
+        }
+        return .Ok(false)
+    }
+    if !allow_destructive {
+        return .Err("destructive schema change requires allow_destructive=true: ${diff.warnings[0]}")
+    }
+    let _ = execute_sqlite_rebuild(mut db, old_m, new_m)?
+    .Ok(true)
+}
