@@ -301,14 +301,56 @@ fn render_model_form_with_hidden_field(
     out.push_str("<form id=\"${html.escape_attr(form_id)}\" method=\"post\" action=\"${html.escape_attr(action_url)}\" class=\"model-form\"${encoding}>")
     out.push_str("<input type=\"hidden\" name=\"csrf_token\" value=\"${html.escape_attr(csrf_token)}\">")
 
-    for i: u64 in 0..spec.field_specs.len() {
-        let fs = spec.field_specs[i]
-        if fs.name == hidden_field { continue }
-        if !fs.editable { continue }
+    if spec.fieldsets.is_empty() {
+        for i: u64 in 0..spec.field_specs.len() {
+            render_single_form_field(mut db, spec, spec.field_specs[i], form_id, state, tenant_id, hidden_field, mut out)
+        }
+    } else {
+        let rendered = Map.new<str, bool>()
+        for si: u64 in 0..spec.fieldsets.len() {
+            let group = spec.fieldsets[si]
+            out.push_str("<fieldset class=\"model-fieldset\"><legend>${html.escape_text(group.title)}</legend>")
+            for fi: u64 in 0..group.fields.len() {
+                let fname = group.fields[fi]
+                if rendered.lookup(fname) is .Some(_) { continue }
+                if spec.find_field_spec(fname) is .Some(fs) {
+                    rendered.insert(fname.clone(), true)
+                    render_single_form_field(mut db, spec, fs, form_id, state, tenant_id, hidden_field, mut out)
+                }
+            }
+            out.push_str("</fieldset>")
+        }
+        for i: u64 in 0..spec.field_specs.len() {
+            let fs = spec.field_specs[i]
+            if rendered.lookup(fs.name) is .Some(_) { continue }
+            render_single_form_field(mut db, spec, fs, form_id, state, tenant_id, hidden_field, mut out)
+        }
+    }
+
+    out.push_str("<div class=\"form-actions\"><button type=\"submit\">${html.escape_text(submit_label)}</button>")
+    if !cancel_url.is_empty() {
+        out.push_str("<a class=\"pill-link\" href=\"${html.escape_attr(cancel_url)}\">Cancel</a>")
+    }
+    out.push_str("</div></form>")
+    out.to_str() ?? ""
+}
+
+fn render_single_form_field(
+    mut db: bsqlite.Database,
+    spec: ModelAdminSpec,
+    fs: AdminFieldSpec,
+    form_id: str,
+    state: FormState,
+    tenant_id: str,
+    hidden_field: str,
+    mut out: std.bytes.Bytes,
+) needs { std.sys.Fs } {
+        if fs.name == hidden_field { return }
+        if !fs.editable { return }
         if is_readonly_field(spec, fs.name) {
             let ro_val = state.values.lookup(fs.name) ?? ""
             out.push_str("<div class=\"form-row\"><span class=\"label\">${html.escape_text(fs.label)}</span><div class=\"mono\">${if ro_val.is_empty() { "&mdash;" } else { html.escape_text(ro_val) }}</div></div>")
-            continue
+            return
         }
         let rule_opt = find_schema_rule(spec.schema, fs.name)
         let is_req = match rule_opt { .Some(r) => r.required, .None => false }
@@ -522,12 +564,4 @@ fn render_model_form_with_hidden_field(
                 out.push_str("</div>")
             },
         }
-    }
-
-    out.push_str("<div class=\"form-actions\"><button type=\"submit\">${html.escape_text(submit_label)}</button>")
-    if !cancel_url.is_empty() {
-        out.push_str("<a class=\"pill-link\" href=\"${html.escape_attr(cancel_url)}\">Cancel</a>")
-    }
-    out.push_str("</div></form>")
-    out.to_str() ?? ""
 }

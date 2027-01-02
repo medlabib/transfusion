@@ -309,6 +309,7 @@ fn build_model_spec_from_manifest(app_dir_name: str, manifest: str) -> Result<Mo
     let custom_search = parse_csv_idents(extract_toml_str_val(manifest, "search_fields"))
     let custom_filters = parse_csv_idents(extract_toml_str_val(manifest, "list_filter"))
     let custom_readonly = parse_csv_idents(extract_toml_str_val(manifest, "readonly_fields"))
+    let custom_fieldsets = parse_admin_fieldsets(extract_toml_str_val(manifest, "fieldsets"))
     let raw_actions = parse_csv_idents(extract_toml_str_val(manifest, "actions"))
     let safe_actions = Vec.new<str>()
     for ai: u64 in 0..raw_actions.len() {
@@ -334,11 +335,32 @@ fn build_model_spec_from_manifest(app_dir_name: str, manifest: str) -> Result<Mo
         sortable_fields: move auto_sorts,
         inlines: move inlines,
         readonly_fields: move custom_readonly,
+        fieldsets: move custom_fieldsets,
         bulk_actions: move safe_actions,
         tenant_scoped: true,
         builtin: false,
         has_timestamps: true,
     })
+}
+
+fn parse_admin_fieldsets(raw: str) -> Vec<AdminFieldset> {
+    let out = Vec.new<AdminFieldset>()
+    let t = raw.trim()
+    if t.is_empty() { return move out }
+    let groups = t.split(";")
+    for i: u64 in 0..groups.len() {
+        if out.len() >= 16u64 { break }
+        let g = groups[i].trim()
+        if g.is_empty() { continue }
+        let pair = g.split(":")
+        if pair.len() != 2u64 { continue }
+        let title = pair[0].trim()
+        let fields = parse_csv_idents(pair[1])
+        if !title.is_empty() && !fields.is_empty() && !has_ctl_chars(title) {
+            out.push(AdminFieldset { title: title.clone(), fields: move fields })
+        }
+    }
+    move out
 }
 
 fn sort_strings_asc(mut items: Vec<str>) {

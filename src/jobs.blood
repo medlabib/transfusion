@@ -745,6 +745,7 @@ pub fn webhook_delivery_request_sig(
 /// Runs all due pending jobs (or all pending when `force` is true) plus stale lease recovery and TTL pruning.
 pub fn run_due_jobs(mut db: bsqlite.Database, idempotency_ttl_s: i64, force: bool) -> JobRunSummary needs { std.sys.Fs, std.sys.Clock } {
     let _ = recover_stale_jobs(mut db, 300i64)
+    let _ = recover_stale_outbox(mut db, 300i64)
     let now = unix_now_s()
     let summary = JobRunSummary { executed: 0u64, succeeded: 0u64, failed: 0u64, pruned_idempotency: 0i64, pruned_sessions: 0i64 }
     let rs = if force {
@@ -834,8 +835,42 @@ pub struct WebhookDispatchSummary {
     pub skipped: u64
 }
 
-/// Delivers pending due outbox events to matching active HTTPS webhooks using
+/// Resets delivering outbox rows older than stale_after_s back to pending or dead_letter if exhausted.
+pub fn recover_stale_outbox(mut db: bsqlite.Database, stale_after_s: i64) -> i64 needs { std.sys.Fs, std.sys.Clock } {
+    let now = unix_now_s()
+    let threshold = if stale_after_s <= 0i64 { 300i64 } else { stale_after_s }
+    let cutoff = now - threshold
+    try {
+        db.transaction_immediate() { tx =>
+            let dead = tx.exec_params(
+                "UPDATE transfusion_outbox SET status = 'dead_letter', last_error = 'stale lease exceeded max_attempts', updated_at = ? WHERE status = 'delivering' AND updated_at <= ? AND attempts >= max_attempts",
+                [.Int(now), .Int(cutoff)],
+            )?
+            let requeued = tx.exec_params(
+                "UPDATE transfusion_outbox SET status = 'pending', next_run_at = ?, last_error = 'stale lease recovered', updated_at = ? WHERE status = 'delivering' AND updated_at <= ? AND attempts < max_attempts",
+                [.Int(now), .Int(now), .Int(cutoff)],
+            )?
+            dead + requeued
+        }?
+    } catch {
+        _ => 0i64,
+    }
+}
+
+fn select_due_default_outbox(
+    mut db: bsqlite.Database,
+    now: i64,
+    capped: i64,
+) -> bsqlite.RowSet needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.query_params(
+        "SELECT id, event_type, resource, target_id, tenant_id, payload FROM transfusion_outbox WHERE status = 'pending' AND tenant_id = 'default' AND next_run_at <= ? ORDER BY id ASC LIMIT ?",
+        [.Int(now), .Int(capped)],
+    )?
+}
+
+/// Delivers pending due default-tenant outbox events to matching active cluster-global HTTPS webhooks using
 /// `http.ClientFetchConfig.default()` (TLS only, private IPs blocked) and HMAC-SHA256 signing.
+/// Non-default tenant outbox events are never claimed or sent to global webhooks.
 pub fn dispatch_outbox_webhooks(
     mut db: bsqlite.Database,
     cfg: TransfusionConfig,
@@ -844,12 +879,10 @@ pub fn dispatch_outbox_webhooks(
     let summary = WebhookDispatchSummary { attempted: 0u64, delivered: 0u64, failed: 0u64, skipped: 0u64 }
     let capped: i64 = if limit == 0u64 { 20i64 } else if limit > 100u64 { 100i64 } else { limit.to_i64() }
     let now = unix_now_s()
+    let _ = recover_stale_outbox(mut db, 300i64)
     let hooks = db.query("SELECT id, url, events FROM transfusion_webhooks WHERE active = 1 ORDER BY id ASC LIMIT 50") catch { _ => return summary }
     if hooks.is_empty() { return summary }
-    let evs = db.query_params(
-        "SELECT id, event_type, resource, target_id, tenant_id, payload FROM transfusion_outbox WHERE status = 'pending' AND next_run_at <= ? ORDER BY id ASC LIMIT ?",
-        [.Int(now), .Int(capped)],
-    ) catch { _ => return summary }
+    let evs = select_due_default_outbox(mut db, now, capped) catch { _ => return summary }
     provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
         for i: u64 in 0..evs.len() {
             let .Some(ev) = evs.get(i) else { continue }

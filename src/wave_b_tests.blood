@@ -461,3 +461,42 @@ test "security audit regressions: Host validation, URL redaction, err sanitize, 
         assert gql_big.starts_with("HTTP/1.1 400")
     }
 }
+
+test "outbox webhook dispatcher isolates default tenant and recovers stale leases" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let db = bsqlite.Database.open_writer("/wb_wh_iso.db", "")?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("PRAGMA foreign_keys=ON;")?
+        assert migrate(mut db)? == SCHEMA_VERSION
+
+        let now = unix_now_s()
+        let old_ts = now - 600i64
+        // Non-default tenant pending event MUST NOT be selected by global webhook dispatcher.
+        let _ = db.exec_params(
+            "INSERT INTO transfusion_outbox (event_type, resource, target_id, tenant_id, payload, status, attempts, max_attempts, next_run_at, last_error, created_at, updated_at) VALUES ('items.create', 'items', '1', 'tenant-secret', '{}', 'pending', 0, 3, ?, '', ?, ?)",
+            [.Int(old_ts), .Int(old_ts), .Int(old_ts)],
+        )?
+        // Stale delivering row below max_attempts recovers to pending.
+        let _ = db.exec_params(
+            "INSERT INTO transfusion_outbox (event_type, resource, target_id, tenant_id, payload, status, attempts, max_attempts, next_run_at, last_error, created_at, updated_at) VALUES ('items.update', 'items', '2', 'default', '{}', 'delivering', 1, 3, ?, '', ?, ?)",
+            [.Int(old_ts), .Int(old_ts), .Int(old_ts)],
+        )?
+        // Stale delivering row at max_attempts moves to dead_letter.
+        let _ = db.exec_params(
+            "INSERT INTO transfusion_outbox (event_type, resource, target_id, tenant_id, payload, status, attempts, max_attempts, next_run_at, last_error, created_at, updated_at) VALUES ('items.delete', 'items', '3', 'default', '{}', 'delivering', 3, 3, ?, '', ?, ?)",
+            [.Int(old_ts), .Int(old_ts), .Int(old_ts)],
+        )?
+
+        let recovered = recover_stale_outbox(mut db, 300i64)
+        assert recovered == 2i64
+        let rs2 = db.query("SELECT status FROM transfusion_outbox WHERE target_id = '2'")?
+        assert rs2.get(0u64) is .Some(r2) && cell_str(r2, 0u64) == "pending"
+        let rs3 = db.query("SELECT status FROM transfusion_outbox WHERE target_id = '3'")?
+        assert rs3.get(0u64) is .Some(r3) && cell_str(r3, 0u64) == "dead_letter"
+
+        // Only the default-tenant recovered row is returned; tenant-secret is excluded.
+        let due = select_due_default_outbox(mut db, now, 10i64)?
+        assert due.len() == 1u64
+        assert due.get(0u64) is .Some(row) && cell_str(row, 3u64) == "2" && cell_str(row, 4u64) == "default"
+    }
+}
