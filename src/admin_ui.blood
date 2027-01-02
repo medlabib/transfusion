@@ -63,6 +63,7 @@ fn admin_css() -> str {
     out.push_str(".badge.consumed,.badge.inactive{background:#2a242c;color:#c2b7c4}")
     out.push_str(".err{background:var(--err-bg);border:1px solid #7f2938;color:var(--err-fg);padding:10px 12px;border-radius:6px;margin-bottom:14px;font-size:13px}")
     out.push_str(".notice,.flash-banner{background:var(--ok-bg);border:1px solid #235c43;color:var(--ok-fg);padding:12px 14px;border-radius:6px;margin-bottom:14px;font-size:13px;word-break:break-word}")
+    out.push_str(".messages{display:flex;flex-direction:column;gap:8px;margin-bottom:14px}.msg{padding:10px 14px;border-radius:6px;font-size:13px;word-break:break-word;border:1px solid var(--border)}.msg-info{background:var(--bg-soft);color:var(--fg)}.msg-success{background:var(--ok-bg);border-color:#235c43;color:var(--ok-fg)}.msg-warning{background:#3b2f10;border-color:#8a6a1c;color:#f5d67b}.msg-error{background:var(--err-bg);border-color:#7d2a2a;color:var(--err-fg)}")
     out.push_str(".warn{background:var(--warn-bg);border:1px solid #6e4e18;color:var(--warn-fg);padding:10px 12px;border-radius:6px;margin-bottom:14px;font-size:13px}")
     out.push_str(".timeline,.action-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:10px}.timeline li,.action-list li{border-inline-start:2px solid var(--border-strong);padding:4px 0 4px 12px;font-size:13px}.action-meta{font-size:12px;color:var(--muted)}")
     out.push_str(".inline-card{margin-top:20px;background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:16px}")
@@ -171,9 +172,20 @@ pub fn page_layout_with_registry(
     out.push_str("\"><button type=\"submit\" class=\"ghost small\" style=\"width:100%\">Sign out</button></form></div></aside>")
     out.push_str("<main id=\"main-content\" class=\"main\">")
     if !flash_msg.is_empty() {
-        out.push_str("<div class=\"flash-banner\" role=\"status\">")
-        out.push_str(html.escape_text(flash_msg))
-        out.push_str("</div>")
+        if flash_msg.trim().starts_with("[") {
+            let mq = MessageQueue.from_json(flash_msg)
+            if !mq.items.is_empty() {
+                out.push_str(mq.render_html())
+            } else {
+                out.push_str("<div class=\"flash-banner\" role=\"status\">")
+                out.push_str(html.escape_text(flash_msg))
+                out.push_str("</div>")
+            }
+        } else {
+            out.push_str("<div class=\"flash-banner\" role=\"status\">")
+            out.push_str(html.escape_text(flash_msg))
+            out.push_str("</div>")
+        }
     }
     out.push_str(content)
     out.push_str("</main></div></body></html>")

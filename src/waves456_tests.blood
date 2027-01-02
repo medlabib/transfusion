@@ -97,3 +97,109 @@ test "wave 6 trusted proxy X-Forwarded-For prevents client IP spoofing" {
     // Control chars rejected.
     assert resolve_client_ip("10.0.0.1", .Some("1.2.3.4\r\nX: y"), ["10.0.0.1"]) == "10.0.0.1"
 }
+
+test "wave 4 atomic InlineFormSet and zero-JS admin widgets" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let db = bsqlite.Database.open_writer("/w4_inline_fs.db", "")?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("PRAGMA foreign_keys=ON;")?
+        assert migrate(mut db)? == SCHEMA_VERSION
+
+        let reg = default_app_registry()
+        let .Some(proj_spec) = reg.find_model("workspace", "projects") else { assert false; return }
+        let .Some(item_spec) = reg.find_model("workspace", "items") else { assert false; return }
+        let pvals = Map.new<str, str>()
+        pvals.insert("name", "Parent")
+        pvals.insert("slug", "parent")
+        let .Ok(passigns) = validate_model_form(mut db, proj_spec, pvals, "default", .None) else { assert false; return }
+        let .Ok(pid) = registry_create_row(mut db, proj_spec, passigns, "admin", "default") else { assert false; return }
+
+        let c1 = Map.new<str, str>()
+        c1.insert("title", "First")
+        c1.insert("status", "open")
+        c1.insert("priority", "2")
+        let c2 = Map.new<str, str>()
+        c2.insert("title", "Second")
+        c2.insert("status", "open")
+        c2.insert("priority", "3")
+        let res1 = save_inline_formset(mut db, item_spec, "project_id", pid, [
+            InlineFormSetRow { id: .None, values: move c1, delete_flag: false },
+            InlineFormSetRow { id: .None, values: move c2, delete_flag: false },
+        ], "admin", "default")
+        assert res1 is .Ok(out) && out.created == 2u64 && out.updated == 0u64 && out.deleted == 0u64
+
+        // Edit row #1 and delete row #2 atomically.
+        let e1 = Map.new<str, str>()
+        e1.insert("title", "First Edited")
+        e1.insert("status", "done")
+        e1.insert("priority", "1")
+        let empty = Map.new<str, str>()
+        let res2 = save_inline_formset(mut db, item_spec, "project_id", pid, [
+            InlineFormSetRow { id: .Some(1i64), values: move e1, delete_flag: false },
+            InlineFormSetRow { id: .Some(2i64), values: move empty, delete_flag: true },
+        ], "admin", "default")
+        assert res2 is .Ok(out) && out.created == 0u64 && out.updated == 1u64 && out.deleted == 1u64
+
+        let raw = render_raw_id_input_html("project_id", "Project", "7", "/admin/workspace/projects")
+        assert raw.contains("type=\"number\"") && !raw.contains("<script")
+        let dh = render_date_hierarchy_html("/admin/blog/posts", "created", ["2026-01", "2026-02"], "2026-02")
+        assert dh.contains("class=\"active\"") && dh.contains("2026-02") && !dh.contains("<script")
+    }
+}
+
+test "wave 5 message cookies, mail backend, account tokens, object perms, and staff roles" {
+    assert is_staff_role("admin") && is_staff_role("agent") && !is_staff_role("user")
+    assert is_superuser_role("admin") && !is_superuser_role("agent")
+
+    let q = MessageQueue.new()
+    q.success("Saved")
+    q.error("Oops")
+    let hdr = make_messages_cookie(q, false)
+    let cookie_pair = hdr[0u64..(hdr.find(";") catch { _ => hdr.len() })].clone()
+    let parsed = read_messages_cookie(.Some(cookie_pair), false)
+    assert parsed.items.len() == 2u64
+    let legacy = read_messages_cookie(.Some("transfusion_flash=Hello%20World"), false)
+    assert legacy.items.len() == 1u64 && legacy.items[0].text == "Hello World"
+
+    let outbox = MailOutbox.new()
+    assert send_mail_to_outbox(mut outbox, "Welcome", "Line 1\n.DotLine", "noreply@example.com", ["ada@example.com"]) is .Ok(_)
+    assert outbox.sent.len() == 1u64
+    assert outbox.formatted[0].contains("\r\n..DotLine\r\n")
+    // Header CRLF injection MUST be rejected.
+    assert send_mail_to_outbox(mut outbox, "Bad\r\nBcc: evil@example.com", "body", "noreply@example.com", ["ada@example.com"]) is .Err(_)
+
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let kr = transfusion_crypto.Keyring.from_hex("k1", "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", .Aes256Gcm) catch { _ => { assert false; return } }
+        let .Ok(reset_tok) = issue_password_reset_token(kr, 7i64, "ada@example.com", 3600i64) else { assert false; return }
+        let .Ok(verify_tok) = issue_email_verify_token(kr, 7i64, "ada@example.com", 3600i64) else { assert false; return }
+        assert verify_password_reset_token(kr, reset_tok) == .Ok((7i64, "ada@example.com"))
+        assert verify_email_verify_token(kr, verify_tok) == .Ok((7i64, "ada@example.com"))
+        // Cross-purpose token substitution MUST fail.
+        assert verify_password_reset_token(kr, verify_tok) is .Err(_)
+        assert verify_email_verify_token(kr, reset_tok) is .Err(_)
+
+        let db = bsqlite.Database.open_writer("/w5_objperms.db", "")?
+        defer bsqlite.Database.close(move db)
+        assert ensure_object_perms_table(mut db) is .Ok(_)
+        assert grant_object_perm(mut db, 1i64, "t1", "blog", "posts", 42i64, "change") is .Ok(_)
+        assert user_has_object_perm(mut db, 1i64, "t1", "blog", "posts", 42i64, "change")
+        assert !user_has_object_perm(mut db, 1i64, "t2", "blog", "posts", 42i64, "change")
+        assert revoke_object_perm(mut db, 1i64, "t1", "blog", "posts", 42i64, "change") == .Ok(true)
+        assert !user_has_object_perm(mut db, 1i64, "t1", "blog", "posts", 42i64, "change")
+    }
+}
+
+test "wave 6 SSE framing, RFC 9112 chunked encoding, and effective_peer_key" {
+    let ev = format_sse_event(SseEvent { event: "update", id: "42", retry_ms: .Some(3000u64), data: "hello\nworld" })
+    assert ev == .Ok("id: 42\nevent: update\nretry: 3000\ndata: hello\ndata: world\n\n")
+    assert format_sse_event(SseEvent { event: "bad\nevent", id: "", retry_ms: .None, data: "x" }) is .Err(_)
+
+    let streamed = encode_http_chunks_stream(["hello", "", "world!"])
+    let streamed_s = std.text.from_utf8_slice(streamed.view_of()) catch { _ => "" }
+    assert streamed_s == "5\r\nhello\r\n6\r\nworld!\r\n0\r\n\r\n"
+
+    let cfg = default_config()
+    cfg.trusted_proxies = "10.0.0.1, 10.0.0.2"
+    assert effective_peer_key(cfg, "ip:10.0.0.1", .Some("9.9.9.9, 198.51.100.7, 10.0.0.2")) == "ip:198.51.100.7"
+    assert effective_peer_key(cfg, "ip:203.0.113.5", .Some("198.51.100.7")) == "ip:203.0.113.5"
+}

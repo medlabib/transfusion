@@ -1,0 +1,72 @@
+/// Purpose-separated, AEAD-authenticated, expiring account tokens for password resets
+/// and email verification, reusing `transfusion_crypto.seal_token` / `open_token`.
+namespace transfusion
+
+pub const PURPOSE_PASSWORD_RESET: str = "password_reset"
+pub const PURPOSE_EMAIL_VERIFY: str = "email_verify"
+
+pub fn issue_password_reset_token(
+    kr: transfusion_crypto.Keyring,
+    user_id: i64,
+    email: str,
+    ttl_s: i64,
+) -> Result<str, str> needs { std.sys.Random, std.sys.Clock } {
+    if user_id <= 0i64 || !transfusion_schema.is_valid_email(email.trim()) {
+        return .Err("invalid user_id or email")
+    }
+    if ttl_s <= 0i64 || ttl_s > 86400i64 {
+        return .Err("password reset token TTL must be 1..86400 seconds")
+    }
+    let payload = "${user_id}|${std.text.ascii_lower_str(email.trim())}"
+    let tok = transfusion_crypto.seal_token(kr, PURPOSE_PASSWORD_RESET, payload, ttl_s) catch {
+        _ => return .Err("failed to seal password reset token"),
+    }
+    .Ok(move tok)
+}
+
+pub fn verify_password_reset_token(
+    kr: transfusion_crypto.Keyring,
+    token: str,
+) -> Result<(i64, str), str> needs { std.sys.Clock } {
+    let payload = transfusion_crypto.open_token(kr, PURPOSE_PASSWORD_RESET, token) catch {
+        _ => return .Err("invalid or expired password reset token"),
+    }
+    let .Ok(sep) = (try payload.find("|")) else { return .Err("malformed password reset token") }
+    let uid = std.num.parse_i64(payload[0u64..sep]) catch { _ => return .Err("malformed user id") }
+    let email = payload[sep + 1u64..payload.len()].clone()
+    if uid <= 0i64 || email.is_empty() { return .Err("malformed password reset token") }
+    .Ok((uid, move email))
+}
+
+pub fn issue_email_verify_token(
+    kr: transfusion_crypto.Keyring,
+    user_id: i64,
+    email: str,
+    ttl_s: i64,
+) -> Result<str, str> needs { std.sys.Random, std.sys.Clock } {
+    if user_id <= 0i64 || !transfusion_schema.is_valid_email(email.trim()) {
+        return .Err("invalid user_id or email")
+    }
+    if ttl_s <= 0i64 || ttl_s > 604800i64 {
+        return .Err("email verification token TTL must be 1..604800 seconds")
+    }
+    let payload = "${user_id}|${std.text.ascii_lower_str(email.trim())}"
+    let tok = transfusion_crypto.seal_token(kr, PURPOSE_EMAIL_VERIFY, payload, ttl_s) catch {
+        _ => return .Err("failed to seal email verification token"),
+    }
+    .Ok(move tok)
+}
+
+pub fn verify_email_verify_token(
+    kr: transfusion_crypto.Keyring,
+    token: str,
+) -> Result<(i64, str), str> needs { std.sys.Clock } {
+    let payload = transfusion_crypto.open_token(kr, PURPOSE_EMAIL_VERIFY, token) catch {
+        _ => return .Err("invalid or expired email verification token"),
+    }
+    let .Ok(sep) = (try payload.find("|")) else { return .Err("malformed email verification token") }
+    let uid = std.num.parse_i64(payload[0u64..sep]) catch { _ => return .Err("malformed user id") }
+    let email = payload[sep + 1u64..payload.len()].clone()
+    if uid <= 0i64 || email.is_empty() { return .Err("malformed email verification token") }
+    .Ok((uid, move email))
+}

@@ -1,0 +1,123 @@
+/// Django-style email formatting, CRLF-injection guards, RFC 5321 dot-stuffing,
+/// and recording MailOutbox backend for tests/development.
+namespace transfusion
+
+pub const MAX_EMAIL_RECIPIENTS: u64 = 50u64
+pub const MAX_EMAIL_BODY_BYTES: u64 = 262144u64
+
+pub struct EmailMessage {
+    pub from_addr: str
+    pub to_addrs: Vec<str>
+    pub subject: str
+    pub body_text: str
+    pub reply_to: str = ""
+}
+
+pub struct SmtpConfig {
+    pub host: str
+    pub port: u16 = 587u16
+    pub helo_domain: str = "localhost"
+}
+
+/// Rejects CR/LF/NUL characters in email headers to prevent SMTP header injection.
+pub fn is_safe_email_header(value: str) -> bool {
+    !has_ctl_chars(value) && !value.contains("\r") && !value.contains("\n")
+}
+
+/// Applies RFC 5321 §4.5.2 dot-stuffing and normalizes line endings to CRLF.
+pub fn smtp_dot_stuff(body: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let lines = body.split("\n")
+    for i: u64 in 0..lines.len() {
+        let raw = lines[i]
+        let line = if raw.ends_with("\r") { raw[0u64..raw.len() - 1u64].clone() } else { raw.clone() }
+        if line.starts_with(".") {
+            out.push_byte('.')
+        }
+        out.push_str(line)
+        out.push_str("\r\n")
+    }
+    out.to_str() ?? ""
+}
+
+/// Validates headers/addresses and formats an RFC 5322 email message ready for SMTP DATA.
+pub fn format_email_rfc5322(msg: EmailMessage) -> Result<str, str> {
+    if !is_safe_email_header(msg.from_addr) || !transfusion_schema.is_valid_email(msg.from_addr.trim()) {
+        return .Err("invalid From address")
+    }
+    if msg.to_addrs.is_empty() || msg.to_addrs.len() > MAX_EMAIL_RECIPIENTS {
+        return .Err("invalid recipient count")
+    }
+    for i: u64 in 0..msg.to_addrs.len() {
+        let addr = msg.to_addrs[i].trim()
+        if !is_safe_email_header(addr) || !transfusion_schema.is_valid_email(addr) {
+            return .Err("invalid To address: ${addr}")
+        }
+    }
+    if !is_safe_email_header(msg.subject) || msg.subject.len() > 256u64 {
+        return .Err("invalid email subject")
+    }
+    if !msg.reply_to.is_empty() && (!is_safe_email_header(msg.reply_to) || !transfusion_schema.is_valid_email(msg.reply_to.trim())) {
+        return .Err("invalid Reply-To address")
+    }
+    if msg.body_text.len() > MAX_EMAIL_BODY_BYTES {
+        return .Err("email body exceeds size limit")
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("From: ${msg.from_addr.trim()}\r\n")
+    out.push_str("To: ")
+    for i: u64 in 0..msg.to_addrs.len() {
+        if i > 0u64 { out.push_str(", ") }
+        out.push_str(msg.to_addrs[i].trim())
+    }
+    out.push_str("\r\n")
+    if !msg.reply_to.is_empty() {
+        out.push_str("Reply-To: ${msg.reply_to.trim()}\r\n")
+    }
+    out.push_str("Subject: ${msg.subject}\r\n")
+    out.push_str("MIME-Version: 1.0\r\n")
+    out.push_str("Content-Type: text/plain; charset=utf-8\r\n")
+    out.push_str("\r\n")
+    out.push_str(smtp_dot_stuff(msg.body_text))
+    .Ok(out.to_str() ?? "")
+}
+
+/// In-memory mail backend (`django.core.mail.backends.locmem.EmailBackend` equivalent).
+pub struct MailOutbox {
+    pub sent: Vec<EmailMessage>
+    pub formatted: Vec<str>
+}
+
+pub fn MailOutbox.new() -> MailOutbox {
+    MailOutbox { sent: Vec.new<EmailMessage>(), formatted: Vec.new<str>() }
+}
+
+pub fn MailOutbox.send(mut outbox: MailOutbox, msg: EmailMessage) -> Result<(), str> {
+    let raw = format_email_rfc5322(msg)?
+    outbox.sent.push(EmailMessage {
+        from_addr: msg.from_addr.clone(),
+        to_addrs: msg.to_addrs.clone(),
+        subject: msg.subject.clone(),
+        body_text: msg.body_text.clone(),
+        reply_to: msg.reply_to.clone(),
+    })
+    outbox.formatted.push(move raw)
+    .Ok(())
+}
+
+/// Helper matching Django's `send_mail(subject, message, from_email, recipient_list)`.
+pub fn send_mail_to_outbox(
+    mut outbox: MailOutbox,
+    subject: str,
+    body_text: str,
+    from_addr: str,
+    move to_addrs: Vec<str>,
+) -> Result<(), str> {
+    outbox.send(EmailMessage {
+        from_addr: from_addr.clone(),
+        to_addrs: move to_addrs,
+        subject: subject.clone(),
+        body_text: body_text.clone(),
+        reply_to: "",
+    })
+}

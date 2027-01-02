@@ -330,10 +330,24 @@ fn check_rate_limit(mut h: TransfusionApp, peer_key: str, request_id: str, date:
     true
 }
 
+fn effective_peer_key(cfg: TransfusionConfig, peer_key: str, xff: Option<str>) -> str {
+    if cfg.trusted_proxies.trim().is_empty() { return peer_key.clone() }
+    let peer_ip = if peer_key.starts_with("ip:") { peer_key[3u64..peer_key.len()].clone() } else { peer_key.clone() }
+    let parts = cfg.trusted_proxies.split(",")
+    let trusted = Vec.new<str>()
+    for i: u64 in 0..parts.len() {
+        let p = parts[i].trim()
+        if !p.is_empty() { trusted.push(move p) }
+    }
+    let resolved = resolve_client_ip(peer_ip, xff, trusted.view_of())
+    "ip:${resolved}"
+}
+
 pub fn check_request_head(mut h: TransfusionApp, head: http.RequestHead, rx: [u8], peer_key: str, date: [u8], mut tx: std.bytes.Bytes) -> bool needs { std.sys.Fs, std.sys.Clock } {
     let (path, _) = target_path_query(rx, head)
     if head.method is .Get && path == "/health" { return true }
-    if !check_rate_limit(mut h, peer_key, "req_rl", date, true, mut tx) { return false }
+    let eff_peer = effective_peer_key(h.cfg, peer_key, header_opt(rx, head, "X-Forwarded-For"))
+    if !check_rate_limit(mut h, eff_peer, "req_rl", date, true, mut tx) { return false }
     if head.method is .Options { return true }
     if (head.method is .Get || head.method is .Head) && path.starts_with("/static/") { return true }
     if head.method is .Get && path == "/metrics" && h.cfg.public_metrics { return true }
@@ -1447,6 +1461,19 @@ fn eval_route_handler(mut h: TransfusionApp, handler: RouteHandlerKind, req: Rou
         }
         return model_view_response(mut h, spec, operation, id, req.query, req.body, json_body, auth, request_id)
     }
+    if handler is .HtmlModelView { operation, app_label, model_name, template_name } {
+        let .Some(spec) = h.registry.find_model(app_label, model_name) else {
+            return RouteResponse.html("<h1>404 Not Found</h1><p>Model not registered.</p>")
+        }
+        let id = 0i64
+        if operation is .Detail || operation is .Update || operation is .Delete {
+            let .Some(parsed_id) = model_view_object_id(req.params.lookup("id") ?? "") else {
+                return RouteResponse { status: 404u16, content_type: "text/html; charset=utf-8", body: "<h1>404 Not Found</h1><p>Invalid object ID.</p>", headers: [] }
+            }
+            id = parsed_id
+        }
+        return html_model_view_response(mut h, spec, operation, id, req, template_name, auth, request_id)
+    }
     if handler is .TemplateView { template_name, context } {
         let tctx = TemplateContext.new()
         for ci: u64 in 0..context.len() {
@@ -1670,4 +1697,235 @@ fn model_view_response(
         _ => "{\"id\":${object_id}}",
     }
     RouteResponse.json(status, result)
+}
+
+fn map_to_template_object(m: Map<str, str>) -> TemplateValue {
+    let entries = Map.new<str, TemplateValue>()
+    let ks = m.keys()
+    for i: u64 in 0..ks.len() {
+        let k = ks[i]
+        entries.insert(k.clone(), .Text(m.lookup(k) ?? ""))
+    }
+    .Object(move entries)
+}
+
+fn html_resp_status(status: u16, body: str) -> RouteResponse {
+    RouteResponse { status: status, content_type: "text/html; charset=utf-8", body: body.clone(), headers: [] }
+}
+
+fn html_model_view_response(
+    mut h: TransfusionApp,
+    spec: ModelAdminSpec,
+    operation: ModelViewOperation,
+    id: i64,
+    req: RouteRequest,
+    template_name: str,
+    auth: AuthResult,
+    request_id: str,
+) -> RouteResponse needs { std.sys.Fs, std.sys.Clock } {
+    let app_label = spec.app_label.clone()
+    let model_name = spec.model_name.clone()
+    let tenant = auth.tenant_id.clone()
+    let action = match operation {
+        .List | .Detail => "view",
+        .Create => "add",
+        .Update => "change",
+        .Delete => "delete",
+    }
+    if !user_has_model_perm(mut h.db, auth, app_label, model_name, action) {
+        return html_resp_status(403u16, "<h1>403 Forbidden</h1><p>${html.escape_text(action)} permission required for ${html.escape_text(app_label)}.${html.escape_text(model_name)}.</p>")
+    }
+    let csrf = if auth.is_session { auth.csrf_token.clone() } else { "" }
+    let tctx = TemplateContext.new()
+    tctx.set("app_label", app_label)
+    tctx.set("model_name", model_name)
+    tctx.set("actor", auth.actor)
+    tctx.set("role", auth.role)
+    tctx.set_router(h.router)
+    if !csrf.is_empty() { tctx.set_csrf_token(csrf) }
+
+    if operation is .List {
+        let search = query_param_raw(req.query, "search")
+        let sort = query_param_raw(req.query, "sort")
+        let page = parse_page_param(req.query)
+        let filters = extract_filter_params(req.query)
+        let legacy = query_param_raw(req.query, "q")
+        let res = match registry_list_rows(mut h.db, spec, tenant, search, filters, sort, page, ADMIN_PAGE_SIZE, legacy) {
+            .Ok(r) => move r,
+            .Err(em) => return html_resp_status(400u16, "<h1>400 Bad Request</h1><p>${html.escape_text(em)}</p>"),
+        }
+        if !template_name.is_empty() {
+            let items = Vec.new<TemplateValue>()
+            for ri: u64 in 0..res.rows.len() {
+                let row = res.rows[ri]
+                let obj = Map.new<str, TemplateValue>()
+                obj.insert("id", .Integer(row.id))
+                let ks = row.cells.keys()
+                for ki: u64 in 0..ks.len() {
+                    obj.insert(ks[ki].clone(), .Text(row.cells.lookup(ks[ki]) ?? ""))
+                }
+                items.push(.Object(move obj))
+            }
+            tctx.set_value("object_list", .List(move items))
+            tctx.set_value("count", .Integer(res.total))
+            return match render_template_file(h.cfg.templates_dir, template_name, tctx) {
+                .Ok(html_out) => RouteResponse.html(html_out),
+                .Err(em) => html_resp_status(500u16, "<h1>500 Template Error</h1><p>${html.escape_text(em)}</p>"),
+            }
+        }
+        let out = std.bytes.Bytes.new()
+        out.push_str("<main><h1>${html.escape_text(spec.verbose_name)}</h1><p>${res.total} item(s)</p><ul>")
+        for ri: u64 in 0..res.rows.len() {
+            let row = res.rows[ri]
+            let label = registry_row_repr(spec, row.cells)
+            out.push_str("<li>${row.id}: ${html.escape_text(label)}</li>")
+        }
+        out.push_str("</ul></main>")
+        return RouteResponse.html(out.to_str() ?? "")
+    }
+
+    if operation is .Detail {
+        let row = match registry_get_row(mut h.db, spec, id, tenant) {
+            .Ok(.Some(r)) => move r,
+            .Ok(.None) => return html_resp_status(404u16, "<h1>404 Not Found</h1>"),
+            .Err(em) => return html_resp_status(500u16, "<h1>500 Error</h1><p>${html.escape_text(em)}</p>"),
+        }
+        if !template_name.is_empty() {
+            tctx.set_value("object", map_to_template_object(row))
+            return match render_template_file(h.cfg.templates_dir, template_name, tctx) {
+                .Ok(html_out) => RouteResponse.html(html_out),
+                .Err(em) => html_resp_status(500u16, "<h1>500 Template Error</h1><p>${html.escape_text(em)}</p>"),
+            }
+        }
+        let out = std.bytes.Bytes.new()
+        out.push_str("<main><h1>${html.escape_text(registry_row_repr(spec, row))}</h1><dl>")
+        let ks = row.keys()
+        for ki: u64 in 0..ks.len() {
+            let k = ks[ki]
+            out.push_str("<dt>${html.escape_text(k)}</dt><dd>${html.escape_text(row.lookup(k) ?? "")}</dd>")
+        }
+        out.push_str("</dl></main>")
+        return RouteResponse.html(out.to_str() ?? "")
+    }
+
+    if operation is .Delete {
+        let row = match registry_get_row(mut h.db, spec, id, tenant) {
+            .Ok(.Some(r)) => move r,
+            .Ok(.None) => return html_resp_status(404u16, "<h1>404 Not Found</h1>"),
+            .Err(em) => return html_resp_status(500u16, "<h1>500 Error</h1><p>${html.escape_text(em)}</p>"),
+        }
+        if req.method == "POST" {
+            return match registry_delete_row(mut h.db, spec, id, auth.actor, tenant) {
+                .Ok(true) => {
+                    h.query_cache.clear()
+                    let _ = try record_audit(mut h.db, request_id, auth.actor, "apps.delete_${model_name}", spec.model.table, "${id}", false, 200u16)
+                    RouteResponse.html("<main><h1>Deleted</h1><p>${html.escape_text(spec.verbose_name)} #${id} deleted.</p></main>")
+                },
+                .Ok(false) => html_resp_status(404u16, "<h1>404 Not Found</h1>"),
+                .Err(em) => html_resp_status(409u16, "<h1>409 Conflict</h1><p>${html.escape_text(em)}</p>"),
+            }
+        }
+        let repr = registry_row_repr(spec, row)
+        if !template_name.is_empty() {
+            tctx.set_value("object", map_to_template_object(row))
+            return match render_template_file(h.cfg.templates_dir, template_name, tctx) {
+                .Ok(html_out) => RouteResponse.html(html_out),
+                .Err(em) => html_resp_status(500u16, "<h1>500 Template Error</h1><p>${html.escape_text(em)}</p>"),
+            }
+        }
+        return RouteResponse.html("<main><h1>Delete ${html.escape_text(repr)}?</h1><form method=\"post\" action=\"${html.escape_attr(req.path)}\"><input type=\"hidden\" name=\"csrf_token\" value=\"${html.escape_attr(csrf)}\"><button type=\"submit\">Confirm delete</button></form></main>")
+    }
+
+    let creating = operation is .Create
+    let existing: Option<Map<str, str>> = if creating {
+        .None
+    } else {
+        match registry_get_row(mut h.db, spec, id, tenant) {
+            .Ok(.Some(r)) => .Some(move r),
+            .Ok(.None) => return html_resp_status(404u16, "<h1>404 Not Found</h1>"),
+            .Err(em) => return html_resp_status(500u16, "<h1>500 Error</h1><p>${html.escape_text(em)}</p>"),
+        }
+    }
+    let state = if req.method == "POST" {
+        FormState.from_values(req.form.clone())
+    } else if existing is .Some(r) {
+        FormState.from_values(r.clone())
+    } else {
+        FormState.empty()
+    }
+    let status: u16 = 200u16
+    if req.method == "POST" {
+        let existing_id: Option<i64> = if creating { .None } else { .Some(id) }
+        match validate_model_form(mut h.db, spec, req.form.clone(), tenant, existing_id) {
+            .Ok(assignments) => {
+                if creating {
+                    match registry_create_row(mut h.db, spec, move assignments, auth.actor, tenant) {
+                        .Ok(new_id) => {
+                            h.query_cache.clear()
+                            let _ = try record_audit(mut h.db, request_id, auth.actor, "apps.create_${model_name}", spec.model.table, "${new_id}", false, 201u16)
+                            return html_resp_status(201u16, "<main><h1>Created</h1><p>${html.escape_text(spec.verbose_name)} #${new_id} created.</p></main>")
+                        },
+                        .Err(em) => {
+                            status = 409u16
+                            state.non_field_errors.push(em)
+                        },
+                    }
+                } else {
+                    match registry_update_row(mut h.db, spec, id, move assignments, auth.actor, tenant) {
+                        .Ok(_) => {
+                            h.query_cache.clear()
+                            let _ = try record_audit(mut h.db, request_id, auth.actor, "apps.update_${model_name}", spec.model.table, "${id}", false, 200u16)
+                            return RouteResponse.html("<main><h1>Updated</h1><p>${html.escape_text(spec.verbose_name)} #${id} updated.</p></main>")
+                        },
+                        .Err(em) => {
+                            status = 409u16
+                            state.non_field_errors.push(em)
+                        },
+                    }
+                }
+            },
+            .Err(err_state) => {
+                status = 400u16
+                state = move err_state
+            },
+        }
+    }
+    let form_html = render_model_form_html(mut h.db, spec, "${model_name}-form", req.path, csrf, state, tenant, if creating { "Create" } else { "Save" }, "/")
+    if !template_name.is_empty() {
+        tctx.set("form_html", form_html)
+        return match render_template_file(h.cfg.templates_dir, template_name, tctx) {
+            .Ok(html_out) => html_resp_status(status, html_out),
+            .Err(em) => html_resp_status(500u16, "<h1>500 Template Error</h1><p>${html.escape_text(em)}</p>"),
+        }
+    }
+    html_resp_status(status, "<main><h1>${if creating { "Create" } else { "Edit" }} ${html.escape_text(spec.verbose_name)}</h1>${form_html}</main>")
+}
+
+/// Registers built-in core Transfusion routes into a `UrlRouter` under the `core` namespace
+/// so `reverse("core:...")` and `format_routes_table()` cover both core and app routes.
+pub fn register_core_routes(mut r: UrlRouter) {
+    let core = UrlRouter.new()
+    core.add("health", "GET", "/health", .Builtin { tag: "health" }, "Liveness probe", "public")
+    core.add("ready", "GET", "/ready", .Builtin { tag: "ready" }, "Readiness probe", "public")
+    core.add("agent_manifest", "GET", "/.well-known/agent.json", .Builtin { tag: "agent_manifest" }, "Agent manifest", "public")
+    core.add("openapi", "GET", "/openapi.json", .Builtin { tag: "openapi" }, "OpenAPI spec", "public")
+    core.add("schemas", "GET", "/api/v1/schemas", .Builtin { tag: "schemas" }, "JSON schemas catalog", "public")
+    core.add("static", "GET", "/static/<path:file>", .Builtin { tag: "static" }, "Static asset", "public")
+    core.add("media", "GET", "/media/<path:file>", .Builtin { tag: "media" }, "Tenant media file", "auth")
+    core.add("metrics", "GET", "/metrics", .Builtin { tag: "metrics" }, "Prometheus metrics", "admin")
+    core.add("auth_login", "POST", "/api/v1/auth/login", .Builtin { tag: "auth_login" }, "Session login", "public")
+    core.add("auth_token", "POST", "/api/v1/auth/token", .Builtin { tag: "auth_token" }, "JWT token issuance", "public")
+    core.add("graphql", "POST", "/graphql", .Builtin { tag: "graphql" }, "GraphQL endpoint", "auth")
+    core.add("graphql_schema", "GET", "/graphql/schema", .Builtin { tag: "graphql_schema" }, "GraphQL SDL", "auth")
+    core.add("mcp", "POST", "/mcp", .Builtin { tag: "mcp" }, "MCP JSON-RPC endpoint", "auth")
+    core.add("projects_list", "GET", "/api/v1/projects", .Builtin { tag: "projects_list" }, "List projects", "auth")
+    core.add("projects_create", "POST", "/api/v1/projects", .Builtin { tag: "projects_create" }, "Create project", "auth")
+    core.add("projects_detail", "GET", "/api/v1/projects/<int:id>", .Builtin { tag: "projects_detail" }, "Get project", "auth")
+    core.add("items_list", "GET", "/api/v1/items", .Builtin { tag: "items_list" }, "List items", "auth")
+    core.add("items_create", "POST", "/api/v1/items", .Builtin { tag: "items_create" }, "Create item", "auth")
+    core.add("items_detail", "GET", "/api/v1/items/<int:id>", .Builtin { tag: "items_detail" }, "Get item", "auth")
+    core.add("admin_home", "GET", "/admin", .Builtin { tag: "admin_home" }, "Admin dashboard", "admin")
+    core.add("admin_model_list", "GET", "/admin/<slug:app>/<slug:model>", .Builtin { tag: "admin_model_list" }, "Admin changelist", "admin")
+    core.add("admin_model_change", "GET", "/admin/<slug:app>/<slug:model>/<int:id>", .Builtin { tag: "admin_model_change" }, "Admin object detail", "admin")
+    r.include_namespaced("/", "core", core)
 }

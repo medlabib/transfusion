@@ -608,3 +608,123 @@ fn render_single_form_field(
             },
         }
 }
+
+/// One child row inside a Django-style `InlineFormSet` submission.
+pub struct InlineFormSetRow {
+    pub id: Option<i64>
+    pub values: Map<str, str>
+    pub delete_flag: bool
+}
+
+pub struct InlineFormSetOutcome {
+    pub created: u64
+    pub updated: u64
+    pub deleted: u64
+}
+
+/// Validates and atomically applies add, edit, and delete operations for an `InlineSpec`
+/// child model bound to `parent_id` inside a single SQLite transaction (tenant-isolated).
+pub fn save_inline_formset(
+    mut db: bsqlite.Database,
+    child_spec: ModelAdminSpec,
+    fk_col: str,
+    parent_id: i64,
+    rows: [InlineFormSetRow],
+    actor: str,
+    tenant_id: str,
+) -> Result<InlineFormSetOutcome, Vec<(u64, FormState)>> needs { std.sys.Fs, std.sys.Clock } {
+    let errors = Vec.new<(u64, FormState)>()
+    let validated_creates = Vec.new<Vec<transfusion_orm.Assignment>>()
+    let validated_updates = Vec.new<(i64, Vec<transfusion_orm.Assignment>)>()
+    let delete_ids = Vec.new<i64>()
+    let parent_str = "${parent_id}"
+
+    for i: u64 in 0..rows.len() {
+        let r = rows[i]
+        if r.delete_flag {
+            if r.id is .Some(cid) && cid > 0i64 {
+                delete_ids.push(cid)
+            }
+            continue
+        }
+        let form = r.values.clone()
+        form.insert(fk_col.clone(), parent_str.clone())
+        match validate_model_form(mut db, child_spec, form, tenant_id, r.id) {
+            .Ok(assigns) => {
+                if r.id is .Some(cid) && cid > 0i64 {
+                    validated_updates.push((cid, move assigns))
+                } else {
+                    validated_creates.push(move assigns)
+                }
+            },
+            .Err(st) => {
+                errors.push((i, move st))
+            },
+        }
+    }
+    if !errors.is_empty() {
+        return .Err(move errors)
+    }
+
+    let created: u64 = 0u64
+    let updated: u64 = 0u64
+    let deleted: u64 = 0u64
+    let failed_msgs = Vec.new<str>()
+    let ok = true
+    let _ = db.transaction_immediate() { tx =>
+        for di: u64 in 0..delete_ids.len() {
+            match registry_delete_row(mut tx, child_spec, delete_ids[di], actor, tenant_id) {
+                .Ok(true) => { deleted += 1u64 },
+                .Ok(false) => { failed_msgs.push("child row #${delete_ids[di]} not found"); fail bsqlite.Error.Usage },
+                .Err(em) => { failed_msgs.push(em.clone()); fail bsqlite.Error.Usage },
+            }
+        }
+        for ui: u64 in 0..validated_updates.len() {
+            let (cid, assigns) = validated_updates[ui]
+            match registry_update_row(mut tx, child_spec, cid, assigns.clone(), actor, tenant_id) {
+                .Ok(_) => { updated += 1u64 },
+                .Err(em) => { failed_msgs.push(em.clone()); fail bsqlite.Error.Usage },
+            }
+        }
+        for ci: u64 in 0..validated_creates.len() {
+            match registry_create_row(mut tx, child_spec, validated_creates[ci].clone(), actor, tenant_id) {
+                .Ok(_) => { created += 1u64 },
+                .Err(em) => { failed_msgs.push(em.clone()); fail bsqlite.Error.Usage },
+            }
+        }
+        0u64
+    } catch { _ => { ok = false; 0u64 } }
+
+    if !ok {
+        let st = FormState.empty()
+        if failed_msgs.is_empty() {
+            st.non_field_errors.push("inline formset transaction failed")
+        } else {
+            st.non_field_errors.push(failed_msgs[0].clone())
+        }
+        errors.push((0u64, move st))
+        return .Err(move errors)
+    }
+    .Ok(InlineFormSetOutcome { created: created, updated: updated, deleted: deleted })
+}
+
+/// Renders a lightweight `raw_id_fields` numeric ID picker input with a link hint (zero inline JS).
+pub fn render_raw_id_input_html(field_name: str, label: str, cur_val: str, target_admin_url: str) -> str {
+    let id_attr = "id_${html.escape_attr(field_name)}"
+    "<div class=\"field\"><label for=\"${id_attr}\">${html.escape_text(label)}</label><input id=\"${id_attr}\" type=\"number\" min=\"1\" name=\"${html.escape_attr(field_name)}\" value=\"${html.escape_attr(cur_val)}\"> <a href=\"${html.escape_attr(target_admin_url)}\">Browse</a></div>"
+}
+
+/// Renders a Django-style date hierarchy drill-down bar for distinct year/month values (zero inline JS).
+pub fn render_date_hierarchy_html(base_url: str, field_name: str, options: [str], selected: str) -> str {
+    if options.is_empty() { return "" }
+    let out = std.bytes.Bytes.new()
+    out.push_str("<nav class=\"date-hierarchy\" aria-label=\"Date filter\"><a href=\"${html.escape_attr(base_url)}\">All</a>")
+    for i: u64 in 0..options.len() {
+        let opt = options[i]
+        let cls = if opt == selected { " class=\"active\"" } else { "" }
+        let href = "${base_url}?${percent_encode_component(field_name)}=${percent_encode_component(opt)}"
+        out.push_str(" <a href=\"${html.escape_attr(href)}\"${cls}>${html.escape_text(opt)}</a>")
+    }
+    out.push_str("</nav>")
+    out.to_str() ?? ""
+}

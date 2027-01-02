@@ -106,3 +106,72 @@ test "namespaced generic views reuse the authenticated model API" {
         assert missing.status == 404u16
     }
 }
+
+fn is_year_converter(val: str) -> bool {
+    val.len() == 4u64 && is_ascii_digits(val) && (val.starts_with("19") || val.starts_with("20"))
+}
+
+test "regex and custom URL converters plus core route catalog" {
+    assert match_re_pattern("[a-z]{2}-[A-Z]{2}", "en-US")
+    assert !match_re_pattern("[a-z]{2}-[A-Z]{2}", "english")
+    assert match_re_pattern("v\\d+\\.\\d+", "v12.3")
+    assert !match_re_pattern("v\\d+\\.\\d+", "v12x3")
+    assert match_re_pattern("a*a*a*a*a*a*a*a*b", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") == false
+
+    let router = UrlRouter.new()
+    router.register_converter("year", is_year_converter)
+    router.add("archive", "GET", "/archive/<year:yr>/<re:[a-z0-9]{3,8}:code>", .JsonView { status: 200u16, body: "{}" }, "archive", "public")
+    register_core_routes(mut router)
+
+    let .Some((_, params)) = router.match_route("GET", "/archive/2027/abc12") else { assert false; return }
+    assert params.lookup("yr") == .Some("2027")
+    assert params.lookup("code") == .Some("abc12")
+    assert router.match_route("GET", "/archive/1899/abc12") is .None
+    assert router.match_route("GET", "/archive/2027/ab") is .None
+    assert router.reverse("archive", [("yr", "2027"), ("code", "xyz9")]) == .Some("/archive/2027/xyz9")
+    assert router.reverse("archive", [("yr", "1776"), ("code", "xyz9")]) is .None
+    assert router.reverse("core:projects_detail", [("id", "42")]) == .Some("/api/v1/projects/42")
+    assert router.reverse("core:health", []) == .Some("/health")
+    assert router.format_routes_table().contains("core:admin_home")
+}
+
+test "generic HTML model views handle list, create, detail, update, delete, and permissions" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, RouteViews.Unconfigured } {
+        let cfg = default_config()
+        cfg.api_key = "test-master"
+        let router = UrlRouter.new()
+        router.add_html_model_view("projects_list", "/ui/projects", "workspace", "projects", .List, "")
+        router.add_html_model_view("projects_new", "/ui/projects/new", "workspace", "projects", .Create, "")
+        router.add_html_model_view("projects_detail", "/ui/projects/<int:id>", "workspace", "projects", .Detail, "")
+        router.add_html_model_view("projects_edit", "/ui/projects/<int:id>/edit", "workspace", "projects", .Update, "")
+        router.add_html_model_view("projects_delete", "/ui/projects/<int:id>/delete", "workspace", "projects", .Delete, "")
+        let db = bsqlite.Database.open_writer("/html-views.db", "")?
+        let app = TransfusionApp.new_with(move db, move cfg, default_app_registry(), move router, MiddlewareStack.new())?
+        defer TransfusionApp.close(move app)
+        let _ = migrate(mut app.db)?
+        let auth_hdr = [("Authorization", "Bearer test-master")]
+        let form_hdr = [("Authorization", "Bearer test-master"), ("Content-Type", "application/x-www-form-urlencoded")]
+        let client = TestClient {}
+
+        let .Ok(form_get) = client.request(mut app, "GET", "/ui/projects/new", auth_hdr, "") else { assert false; return }
+        assert form_get.status == 200u16 && (form_get.text() ?? "").contains("<form")
+
+        let .Ok(bad_post) = client.request(mut app, "POST", "/ui/projects/new", form_hdr, "name=X&slug=BAD%20SLUG") else { assert false; return }
+        assert bad_post.status == 400u16 && (bad_post.text() ?? "").contains("aria-invalid")
+
+        let .Ok(created) = client.request(mut app, "POST", "/ui/projects/new", form_hdr, "name=Alpha&slug=alpha") else { assert false; return }
+        assert created.status == 201u16 && (created.text() ?? "").contains("Created")
+
+        let .Ok(list_res) = client.request(mut app, "GET", "/ui/projects", auth_hdr, "") else { assert false; return }
+        assert list_res.status == 200u16 && (list_res.text() ?? "").contains("Alpha")
+
+        let .Ok(detail_res) = client.request(mut app, "GET", "/ui/projects/1", auth_hdr, "") else { assert false; return }
+        assert detail_res.status == 200u16 && (detail_res.text() ?? "").contains("alpha")
+
+        let .Ok(upd_res) = client.request(mut app, "POST", "/ui/projects/1/edit", form_hdr, "name=Alpha+Two&slug=alpha") else { assert false; return }
+        assert upd_res.status == 200u16 && (upd_res.text() ?? "").contains("Updated")
+
+        let .Ok(del_res) = client.request(mut app, "POST", "/ui/projects/1/delete", form_hdr, "") else { assert false; return }
+        assert del_res.status == 200u16 && (del_res.text() ?? "").contains("Deleted")
+    }
+}

@@ -233,3 +233,23 @@ pub fn read_flash_cookie(cookie_header: Option<str>, secure: bool) -> Option<str
     let decoded = percent_decode_form(raw)
     if decoded.is_empty() { .None } else { .Some(move decoded) }
 }
+
+/// Serializes a multi-level `MessageQueue` into the HttpOnly flash cookie (capped safely below 4 KiB).
+pub fn make_messages_cookie(q: MessageQueue, secure: bool) -> str {
+    let encoded = percent_encode_component(q.to_json())
+    let safe_val = if encoded.len() > 3500u64 { "" } else { encoded }
+    let sec = if secure { "; Secure" } else { "" }
+    "${flash_cookie_name(secure)}=${safe_val}; Path=/; HttpOnly; SameSite=Lax; Max-Age=60${sec}"
+}
+
+/// Reads a `MessageQueue` from the flash cookie, transparently wrapping legacy plain-text values as `.Info`.
+pub fn read_messages_cookie(cookie_header: Option<str>, secure: bool) -> MessageQueue {
+    let .Some(decoded) = read_flash_cookie(cookie_header, secure) else { return MessageQueue.new() }
+    if decoded.trim().starts_with("[") {
+        let q = MessageQueue.from_json(decoded)
+        if !q.items.is_empty() { return move q }
+    }
+    let q = MessageQueue.new()
+    q.info(decoded)
+    move q
+}

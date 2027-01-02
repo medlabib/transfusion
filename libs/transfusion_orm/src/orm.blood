@@ -128,6 +128,42 @@ pub struct SchemaDiff {
     pub warnings: Vec<str>
 }
 
+@derive(Eq, Show)
+pub struct Annotation {
+    pub agg_fn: str
+    pub col: str
+    pub alias: str
+}
+
+@derive(Eq, Show)
+pub struct SubqueryIn {
+    pub col: str
+    pub sub_sql: str
+    pub sub_params: Vec<Param>
+    pub negated: bool = false
+}
+
+/// Django-style F() arithmetic expression for atomic SQL UPDATE mutations (`col = base_col op val`).
+@derive(Eq, Show)
+pub struct FExpr {
+    pub target_col: str
+    pub source_col: str
+    pub op: str
+    pub val: Param
+}
+
+pub fn FExpr.add(target_col: str, source_col: str, move val: Param) -> FExpr {
+    FExpr { target_col: target_col.clone(), source_col: source_col.clone(), op: "+", val: move val }
+}
+
+pub fn FExpr.sub(target_col: str, source_col: str, move val: Param) -> FExpr {
+    FExpr { target_col: target_col.clone(), source_col: source_col.clone(), op: "-", val: move val }
+}
+
+pub fn FExpr.mul(target_col: str, source_col: str, move val: Param) -> FExpr {
+    FExpr { target_col: target_col.clone(), source_col: source_col.clone(), op: "*", val: move val }
+}
+
 pub struct Query {
     pub model: Model
     pub dialect: Dialect
@@ -144,6 +180,8 @@ pub struct Query {
     pub offset_val: u64
     pub has_limit: bool
     pub has_offset: bool = false
+    pub annotations: Vec<Annotation> = []
+    pub subqueries: Vec<SubqueryIn> = []
 }
 
 pub fn format_error(err: OrmError) -> str {
@@ -549,6 +587,96 @@ pub fn Query.filter_q(move q: Query, expr: Q) -> Query {
     move q
 }
 
+/// Adds an aggregate projection (`COUNT`/`SUM`/`AVG`/`MIN`/`MAX`) aliased as `alias`.
+pub fn Query.annotate(move q: Query, agg_fn: str, col: str, alias: str) -> Query {
+    q.annotations.push(Annotation { agg_fn: agg_fn.clone(), col: col.clone(), alias: alias.clone() })
+    move q
+}
+
+/// Adds `col IN (<subquery>)` filter using a compiled child `Query`.
+pub fn Query.where_in_subquery(move q: Query, col: str, move sub: Query) -> Result<Query, OrmError> {
+    if !q.model.has_field(col) { return .Err(.UnknownField(col.clone())) }
+    let stmt = sub.with_dialect(.Sqlite).to_select_sql()?
+    q.subqueries.push(SubqueryIn { col: col.clone(), sub_sql: stmt.sql, sub_params: move stmt.params, negated: false })
+    .Ok(move q)
+}
+
+/// Adds `col NOT IN (<subquery>)` filter using a compiled child `Query`.
+pub fn Query.exclude_in_subquery(move q: Query, col: str, move sub: Query) -> Result<Query, OrmError> {
+    if !q.model.has_field(col) { return .Err(.UnknownField(col.clone())) }
+    let stmt = sub.with_dialect(.Sqlite).to_select_sql()?
+    q.subqueries.push(SubqueryIn { col: col.clone(), sub_sql: stmt.sql, sub_params: move stmt.params, negated: true })
+    .Ok(move q)
+}
+
+fn rewrite_subquery_placeholders(sql: str, dialect: Dialect, mut params: Vec<Param>, sub_params: [Param]) -> str {
+    if dialect is .Sqlite {
+        for i: u64 in 0..sub_params.len() { params.push(sub_params[i].clone()) }
+        return sql.clone()
+    }
+    let out = std.bytes.Bytes.new()
+    let sb: [u8] = sql
+    let idx: u64 = 0u64
+    for i: u64 in 0..sb.len() {
+        if sb[i] == '?' && idx < sub_params.len() {
+            params.push(sub_params[idx].clone())
+            idx += 1u64
+            push_placeholder(mut out, dialect, params.len())
+        } else {
+            out.push_byte(sb[i])
+        }
+    }
+    out.to_str() ?? ""
+}
+
+fn push_subqueries(model: Model, dialect: Dialect, has_joins: bool, has_where_already: bool, subs: [SubqueryIn], mut sql: std.bytes.Bytes, mut params: Vec<Param>) -> Result<(), OrmError> {
+    if subs.is_empty() { return .Ok(()) }
+    for i: u64 in 0..subs.len() {
+        let sq = subs[i]
+        if !model.has_field(sq.col) { return .Err(.UnknownField(sq.col.clone())) }
+        sql.push_str(if i == 0u64 && !has_where_already { " WHERE " } else { " AND " })
+        sql.push_str(qualify_col(model.table, has_joins, sq.col))
+        sql.push_str(if sq.negated { " NOT IN (" } else { " IN (" })
+        let rewritten = rewrite_subquery_placeholders(sq.sub_sql, dialect, mut params, sq.sub_params.view_of())
+        sql.push_str(rewritten)
+        sql.push_str(")")
+    }
+    .Ok(())
+}
+
+/// Builds an atomic `UPDATE table SET target = source <op> ? WHERE ...` using Django-style `FExpr` values.
+pub fn Query.to_update_f_sql(q: Query, exprs: [FExpr], require_where: bool) -> Result<Statement, OrmError> {
+    q.model.validate()?
+    if exprs.is_empty() { return .Err(.EmptySet) }
+    if require_where && q.predicates.is_empty() && q.subqueries.is_empty() {
+        return .Err(.UnsafeMutation("refusing F() UPDATE without WHERE clause"))
+    }
+    let sql = std.bytes.Bytes.new()
+    let params = Vec.new<Param>()
+    sql.push_str("UPDATE ")
+    sql.push_str(q.model.table)
+    sql.push_str(" SET ")
+    for i: u64 in 0..exprs.len() {
+        let e = exprs[i]
+        if !q.model.has_field(e.target_col) { return .Err(.UnknownField(e.target_col.clone())) }
+        if !q.model.has_field(e.source_col) { return .Err(.UnknownField(e.source_col.clone())) }
+        let sym = match e.op {
+            "+" => "+",
+            "-" => "-",
+            "*" => "*",
+            _ => return .Err(.UnknownOperator(e.op.clone())),
+        }
+        if i > 0u64 { sql.push_str(", ") }
+        sql.push_str("${e.target_col} = ${e.source_col} ${sym} ")
+        params.push(e.val.clone())
+        push_placeholder(mut sql, q.dialect, params.len())
+    }
+    let had_pred = !q.predicates.is_empty()
+    push_predicates(q.model.clone(), q.dialect, false, q.predicates.view_of(), mut sql, mut params)?
+    push_subqueries(q.model.clone(), q.dialect, false, had_pred, q.subqueries.view_of(), mut sql, mut params)?
+    .Ok(Statement { sql: sql.to_str() ?? "", params: move params })
+}
+
 pub fn validate_param_for_field(f: Field, val: Param) -> Result<(), OrmError> {
     match val {
         .Null => {
@@ -863,11 +991,28 @@ pub fn Query.to_select_sql(q: Query) -> Result<Statement, OrmError> {
             sql.push_str(qualify_col(q.model.table, has_joins, c))
         }
     }
+    for ai: u64 in 0..q.annotations.len() {
+        let ann = q.annotations[ai]
+        let upper = match ann.agg_fn {
+            "count" | "COUNT" => "COUNT",
+            "sum" | "SUM" => "SUM",
+            "avg" | "AVG" => "AVG",
+            "min" | "MIN" => "MIN",
+            "max" | "MAX" => "MAX",
+            _ => return .Err(.UnknownOperator("unsupported aggregate: ${ann.agg_fn}")),
+        }
+        if ann.col != "*" && !q.model.has_field(ann.col) { return .Err(.UnknownField(ann.col.clone())) }
+        let alias = require_ident(ann.alias)?
+        let target = if ann.col == "*" { "*" } else { qualify_col(q.model.table, has_joins, ann.col) }
+        sql.push_str(", ${upper}(${target}) AS ${alias}")
+    }
     sql.push_str(" FROM ")
     sql.push_str(q.model.table)
     push_joins(q.model.table, q.joins.view_of(), mut sql)?
     let params = Vec.new<Param>()
+    let had_pred = !q.predicates.is_empty()
     push_predicates(q.model.clone(), q.dialect, has_joins, q.predicates.view_of(), mut sql, mut params)?
+    push_subqueries(q.model.clone(), q.dialect, has_joins, had_pred, q.subqueries.view_of(), mut sql, mut params)?
     if !q.group_cols.is_empty() {
         sql.push_str(" GROUP BY ")
         for i: u64 in 0..q.group_cols.len() {
@@ -924,7 +1069,9 @@ pub fn Query.to_count_sql(q: Query) -> Result<Statement, OrmError> {
     sql.push_str(q.model.table)
     push_joins(q.model.table, q.joins.view_of(), mut sql)?
     let params = Vec.new<Param>()
+    let had_pred = !q.predicates.is_empty()
     push_predicates(q.model.clone(), q.dialect, has_joins, q.predicates.view_of(), mut sql, mut params)?
+    push_subqueries(q.model.clone(), q.dialect, has_joins, had_pred, q.subqueries.view_of(), mut sql, mut params)?
     .Ok(Statement { sql: sql.to_str() ?? "", params: move params })
 }
 
@@ -936,7 +1083,9 @@ pub fn Query.to_exists_sql(q: Query) -> Result<Statement, OrmError> {
     sql.push_str(q.model.table)
     push_joins(q.model.table, q.joins.view_of(), mut sql)?
     let params = Vec.new<Param>()
+    let had_pred = !q.predicates.is_empty()
     push_predicates(q.model.clone(), q.dialect, has_joins, q.predicates.view_of(), mut sql, mut params)?
+    push_subqueries(q.model.clone(), q.dialect, has_joins, had_pred, q.subqueries.view_of(), mut sql, mut params)?
     sql.push_str(" LIMIT 1")
     .Ok(Statement { sql: sql.to_str() ?? "", params: move params })
 }

@@ -1,0 +1,82 @@
+/// Tenant-isolated row/object-level permissions (e.g. django-guardian style).
+namespace transfusion
+
+pub fn ensure_object_perms_table(mut db: bsqlite.Database) -> Result<(), str> needs { std.sys.Fs } {
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS transfusion_object_perms (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, tenant_id TEXT NOT NULL, app_label TEXT NOT NULL, model_name TEXT NOT NULL, object_id INTEGER NOT NULL, action TEXT NOT NULL, UNIQUE(user_id, tenant_id, app_label, model_name, object_id, action))") catch {
+        e => return .Err("cannot create transfusion_object_perms: ${bsqlite.error_text(e)}"),
+    }
+    .Ok(())
+}
+
+pub fn grant_object_perm(
+    mut db: bsqlite.Database,
+    user_id: i64,
+    tenant_id: str,
+    app_label: str,
+    model_name: str,
+    object_id: i64,
+    action: str,
+) -> Result<(), str> needs { std.sys.Fs } {
+    if user_id <= 0i64 || object_id <= 0i64 || tenant_id.is_empty() {
+        return .Err("invalid object permission target")
+    }
+    let _ = db.exec_params(
+        "INSERT OR IGNORE INTO transfusion_object_perms (user_id, tenant_id, app_label, model_name, object_id, action) VALUES (?, ?, ?, ?, ?, ?)",
+        [
+            .Int(user_id),
+            .Text(std.bytes.of_str(tenant_id)),
+            .Text(std.bytes.of_str(app_label)),
+            .Text(std.bytes.of_str(model_name)),
+            .Int(object_id),
+            .Text(std.bytes.of_str(action)),
+        ],
+    ) catch { e => return .Err("cannot grant object permission: ${bsqlite.error_text(e)}") }
+    .Ok(())
+}
+
+pub fn revoke_object_perm(
+    mut db: bsqlite.Database,
+    user_id: i64,
+    tenant_id: str,
+    app_label: str,
+    model_name: str,
+    object_id: i64,
+    action: str,
+) -> Result<bool, str> needs { std.sys.Fs } {
+    let _ = db.exec_params(
+        "DELETE FROM transfusion_object_perms WHERE user_id = ? AND tenant_id = ? AND app_label = ? AND model_name = ? AND object_id = ? AND action = ?",
+        [
+            .Int(user_id),
+            .Text(std.bytes.of_str(tenant_id)),
+            .Text(std.bytes.of_str(app_label)),
+            .Text(std.bytes.of_str(model_name)),
+            .Int(object_id),
+            .Text(std.bytes.of_str(action)),
+        ],
+    ) catch { e => return .Err("cannot revoke object permission: ${bsqlite.error_text(e)}") }
+    let left = user_has_object_perm(mut db, user_id, tenant_id, app_label, model_name, object_id, action)
+    .Ok(!left)
+}
+
+pub fn user_has_object_perm(
+    mut db: bsqlite.Database,
+    user_id: i64,
+    tenant_id: str,
+    app_label: str,
+    model_name: str,
+    object_id: i64,
+    action: str,
+) -> bool needs { std.sys.Fs } {
+    let rows = db.query_params(
+        "SELECT 1 FROM transfusion_object_perms WHERE user_id = ? AND tenant_id = ? AND app_label = ? AND model_name = ? AND object_id = ? AND action = ? LIMIT 1",
+        [
+            .Int(user_id),
+            .Text(std.bytes.of_str(tenant_id)),
+            .Text(std.bytes.of_str(app_label)),
+            .Text(std.bytes.of_str(model_name)),
+            .Int(object_id),
+            .Text(std.bytes.of_str(action)),
+        ],
+    ) catch { _ => return false }
+    rows.len() > 0u64
+}

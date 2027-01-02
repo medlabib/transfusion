@@ -1,0 +1,46 @@
+/// RFC-compliant Server-Sent Events (SSE, `text/event-stream`) event encoder.
+namespace transfusion
+
+pub const MAX_SSE_DATA_BYTES: u64 = 65536u64
+
+pub struct SseEvent {
+    pub event: str = ""
+    pub id: str = ""
+    pub retry_ms: Option<u64> = .None
+    pub data: str
+}
+
+fn is_safe_sse_field(s: str) -> bool {
+    !s.contains("\r") && !s.contains("\n") && !has_ctl_chars(s)
+}
+
+/// Formats an SSE event with proper multi-line `data:` framing and header injection guards.
+pub fn format_sse_event(ev: SseEvent) -> Result<str, str> {
+    if !ev.event.is_empty() && !is_safe_sse_field(ev.event) {
+        return .Err("invalid SSE event name")
+    }
+    if !ev.id.is_empty() && !is_safe_sse_field(ev.id) {
+        return .Err("invalid SSE event id")
+    }
+    if ev.data.len() > MAX_SSE_DATA_BYTES {
+        return .Err("SSE payload exceeds size limit")
+    }
+    let out = std.bytes.Bytes.new()
+    if !ev.id.is_empty() {
+        out.push_str("id: ${ev.id}\n")
+    }
+    if !ev.event.is_empty() {
+        out.push_str("event: ${ev.event}\n")
+    }
+    if ev.retry_ms is .Some(ms) {
+        out.push_str("retry: ${ms}\n")
+    }
+    let lines = ev.data.split("\n")
+    for i: u64 in 0..lines.len() {
+        let raw = lines[i]
+        let line = if raw.ends_with("\r") { raw[0u64..raw.len() - 1u64].clone() } else { raw.clone() }
+        out.push_str("data: ${line}\n")
+    }
+    out.push_byte('\n')
+    .Ok(out.to_str() ?? "")
+}

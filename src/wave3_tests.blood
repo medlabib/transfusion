@@ -74,3 +74,93 @@ test "wave 3 declarative m2m, date, datetime, decimal and tenant-isolated M2M ru
         }
     }
 }
+
+test "wave 3 ORM F() expressions, annotate(), subqueries (sqlite & postgres), and live SQLite rebuild" {
+    let posts_m = transfusion_orm.Model {
+        table: "posts",
+        fields: [
+            transfusion_orm.Field { name: "id", kind: .Integer, primary_key: true, autoincrement: true },
+            transfusion_orm.Field { name: "author_id", kind: .Integer },
+            transfusion_orm.Field { name: "title", kind: .Text },
+            transfusion_orm.Field { name: "views", kind: .Integer, default_sql: "0" },
+        ],
+    }
+    let authors_m = transfusion_orm.Model {
+        table: "authors",
+        fields: [
+            transfusion_orm.Field { name: "id", kind: .Integer, primary_key: true, autoincrement: true },
+            transfusion_orm.Field { name: "active", kind: .Bool },
+        ],
+    }
+    let active_authors = transfusion_orm.Query.from(authors_m).select(["id"]).where_eq("active", .Bool(true))
+    let q_sub_pg = transfusion_orm.Query.from(posts_m.clone())
+        .with_dialect(.Postgres)
+        .where_eq("title", .Text("hello"))
+        .where_in_subquery("author_id", active_authors)
+    assert q_sub_pg is .Ok(_)
+    if q_sub_pg is .Ok(q) {
+        let stmt_r = q.to_select_sql()
+        assert stmt_r is .Ok(_)
+        if stmt_r is .Ok(stmt) {
+            assert stmt.sql.contains("title = $1")
+            assert stmt.sql.contains("author_id IN (SELECT id FROM authors WHERE active = $2)")
+            assert stmt.params.len() == 2u64
+        }
+    }
+
+    let ann_r = transfusion_orm.Query.from(posts_m.clone())
+        .select(["author_id"])
+        .annotate("COUNT", "*", "post_count")
+        .group_by(["author_id"])
+        .to_select_sql()
+    assert ann_r is .Ok(_)
+    if ann_r is .Ok(stmt) {
+        assert stmt.sql.contains("COUNT(*) AS post_count")
+    }
+
+    let f_upd_r = transfusion_orm.Query.from(posts_m.clone())
+        .where_eq("id", .Int(1i64))
+        .to_update_f_sql([transfusion_orm.FExpr.add("views", "views", .Int(1i64))], true)
+    assert f_upd_r is .Ok(_)
+    if f_upd_r is .Ok(stmt) {
+        assert stmt.sql == "UPDATE posts SET views = views + ? WHERE id = ?"
+        assert stmt.params.len() == 2u64
+    }
+    // Unscoped F() update MUST fail closed.
+    assert transfusion_orm.Query.from(posts_m).to_update_f_sql([transfusion_orm.FExpr.add("views", "views", .Int(1i64))], true) is .Err(_)
+
+    // Live SQLite rebuild preserving common columns and dropping removed column.
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let db = bsqlite.Database.open_writer("/rebuild_live.db", "")?
+        defer bsqlite.Database.close(move db)
+        let old_m = transfusion_orm.Model {
+            table: "notes",
+            fields: [
+                transfusion_orm.Field { name: "id", kind: .Integer, primary_key: true, autoincrement: true },
+                transfusion_orm.Field { name: "title", kind: .Text },
+                transfusion_orm.Field { name: "legacy", kind: .Text },
+            ],
+        }
+        let new_m = transfusion_orm.Model {
+            table: "notes",
+            fields: [
+                transfusion_orm.Field { name: "id", kind: .Integer, primary_key: true, autoincrement: true },
+                transfusion_orm.Field { name: "title", kind: .Text },
+                transfusion_orm.Field { name: "views", kind: .Integer, default_sql: "0" },
+            ],
+        }
+        let ddl = old_m.create_table_sql(.Sqlite)
+        if ddl is .Ok(sql) {
+            let _ = db.exec(sql)?
+            let _ = db.exec("INSERT INTO notes (title, legacy) VALUES ('Keep me', 'Drop me')")?
+            let rebuilt = execute_sqlite_rebuild(mut db, old_m, new_m)
+            assert rebuilt is .Ok(_)
+            let rows = db.query("SELECT id, title, views FROM notes")?
+            assert rows.len() == 1u64
+            if rows.get(0u64) is .Some(row) {
+                assert cell_str(row, 1u64) == "Keep me"
+                assert cell_i64(row, 2u64) == 0i64
+            }
+        }
+    }
+}

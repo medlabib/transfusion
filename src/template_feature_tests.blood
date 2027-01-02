@@ -103,3 +103,30 @@ test "template wave 2 supports float, boolean ops, loop vars, with/set, built-in
     assert render_template_str("{% with label='Hi' %}{{ label }}{% endwith %}:{{ label }}", ctx) == .Ok("Hi:")
     assert render_template_str("{% set x='saved' %}{{ x }}", ctx) == .Ok("saved")
 }
+
+test "template macros, AST token caching, and multi-level inheritance" {
+    let ctx = TemplateContext.new()
+    ctx.set("who", "<Ada>")
+    let src = "{% macro badge(label, kind) %}<span class=\"{{ kind }}\">{{ label }}</span>{% endmacro %}{% call badge(who, 'info') %}|{% call badge('OK', 'ok') %}"
+    let cache = TemplateCache.new(16u64)
+    let r1 = render_template_cached(mut cache, "badge_page", src, ctx)
+    let r2 = render_template_cached(mut cache, "badge_page", src, ctx)
+    assert r1 == .Ok("<span class=\"info\">&lt;Ada&gt;</span>|<span class=\"ok\">OK</span>")
+    assert r2 == r1
+    assert cache.misses == 1u64 && cache.hits == 1u64 && cache.len() == 1u64
+    assert render_template_str("{% macro f(a) %}{{ a }}{% endmacro %}{% call f('x', 'y') %}", ctx) is .Err
+
+    provide { std.sys.Host } {
+        let base = "target/tmp_template_multilevel"
+        let _ = try std.sys.Fs.remove_tree(base)
+        defer { let _ = try std.sys.Fs.remove_tree(base) }
+        std.sys.Fs.make_dir_all(base)?
+        let _ = write_text_file("${base}/base.html", "<html>{% block body %}base{% endblock %}</html>")
+        let _ = write_text_file("${base}/mid.html", "{% extends 'base.html' %}{% block body %}[{% block inner %}mid{% endblock %}]{% endblock %}")
+        let _ = write_text_file("${base}/leaf.html", "{% extends 'mid.html' %}{% block inner %}{{ who }}{% endblock %}")
+        let _ = write_text_file("${base}/cyc_a.html", "{% extends 'cyc_b.html' %}")
+        let _ = write_text_file("${base}/cyc_b.html", "{% extends 'cyc_a.html' %}")
+        assert render_template_file(base, "leaf.html", ctx) == .Ok("<html>[&lt;Ada&gt;]</html>")
+        assert render_template_file(base, "cyc_a.html", ctx) is .Err
+    }
+}

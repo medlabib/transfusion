@@ -1,0 +1,44 @@
+/// RFC 9112 §7.1 HTTP/1.1 chunked transfer-encoding helpers for streaming responses.
+namespace transfusion
+
+fn push_hex_u64(mut out: std.bytes.Bytes, n: u64) {
+    if n == 0u64 {
+        out.push_byte('0')
+        return
+    }
+    let digits = "0123456789abcdef"
+    let db: [u8] = digits
+    let rev = std.bytes.Bytes.new()
+    let v = n
+    while v > 0u64 {
+        rev.push_byte(db[(v & 15u64)])
+        v = v >> 4u64
+    }
+    let rb = rev.view_of()
+    let i = rb.len()
+    while i > 0u64 {
+        i -= 1u64
+        out.push_byte(rb[i])
+    }
+}
+
+/// Encodes one non-empty byte slice as an HTTP/1.1 chunk frame (`<hex-len>\r\n<bytes>\r\n`).
+/// Empty slices are ignored because `0\r\n\r\n` terminates the chunked message.
+pub fn encode_http_chunk(mut out: std.bytes.Bytes, chunk: [u8]) {
+    if chunk.is_empty() { return }
+    push_hex_u64(mut out, chunk.len())
+    out.push_str("\r\n")
+    out.push_bytes(chunk)
+    out.push_str("\r\n")
+}
+
+/// Encodes a sequence of chunks terminated by the final zero-length chunk (`0\r\n\r\n`).
+pub fn encode_http_chunks_stream(chunks: [str]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for i: u64 in 0..chunks.len() {
+        let cb: [u8] = chunks[i]
+        encode_http_chunk(mut out, cb)
+    }
+    out.push_str("0\r\n\r\n")
+    out.view_of().to_vec()
+}

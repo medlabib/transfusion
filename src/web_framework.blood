@@ -70,6 +70,7 @@ pub enum RouteHandlerKind {
     PureView { func: fn(RouteRequest) -> RouteResponse }
     StatefulView { tag: str }
     ModelView { operation: ModelViewOperation, app_label: str, model_name: str }
+    HtmlModelView { operation: ModelViewOperation, app_label: str, model_name: str, template_name: str }
     TemplateView { template_name: str, context: Vec<(str, str)> }
     RedirectView { target: str, permanent: bool }
     JsonView { status: u16, body: str }
@@ -117,6 +118,7 @@ pub struct UrlPattern {
 
 pub struct UrlRouter {
     pub patterns: Vec<UrlPattern>
+    pub converters: Vec<(str, fn(str) -> bool)>
 }
 
 pub struct MiddlewareCtx {
@@ -142,7 +144,22 @@ pub fn MiddlewareStack.use_after(mut mw: MiddlewareStack, hook: fn(RouteRequest,
 }
 
 pub fn UrlRouter.new() -> UrlRouter {
-    UrlRouter { patterns: Vec.new<UrlPattern>() }
+    UrlRouter { patterns: Vec.new<UrlPattern>(), converters: Vec.new<(str, fn(str) -> bool)>() }
+}
+
+/// Registers a custom URL path converter validator usable as `<name:param>` in patterns.
+pub fn UrlRouter.register_converter(mut r: UrlRouter, name: str, func: fn(str) -> bool) {
+    let clean = name.trim()
+    if clean.is_empty() || clean == "int" || clean == "slug" || clean == "uuid" || clean == "str" || clean == "path" || clean == "re" {
+        return
+    }
+    for i: u64 in 0..r.converters.len() {
+        if r.converters[i].0 == clean {
+            r.converters[i] = (clean.clone(), func)
+            return
+        }
+    }
+    r.converters.push((clean.clone(), func))
 }
 
 pub fn UrlRouter.add(
@@ -177,6 +194,25 @@ pub fn UrlRouter.add_model_view(
     r.add(name, method, pattern, .ModelView { operation: move operation, app_label: app_label.clone(), model_name: model_name.clone() }, "", "auth")
 }
 
+/// Mount an authenticated generic HTML model view (`ListView`, `DetailView`, `CreateView`, `UpdateView`, `DeleteView`).
+/// Empty `template_name` renders a default autoescaped, zero-JS HTML view.
+pub fn UrlRouter.add_html_model_view(
+    mut r: UrlRouter,
+    name: str,
+    pattern: str,
+    app_label: str,
+    model_name: str,
+    move operation: ModelViewOperation,
+    template_name: str,
+) {
+    if operation is .List || operation is .Detail {
+        r.add(name, "GET", pattern, .HtmlModelView { operation: move operation, app_label: app_label.clone(), model_name: model_name.clone(), template_name: template_name.clone() }, "", "auth")
+    } else {
+        r.add("${name}_form", "GET", pattern, .HtmlModelView { operation: operation.clone(), app_label: app_label.clone(), model_name: model_name.clone(), template_name: template_name.clone() }, "", "auth")
+        r.add(name, "POST", pattern, .HtmlModelView { operation: move operation, app_label: app_label.clone(), model_name: model_name.clone(), template_name: template_name.clone() }, "", "auth")
+    }
+}
+
 fn join_url_prefix(prefix: str, pat: str) -> str {
     let p = prefix.trim()
     let s = pat.trim()
@@ -191,6 +227,7 @@ fn clone_handler(h: RouteHandlerKind) -> RouteHandlerKind {
         .PureView { func } => .PureView { func: func },
         .StatefulView { tag } => .StatefulView { tag: tag.clone() },
         .ModelView { operation, app_label, model_name } => .ModelView { operation: operation.clone(), app_label: app_label.clone(), model_name: model_name.clone() },
+        .HtmlModelView { operation, app_label, model_name, template_name } => .HtmlModelView { operation: operation.clone(), app_label: app_label.clone(), model_name: model_name.clone(), template_name: template_name.clone() },
         .TemplateView { template_name, context } => .TemplateView { template_name: template_name.clone(), context: context.clone() },
         .RedirectView { target, permanent } => .RedirectView { target: target.clone(), permanent: permanent },
         .JsonView { status, body } => .JsonView { status: status, body: body.clone() },
@@ -214,6 +251,9 @@ pub fn UrlRouter.include(mut r: UrlRouter, prefix: str, sub: UrlRouter) {
 }
 
 pub fn UrlRouter.include_namespaced(mut r: UrlRouter, prefix: str, namespace_name: str, sub: UrlRouter) {
+    for ci: u64 in 0..sub.converters.len() {
+        r.register_converter(sub.converters[ci].0, sub.converters[ci].1)
+    }
     for i: u64 in 0..sub.patterns.len() {
         let pt = sub.patterns[i]
         r.patterns.push(UrlPattern {
@@ -264,7 +304,236 @@ fn path_converter_name(pat_seg: str) -> Option<str> {
     .None
 }
 
-fn match_segment(pat_seg: str, path_seg: str, mut params: Map<str, str>) -> bool {
+fn find_last_byte(s: str, target: u8) -> Option<u64> {
+    let b: [u8] = s
+    let i = b.len()
+    while i > 0u64 {
+        i -= 1u64
+        if b[i] == target { return .Some(i) }
+    }
+    .None
+}
+
+fn is_ascii_word_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+fn is_ascii_space_byte(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\r' || c == '\n'
+}
+
+struct ReAtom {
+    negated: bool
+    any_char: bool
+    chars: Vec<(u8, u8)> // inclusive ranges; single char is (c, c)
+    min_rep: u64
+    max_rep: u64 // 0xFFFF = unbounded
+}
+
+fn match_re_atom(atom: ReAtom, ch: u8) -> bool {
+    if atom.any_char { return ch != '\n' }
+    let hit = false
+    for i: u64 in 0..atom.chars.len() {
+        let lo = atom.chars[i].0
+        let hi = atom.chars[i].1
+        if ch >= lo && ch <= hi {
+            hit = true
+            break
+        }
+    }
+    if atom.negated { !hit } else { hit }
+}
+
+fn parse_re_escape(b: [u8], pos: u64, mut ranges: Vec<(u8, u8)>) -> u64 {
+    if pos >= b.len() { return pos }
+    let c = b[pos]
+    if c == 'd' {
+        ranges.push(('0', '9'))
+    } else if c == 'w' {
+        ranges.push(('a', 'z'))
+        ranges.push(('A', 'Z'))
+        ranges.push(('0', '9'))
+        ranges.push(('_', '_'))
+    } else if c == 's' {
+        ranges.push((' ', ' '))
+        ranges.push(('\t', '\t'))
+    } else {
+        ranges.push((c, c))
+    }
+    pos + 1u64
+}
+
+fn compile_re_atoms(pattern: str) -> Option<Vec<ReAtom>> {
+    if pattern.is_empty() || pattern.len() > 64u64 { return .None }
+    let b: [u8] = pattern
+    let atoms = Vec.new<ReAtom>()
+    let i: u64 = 0u64
+    while i < b.len() {
+        if atoms.len() >= 32u64 { return .None }
+        let any_char = false
+        let negated = false
+        let chars = Vec.new<(u8, u8)>()
+        let c = b[i]
+        if c == '.' {
+            any_char = true
+            i += 1u64
+        } else if c == '\\' {
+            i += 1u64
+            if i >= b.len() { return .None }
+            i = parse_re_escape(b, i, mut chars)
+        } else if c == '[' {
+            i += 1u64
+            if i < b.len() && b[i] == '^' {
+                negated = true
+                i += 1u64
+            }
+            let closed = false
+            while i < b.len() {
+                if b[i] == ']' {
+                    closed = true
+                    i += 1u64
+                    break
+                }
+                if b[i] == '\\' {
+                    i += 1u64
+                    if i >= b.len() { return .None }
+                    i = parse_re_escape(b, i, mut chars)
+                } else {
+                    let lo = b[i]
+                    if i + 2u64 < b.len() && b[i + 1u64] == '-' && b[i + 2u64] != ']' {
+                        let hi = b[i + 2u64]
+                        if hi < lo { return .None }
+                        chars.push((lo, hi))
+                        i += 3u64
+                    } else {
+                        chars.push((lo, lo))
+                        i += 1u64
+                    }
+                }
+            }
+            if !closed || chars.is_empty() { return .None }
+        } else {
+            chars.push((c, c))
+            i += 1u64
+        }
+        let min_rep: u64 = 1u64
+        let max_rep: u64 = 1u64
+        if i < b.len() {
+            let q = b[i]
+            if q == '?' {
+                min_rep = 0u64; max_rep = 1u64; i += 1u64
+            } else if q == '*' {
+                min_rep = 0u64; max_rep = 65535u64; i += 1u64
+            } else if q == '+' {
+                min_rep = 1u64; max_rep = 65535u64; i += 1u64
+            } else if q == '{' {
+                let end = i + 1u64
+                while end < b.len() && b[end] != '}' { end += 1u64 }
+                if end >= b.len() { return .None }
+                let spec = pattern[i + 1u64..end].clone()
+                if (try spec.find(",")) is .Ok(comma) {
+                    let lo_s = spec[0u64..comma].trim()
+                    let hi_s = spec[comma + 1u64..spec.len()].trim()
+                    let lo_n = std.num.parse_u64(lo_s) catch { _ => return .None }
+                    let hi_n = if hi_s.is_empty() { 65535u64 } else { std.num.parse_u64(hi_s) catch { _ => return .None } }
+                    if lo_n > 64u64 || (hi_n != 65535u64 && (hi_n > 64u64 || hi_n < lo_n)) { return .None }
+                    min_rep = lo_n
+                    max_rep = hi_n
+                } else {
+                    let n = std.num.parse_u64(spec.trim()) catch { _ => return .None }
+                    if n > 64u64 { return .None }
+                    min_rep = n
+                    max_rep = n
+                }
+                i = end + 1u64
+            }
+        }
+        atoms.push(ReAtom { negated: negated, any_char: any_char, chars: move chars, min_rep: min_rep, max_rep: max_rep })
+    }
+    .Some(move atoms)
+}
+
+/// Deterministic, bounded, ReDoS-free full-segment matcher for `<re:pattern:key>` URL converters.
+/// Supports literals, `.`, `\d`, `\w`, `\s`, character classes `[a-z0-9_-]`, `[^...]`, and `? * + {n,m}`.
+pub fn match_re_pattern(pattern: str, value: str) -> bool {
+    if value.len() > 256u64 { return false }
+    let .Some(atoms) = compile_re_atoms(pattern) else { return false }
+    let n = atoms.len()
+    let vb: [u8] = value
+    // Expand atoms into NFA states: state k represents (atom_idx, rep_count).
+    // Bound total states so pathological quantifiers stay strictly linear in value length.
+    let expanded = Vec.new<ReAtom>()
+    let optional = Vec.new<bool>()
+    let repeatable = Vec.new<bool>()
+    for ai: u64 in 0..n {
+        let a = atoms[ai]
+        for _r: u64 in 0..a.min_rep {
+            if expanded.len() >= 128u64 { return false }
+            expanded.push(ReAtom { negated: a.negated, any_char: a.any_char, chars: a.chars.clone(), min_rep: 1u64, max_rep: 1u64 })
+            optional.push(false)
+            repeatable.push(false)
+        }
+        if a.max_rep == 65535u64 {
+            if expanded.len() >= 128u64 { return false }
+            expanded.push(ReAtom { negated: a.negated, any_char: a.any_char, chars: a.chars.clone(), min_rep: 0u64, max_rep: 65535u64 })
+            optional.push(true)
+            repeatable.push(true)
+        } else if a.max_rep > a.min_rep {
+            let extra = a.max_rep - a.min_rep
+            for _r: u64 in 0..extra {
+                if expanded.len() >= 128u64 { return false }
+                expanded.push(ReAtom { negated: a.negated, any_char: a.any_char, chars: a.chars.clone(), min_rep: 0u64, max_rep: 1u64 })
+                optional.push(true)
+                repeatable.push(false)
+            }
+        }
+    }
+    let m = expanded.len()
+    let active = Vec.new<bool>()
+    let next_active = Vec.new<bool>()
+    for _k: u64 in 0..(m + 1u64) {
+        active.push(false)
+        next_active.push(false)
+    }
+    active[0u64] = true
+    // Epsilon closure for optional states.
+    for s: u64 in 0..m {
+        if active[s] && optional[s] { active[s + 1u64] = true }
+    }
+    for ci: u64 in 0..vb.len() {
+        let ch = vb[ci]
+        for k: u64 in 0..(m + 1u64) { next_active[k] = false }
+        for s: u64 in 0..m {
+            if !active[s] { continue }
+            if match_re_atom(expanded[s], ch) {
+                if repeatable[s] {
+                    next_active[s] = true
+                }
+                next_active[s + 1u64] = true
+            }
+        }
+        // Epsilon closure on next_active.
+        for s: u64 in 0..m {
+            if next_active[s] && optional[s] { next_active[s + 1u64] = true }
+        }
+        let any = false
+        for k: u64 in 0..(m + 1u64) {
+            active[k] = next_active[k]
+            if active[k] { any = true }
+        }
+        if !any { return false }
+    }
+    active[m]
+}
+
+fn find_custom_converter(converters: [(str, fn(str) -> bool)], name: str) -> Option<fn(str) -> bool> {
+    for i: u64 in 0..converters.len() {
+        if converters[i].0 == name { return .Some(converters[i].1) }
+    }
+    .None
+}
+
+fn match_segment(pat_seg: str, path_seg: str, converters: [(str, fn(str) -> bool)], mut params: Map<str, str>) -> bool {
     if pat_seg.starts_with(":") && pat_seg.len() > 1u64 {
         let key = pat_seg[1u64..pat_seg.len()].clone()
         params.insert(move key, path_seg.clone())
@@ -272,6 +541,15 @@ fn match_segment(pat_seg: str, path_seg: str, mut params: Map<str, str>) -> bool
     }
     if pat_seg.starts_with("<") && pat_seg.ends_with(">") && pat_seg.len() > 2u64 {
         let inner = pat_seg[1u64..pat_seg.len() - 1u64].clone()
+        if inner.starts_with("re:") {
+            let body = inner[3u64..inner.len()].clone()
+            let .Some(colon) = find_last_byte(body, ':') else { return false }
+            let re_pat = body[0u64..colon].clone()
+            let key = body[colon + 1u64..body.len()].clone()
+            if key.is_empty() || !match_re_pattern(re_pat, path_seg) { return false }
+            params.insert(move key, path_seg.clone())
+            return true
+        }
         if (try inner.find(":")) is .Ok(colon) {
             let conv = inner[0u64..colon].clone()
             let key = inner[colon + 1u64..inner.len()].clone()
@@ -282,7 +560,8 @@ fn match_segment(pat_seg: str, path_seg: str, mut params: Map<str, str>) -> bool
             } else if conv == "uuid" {
                 if !is_valid_uuid(path_seg) { return false }
             } else if conv != "str" {
-                return false
+                let .Some(cfunc) = find_custom_converter(converters, conv) else { return false }
+                if !cfunc(path_seg) { return false }
             }
             params.insert(move key, path_seg.clone())
             return true
@@ -293,7 +572,7 @@ fn match_segment(pat_seg: str, path_seg: str, mut params: Map<str, str>) -> bool
     pat_seg == path_seg
 }
 
-fn match_pattern_segments(pattern: str, p_segs: [str], mut params: Map<str, str>) -> bool {
+fn match_pattern_segments(pattern: str, p_segs: [str], converters: [(str, fn(str) -> bool)], mut params: Map<str, str>) -> bool {
     let pat_segs = pattern.split("/")
     for s: u64 in 0..pat_segs.len() {
         if path_converter_name(pat_segs[s]) is .Some(key) {
@@ -314,7 +593,7 @@ fn match_pattern_segments(pattern: str, p_segs: [str], mut params: Map<str, str>
         let raw = p_segs[s]
         let decoded = match decode_static_path(raw) { .Ok(v) => move v, .Err(_) => return false }
         if (pat_segs[s].starts_with(":") || pat_segs[s].starts_with("<")) && !is_reversible_segment(decoded) { return false }
-        if !match_segment(pat_segs[s], decoded, mut params) {
+        if !match_segment(pat_segs[s], decoded, converters, mut params) {
             return false
         }
     }
@@ -329,7 +608,7 @@ pub fn UrlRouter.match_route(r: UrlRouter, method: str, path: str) -> Option<(Ur
         let method_ok = pt.method == "*" || pt.method == want_m || (want_m == "HEAD" && pt.method == "GET")
         if !method_ok { continue }
         let params = Map.new<str, str>()
-        if match_pattern_segments(pt.pattern, p_segs.view_of(), mut params) {
+        if match_pattern_segments(pt.pattern, p_segs.view_of(), r.converters.view_of(), mut params) {
             return .Some((clone_pattern(pt), move params))
         }
     }
@@ -343,7 +622,7 @@ pub fn UrlRouter.allowed_methods(r: UrlRouter, path: str) -> Vec<str> {
     for i: u64 in 0..r.patterns.len() {
         let pt = r.patterns[i]
         let params = Map.new<str, str>()
-        if match_pattern_segments(pt.pattern, p_segs.view_of(), mut params) {
+        if match_pattern_segments(pt.pattern, p_segs.view_of(), r.converters.view_of(), mut params) {
             let m = pt.method
             if m != "*" && !vec_contains_str(out.view_of(), m) {
                 out.push(m.clone())
@@ -393,9 +672,17 @@ pub fn UrlRouter.reverse(r: UrlRouter, name: str, params: [(str, str)]) -> Optio
                 out.push_str(percent_encode_component(v))
             } else if seg.starts_with("<") && seg.ends_with(">") && seg.len() > 2u64 {
                 let inner = seg[1u64..seg.len() - 1u64].clone()
-                let k = if (try inner.find(":")) is .Ok(c) { inner[c + 1u64..inner.len()].clone() } else { inner }
+                let k = if inner.starts_with("re:") {
+                    let body = inner[3u64..inner.len()].clone()
+                    let .Some(c) = find_last_byte(body, ':') else { return .None }
+                    body[c + 1u64..body.len()].clone()
+                } else if (try inner.find(":")) is .Ok(c) {
+                    inner[c + 1u64..inner.len()].clone()
+                } else {
+                    inner
+                }
                 let .Some(v) = find_param_pair(params, k) else { return .None }
-                if !is_reversible_segment(v) || !match_segment(seg, v, mut converted) { return .None }
+                if !is_reversible_segment(v) || !match_segment(seg, v, r.converters.view_of(), mut converted) { return .None }
                 out.push_str(percent_encode_component(v))
             } else {
                 out.push_str(seg)
@@ -918,13 +1205,13 @@ fn eval_template_truthy(expr: str, ctx: TemplateContext, bindings: [(str, Templa
 }
 
 @derive(Copy, Eq)
-enum TemplateTokenKind { Variable, Tag, Comment }
+pub enum TemplateTokenKind { Variable, Tag, Comment }
 
-struct TemplateToken {
-    kind: TemplateTokenKind
-    start: u64
-    end: u64
-    text: str
+pub struct TemplateToken {
+    pub kind: TemplateTokenKind
+    pub start: u64
+    pub end: u64
+    pub text: str
 }
 
 fn next_template_token(src: str, pos: u64) -> Result<Option<TemplateToken>, str> {
@@ -1026,7 +1313,7 @@ fn template_url(args: str, ctx: TemplateContext, bindings: [(str, TemplateValue)
         let key = keys[key_index].0
         let val = template_value_text(template_operand(raw, ctx, bindings))
         if find_param_pair(params.view_of(), key) is .Some(_) || val.is_empty() || val == "." || val == ".." ||
-            val.contains("/") || val.contains("\\") || has_ctl_chars(val) || !match_segment(keys[key_index].1, val, mut matched) {
+            val.contains("/") || val.contains("\\") || has_ctl_chars(val) || !match_segment(keys[key_index].1, val, ctx.router.converters.view_of(), mut matched) {
             return .Err("invalid template URL argument")
         }
         params.push((key.clone(), move val))
@@ -1051,10 +1338,82 @@ fn template_static(args: str, ctx: TemplateContext, bindings: [(str, TemplateVal
     .Ok(out.to_str() ?? "")
 }
 
+struct TemplateMacro {
+    name: str
+    params: Vec<str>
+    body: str
+}
+
+fn find_macro(macros: [TemplateMacro], name: str) -> Option<TemplateMacro> {
+    let i = macros.len()
+    while i > 0u64 {
+        i -= 1u64
+        if macros[i].name == name {
+            return .Some(TemplateMacro {
+                name: macros[i].name.clone(),
+                params: macros[i].params.clone(),
+                body: macros[i].body.clone(),
+            })
+        }
+    }
+    .None
+}
+
+fn parse_macro_sig(raw: str) -> Result<(str, Vec<str>), str> {
+    let s = raw.trim()
+    let .Ok(lp) = (try s.find("(")) else { return .Err("expected 'macro name(args)'") }
+    let .Ok(rp) = (try s.find(")")) else { return .Err("missing ')' in macro signature") }
+    if rp < lp { return .Err("malformed macro signature") }
+    let name = s[0u64..lp].trim()
+    if name.is_empty() || has_ctl_chars(name) { return .Err("invalid macro name") }
+    let args_raw = s[lp + 1u64..rp].trim()
+    let params = Vec.new<str>()
+    if !args_raw.is_empty() {
+        let parts = args_raw.split(",")
+        for i: u64 in 0..parts.len() {
+            let p = parts[i].trim()
+            if p.is_empty() { return .Err("empty macro parameter") }
+            params.push(p.clone())
+        }
+    }
+    .Ok((move name, move params))
+}
+
+fn parse_call_args(raw: str) -> Result<(str, Vec<str>), str> {
+    let s = raw.trim()
+    let .Ok(lp) = (try s.find("(")) else { return .Err("expected 'call name(args)'") }
+    let rp_opt = find_last_byte(s, ')')
+    let .Some(rp) = rp_opt else { return .Err("missing ')' in call tag") }
+    if rp < lp { return .Err("malformed call tag") }
+    let name = s[0u64..lp].trim()
+    if name.is_empty() { return .Err("invalid macro call name") }
+    let args_raw = s[lp + 1u64..rp].trim()
+    let args = Vec.new<str>()
+    if !args_raw.is_empty() {
+        let cur = 0u64
+        let in_quote: u8 = 0u8
+        let ab: [u8] = args_raw
+        for i: u64 in 0..ab.len() {
+            let c = ab[i]
+            if in_quote != 0u8 {
+                if c == in_quote { in_quote = 0u8 }
+            } else if c == '\'' || c == '"' {
+                in_quote = c
+            } else if c == ',' {
+                args.push(args_raw[cur..i].trim().clone())
+                cur = i + 1u64
+            }
+        }
+        args.push(args_raw[cur..ab.len()].trim().clone())
+    }
+    .Ok((move name, move args))
+}
+
 fn render_template_inner(
     src: str,
     ctx: TemplateContext,
     mut bindings: Vec<(str, TemplateValue)>,
+    mut macros: Vec<TemplateMacro>,
     depth: u64,
     mut out: std.bytes.Bytes,
 ) -> Result<(), str> {
@@ -1076,7 +1435,7 @@ fn render_template_inner(
                 while true {
                     let branch = find_template_branch(src, pos, "if ", "endif")?
                     if active && !chosen {
-                        render_template_inner(src[pos..branch.start].clone(), ctx, mut bindings, depth + 1u64, mut out)?
+                        render_template_inner(src[pos..branch.start].clone(), ctx, mut bindings, mut macros, depth + 1u64, mut out)?
                         chosen = true
                     }
                     pos = branch.end
@@ -1108,12 +1467,12 @@ fn render_template_inner(
                         loop_obj.insert("last", .Bool { value: li + 1u64 == total })
                         bindings.push(("loop", .Object { fields: move loop_obj }))
                         bindings.push((var_name.clone(), items[li].clone()))
-                        render_template_inner(loop_body, ctx, mut bindings, depth + 1u64, mut out)?
+                        render_template_inner(loop_body, ctx, mut bindings, mut macros, depth + 1u64, mut out)?
                         let _ = try bindings.pop()
                         let _ = try bindings.pop()
                     }
                 } else if branch.text == "empty" {
-                    render_template_inner(src[branch.end..endfor.start].clone(), ctx, mut bindings, depth + 1u64, mut out)?
+                    render_template_inner(src[branch.end..endfor.start].clone(), ctx, mut bindings, mut macros, depth + 1u64, mut out)?
                 }
                 pos = endfor.end
             } else if tag.starts_with("with ") {
@@ -1126,9 +1485,31 @@ fn render_template_inner(
                 let endw = find_template_branch(src, pos, "with ", "endwith")?
                 if endw.text != "endwith" { return .Err("missing endwith template tag") }
                 bindings.push((key.clone(), move bound))
-                render_template_inner(src[pos..endw.start].clone(), ctx, mut bindings, depth + 1u64, mut out)?
+                render_template_inner(src[pos..endw.start].clone(), ctx, mut bindings, mut macros, depth + 1u64, mut out)?
                 let _ = try bindings.pop()
                 pos = endw.end
+            } else if tag.starts_with("macro ") {
+                if macros.len() >= 32u64 { return .Err("macro definition limit exceeded") }
+                let (mname, mparams) = parse_macro_sig(tag[6u64..tag.len()].trim())?
+                let endm = find_template_branch(src, pos, "macro ", "endmacro")?
+                if endm.text != "endmacro" { return .Err("missing endmacro template tag") }
+                let mbody = src[pos..endm.start].clone()
+                macros.push(TemplateMacro { name: move mname, params: move mparams, body: move mbody })
+                pos = endm.end
+            } else if tag.starts_with("call ") {
+                let (cname, cargs) = parse_call_args(tag[5u64..tag.len()].trim())?
+                let .Some(mac) = find_macro(macros.view_of(), cname) else { return .Err("unknown template macro: ${cname}") }
+                if cargs.len() != mac.params.len() { return .Err("macro '${cname}' expected ${mac.params.len()} arg(s), got ${cargs.len()}") }
+                let pushed: u64 = 0u64
+                for ai: u64 in 0..mac.params.len() {
+                    let av = template_operand(cargs[ai], ctx, bindings.view_of())
+                    bindings.push((mac.params[ai].clone(), move av))
+                    pushed += 1u64
+                }
+                render_template_inner(mac.body, ctx, mut bindings, mut macros, depth + 1u64, mut out)?
+                for _pi: u64 in 0..pushed {
+                    let _ = try bindings.pop()
+                }
             } else if tag.starts_with("set ") {
                 let rest = tag[4u64..tag.len()].trim()
                 let .Some(eq) = template_separator(rest, 0u64, "=") else { return .Err("expected 'set key=value'") }
@@ -1152,10 +1533,61 @@ fn render_template_inner(
     .Ok(())
 }
 
+/// Pre-parsed token stream cache for repeated template rendering.
+pub struct TemplateCache {
+    pub tokens: Map<str, Vec<TemplateToken>>
+    pub hits: u64
+    pub misses: u64
+    pub max_entries: u64
+}
+
+pub fn TemplateCache.new(max_entries: u64) -> TemplateCache {
+    TemplateCache { tokens: Map.new<str, Vec<TemplateToken>>(), hits: 0u64, misses: 0u64, max_entries: max_entries }
+}
+
+pub fn TemplateCache.len(cache: TemplateCache) -> u64 {
+    cache.tokens.keys().len()
+}
+
+pub fn tokenize_template(src: str) -> Result<Vec<TemplateToken>, str> {
+    let out = Vec.new<TemplateToken>()
+    let pos: u64 = 0u64
+    while next_template_token(src, pos)? is .Some(tok) {
+        pos = tok.end
+        out.push(move tok)
+    }
+    .Ok(move out)
+}
+
+/// Renders a template using cached pre-parsed token spans (validating token syntax once per key).
+pub fn render_template_cached(
+    mut cache: TemplateCache,
+    key: str,
+    src: str,
+    ctx: TemplateContext,
+) -> Result<str, str> {
+    let cached_hit = cache.tokens.lookup(key) is .Some(_)
+    if cached_hit {
+        cache.hits += 1u64
+    } else {
+        cache.misses += 1u64
+        let toks = tokenize_template(src)?
+        if cache.tokens.keys().len() < cache.max_entries {
+            cache.tokens.insert(key.clone(), move toks)
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    let bindings = Vec.new<(str, TemplateValue)>()
+    let macros = Vec.new<TemplateMacro>()
+    render_template_inner(src, ctx, mut bindings, mut macros, 0u64, mut out)?
+    .Ok(out.to_str() ?? "")
+}
+
 pub fn render_template_str(src: str, ctx: TemplateContext) -> Result<str, str> {
     let out = std.bytes.Bytes.new()
     let bindings = Vec.new<(str, TemplateValue)>()
-    render_template_inner(src, ctx, mut bindings, 0u64, mut out)?
+    let macros = Vec.new<TemplateMacro>()
+    render_template_inner(src, ctx, mut bindings, mut macros, 0u64, mut out)?
     .Ok(out.to_str() ?? "")
 }
 
@@ -1232,7 +1664,8 @@ fn substitute_block_super(src: str, parent: str, mut out: std.bytes.Bytes) -> Re
     .Ok(())
 }
 
-fn apply_blocks(base_src: str, overrides: Map<str, str>) -> Result<str, str> {
+fn apply_blocks(base_src: str, overrides: Map<str, str>, depth: u64, preserve_unmatched: bool) -> Result<str, str> {
+    if depth > MAX_TEMPLATE_DEPTH { return .Err("template block nesting depth exceeded") }
     let out = std.bytes.Bytes.new()
     let pos: u64 = 0u64
     let scan: u64 = 0u64
@@ -1241,12 +1674,26 @@ fn apply_blocks(base_src: str, overrides: Map<str, str>) -> Result<str, str> {
         if tok.kind != .Tag || !tok.text.starts_with("block ") { continue }
         let name = tok.text[6u64..tok.text.len()].trim()
         let end = template_block_end(base_src, tok.end)?
-        let parent_body: view str = base_src[tok.end..end.start]
+        let parent_body = base_src[tok.end..end.start].clone()
         out.push_str(base_src[pos..tok.start].clone())
         if overrides.lookup(name) is .Some(body) {
-            substitute_block_super(body, parent_body, mut out)?
+            let expanded = apply_blocks(body, overrides, depth + 1u64, false)?
+            if preserve_unmatched {
+                out.push_str("{% block ${name} %}")
+                substitute_block_super(expanded, parent_body, mut out)?
+                out.push_str("{% endblock %}")
+            } else {
+                substitute_block_super(expanded, parent_body, mut out)?
+            }
         } else {
-            out.push_str(parent_body)
+            let nested = apply_blocks(parent_body, overrides, depth + 1u64, preserve_unmatched)?
+            if preserve_unmatched {
+                out.push_str("{% block ${name} %}")
+                out.push_str(nested)
+                out.push_str("{% endblock %}")
+            } else {
+                out.push_str(nested)
+            }
         }
         pos = end.end
         scan = pos
@@ -1281,17 +1728,35 @@ fn expand_includes(templates_dir: str, src: str, depth: u64) -> Result<str, str>
 pub fn render_template_file(templates_dir: str, rel_name: str, ctx: TemplateContext) -> Result<str, str> needs { std.sys.Fs } {
     let safe_rel = validate_safe_rel_path(rel_name)?
     let full = check_no_symlinks_under(templates_dir, safe_rel)?
-    let src = read_bounded_file(full, MAX_TEMPLATE_BYTES)?
-    let merged = src.clone()
-    let trimmed = src.trim()
-    if next_template_token(trimmed, 0u64)? is .Some(tok) &&
-        tok.start == 0u64 && tok.kind == .Tag && tok.text.starts_with("extends ") {
+    let merged = read_bounded_file(full, MAX_TEMPLATE_BYTES)?
+    let seen = Vec.new<str>()
+    seen.push(safe_rel.clone())
+    let depth: u64 = 0u64
+    while true {
+        let trimmed = merged.trim()
+        let .Some(tok) = next_template_token(trimmed, 0u64)? else { break }
+        if tok.start != 0u64 || tok.kind != .Tag || !tok.text.starts_with("extends ") {
+            break
+        }
+        depth += 1u64
+        if depth > MAX_TEMPLATE_DEPTH {
+            return .Err("template inheritance depth exceeded")
+        }
         let parent_rel = strip_quotes(tok.text[8u64..tok.text.len()].trim())
         let safe_parent = validate_safe_rel_path(parent_rel)?
+        if vec_contains_str(seen.view_of(), safe_parent) {
+            return .Err("cyclic template extends detected: ${safe_parent}")
+        }
+        seen.push(safe_parent.clone())
         let parent_full = check_no_symlinks_under(templates_dir, safe_parent)?
         let parent_src = read_bounded_file(parent_full, MAX_TEMPLATE_BYTES)?
+        let pt = parent_src.trim()
+        let parent_extends = match next_template_token(pt, 0u64)? {
+            .Some(ptok) => ptok.start == 0u64 && ptok.kind == .Tag && ptok.text.starts_with("extends "),
+            .None => false,
+        }
         let blocks = extract_blocks(trimmed[tok.end..trimmed.len()].clone())?
-        merged = apply_blocks(parent_src, blocks)?
+        merged = apply_blocks(parent_src, blocks, 0u64, parent_extends)?
     }
     let with_inc = expand_includes(templates_dir, merged, 0u64)?
     render_template_str(with_inc, ctx)

@@ -31,6 +31,7 @@ pub struct TransfusionConfig {
     pub static_dir: str = "static"
     pub templates_dir: str = "templates"
     pub media_dir: str = ""
+    pub trusted_proxies: str = ""
 }
 
 fn push_invalid(mut err: config.Error, key: str, expected: str, raw: str, secret: bool) {
@@ -117,7 +118,7 @@ pub fn is_known_config_key(key: str) -> bool {
         | "session_ttl_s" | "idempotency_ttl_s" | "mcp_require_approval" | "rate_limit_rpm" | "rate_limit_burst" | "max_connections"
         | "cookie_secure" | "tls_cert" | "tls_key" | "encryption_key" | "jwt_secret"
         | "cors_origins" | "public_metrics" | "json_logs"
-        | "apps_dir" | "static_dir" | "templates_dir" | "media_dir" => true,
+        | "apps_dir" | "static_dir" | "templates_dir" | "media_dir" | "trusted_proxies" => true,
         _ => false,
     }
 }
@@ -458,6 +459,7 @@ pub fn load_config() -> TransfusionConfig needs { std.sys.Env, std.sys.Fs } fail
     let static_dir = trim_clean_cfg(snap_env_or_key(snap, "STATIC_DIR", "static_dir", "static"), "static_dir")?
     let templates_dir = trim_clean_cfg(snap_env_or_key(snap, "TEMPLATES_DIR", "templates_dir", "templates"), "templates_dir")?
     let media_dir = trim_clean_cfg(snap_env_or_key(snap, "MEDIA_DIR", "media_dir", ""), "media_dir")?
+    let trusted_proxies = trim_clean_cfg(snap_env_or_key(snap, "TRUSTED_PROXIES", "trusted_proxies", ""), "trusted_proxies")?
     TransfusionConfig {
         host: move host,
         port: port_u64.to_u16(),
@@ -487,5 +489,6 @@ pub fn load_config() -> TransfusionConfig needs { std.sys.Env, std.sys.Fs } fail
         static_dir: move static_dir,
         templates_dir: move templates_dir,
         media_dir: move media_dir,
+        trusted_proxies: move trusted_proxies,
     }
 }

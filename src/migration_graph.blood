@@ -355,3 +355,84 @@ pub fn rollback_app_graph(mut db: bsqlite.Database, apps_dir: str, app: str, raw
     } catch { _ => return .Err(if reason.is_empty() { "rollback transaction failed" } else { move reason }) }
     .Ok(count)
 }
+
+/// Squashes sequential migrations for `app` (up to `max_version`) into a single SQL document
+/// with deduplicated cross-app `-- depends:` headers and provenance comments.
+/// Does not delete existing files on disk; callers review and write the squashed artifact explicitly.
+pub fn squash_app_migrations(apps_dir: str, app: str, max_version: i64) -> Result<str, str> needs { std.sys.Fs } {
+    if !is_valid_ident(app, 2u64, 41u64) { return .Err("invalid app name") }
+    let nodes = graph_plan(apps_dir)?
+    let deps = Vec.new<str>()
+    let body = std.bytes.Bytes.new()
+    let included = Vec.new<str>()
+    for i: u64 in 0..nodes.len() {
+        let n = nodes[i]
+        if n.migration.app != app || n.migration.version > max_version { continue }
+        included.push(n.migration.name.clone())
+        for di: u64 in 0..n.depends.len() {
+            let dep = n.depends[di]
+            if dep.starts_with("${app}/") { continue }
+            if !vec_contains_str(deps.view_of(), dep) {
+                deps.push(dep.clone())
+            }
+        }
+        body.push_str("\n-- [from ${n.migration.name}]\n")
+        let lines = n.sql.split("\n")
+        for li: u64 in 0..lines.len() {
+            let line = lines[li]
+            if line.trim().starts_with("-- depends:") { continue }
+            body.push_str(line)
+            body.push_byte('\n')
+        }
+    }
+    if included.is_empty() { return .Err("no migrations matched for app '${app}' <= ${max_version}") }
+    let out = std.bytes.Bytes.new()
+    out.push_str("-- squashed: ${app} (")
+    for ii: u64 in 0..included.len() {
+        if ii > 0u64 { out.push_str(", ") }
+        out.push_str(included[ii])
+    }
+    out.push_str(")\n")
+    for di: u64 in 0..deps.len() {
+        out.push_str("-- depends: ${deps[di]}\n")
+    }
+    out.push_str(body.to_str() ?? "")
+    .Ok(out.to_str() ?? "")
+}
+
+fn run_rebuild_stmts(mut tx: bsqlite.Database, stmts: [str]) -> Result<u64, str> needs { std.sys.Fs } {
+    let count: u64 = 0u64
+    for i: u64 in 0..stmts.len() {
+        let stmt = stmts[i].trim()
+        if stmt.starts_with("PRAGMA foreign_keys=") || stmt.is_empty() { continue }
+        let _ = tx.exec(stmt) catch { e => return .Err("rebuild statement failed: ${bsqlite.error_text(e)}") }
+        count += 1u64
+    }
+    .Ok(count)
+}
+
+/// Executes a SQLite table rebuild plan produced by `transfusion_orm.plan_sqlite_rebuild_sql`
+/// atomically inside a transaction (`PRAGMA foreign_keys` toggled outside the transaction).
+pub fn execute_sqlite_rebuild(
+    mut db: bsqlite.Database,
+    old_m: transfusion_orm.Model,
+    new_m: transfusion_orm.Model,
+) -> Result<u64, str> needs { std.sys.Fs } {
+    let stmts = match transfusion_orm.plan_sqlite_rebuild_sql(old_m, new_m) {
+        .Ok(s) => move s,
+        .Err(e) => return .Err(transfusion_orm.format_error(e)),
+    }
+    let _ = db.exec("PRAGMA foreign_keys=OFF;") catch { e => return .Err("cannot disable foreign_keys: ${bsqlite.error_text(e)}") }
+    let reason = ""
+    let count: u64 = 0u64
+    let ok = true
+    let ran = db.transaction_immediate() { tx =>
+        match run_rebuild_stmts(mut tx, stmts.view_of()) {
+            .Ok(n) => n,
+            .Err(em) => { reason = move em; fail bsqlite.Error.Usage },
+        }
+    } catch { _ => { ok = false; 0u64 } }
+    if ok { count = ran }
+    let _ = try db.exec("PRAGMA foreign_keys=ON;")
+    if ok { .Ok(count) } else { .Err(if reason.is_empty() { "sqlite rebuild transaction failed" } else { move reason }) }
+}
