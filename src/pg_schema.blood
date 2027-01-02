@@ -118,3 +118,56 @@ pub fn PgPool.migrate_core(
         .None => .Err(.Driver("PostgreSQL core migration failed")),
     }
 }
+
+/// Runs a live transactional smoke verification against PostgreSQL:
+/// warms a bounded `PgPool`, checks health, runs idempotent `migrate_core()`,
+/// verifies parameterized `INSERT`/`SELECT`/`DELETE` on `projects` via `Dialect.Postgres`,
+/// and checks pool accounting before closing.
+pub fn pg_verify_live_roundtrip(
+    url: str,
+) -> Result<str, PgPoolError> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls } {
+    let pool = PgPool.connect_with_warm(PgPoolConfig { database_url: url.clone(), min_idle: 1u64, max_size: 2u64 })?
+    if pool.health_check() is .Err(e) {
+        PgPool.close(move pool)
+        return .Err(e)
+    }
+    let applied = match pool.migrate_core() {
+        .Ok(n) => n,
+        .Err(e) => {
+            PgPool.close(move pool)
+            return .Err(e)
+        },
+    }
+    let now = unix_now_s()
+    let slug = "pg-live-smoke-${now}"
+    let ins_params = pg_params_from_orm([
+        .Text("PG Smoke"),
+        .Text(slug.clone()),
+        .Text("live roundtrip"),
+        .Text("default"),
+        .Int(now),
+        .Int(now),
+    ])
+    if pool.exec_sql(
+        "INSERT INTO projects (name, slug, description, tenant_id, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6)",
+        ins_params.view_of(),
+    ) is .Err(e) {
+        PgPool.close(move pool)
+        return .Err(e)
+    }
+    let sel_params = pg_params_from_orm([.Text(slug.clone()), .Text("default")])
+    let sel_res = pool.query_sql(
+        "SELECT slug, description FROM projects WHERE slug = $1 AND tenant_id = $2",
+        sel_params.view_of(),
+    )
+    let del_params = pg_params_from_orm([.Text(slug), .Text("default")])
+    let del_res = pool.exec_sql("DELETE FROM projects WHERE slug = $1 AND tenant_id = $2", del_params.view_of())
+    let stats = pool.stats()
+    PgPool.close(move pool)
+    let qr = sel_res?
+    let deleted = del_res?
+    if qr.rows.len() != 1u64 || deleted != 1i64 {
+        return .Err(.Driver("unexpected roundtrip row count (selected=${qr.rows.len()}, deleted=${deleted})"))
+    }
+    .Ok("ok (migrated=${applied} ddl, selected=${qr.rows.len()}, deleted=${deleted}, checkouts=${stats.total_checkouts}, releases=${stats.total_releases}, active=${stats.active})")
+}

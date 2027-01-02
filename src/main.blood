@@ -897,6 +897,47 @@ pub fn run_cli_with_views(
                 }
             },
              "migrate" => {
+                if !flags.db_url.is_empty() && (detect_db_kind(flags.db_url) is .Postgres) {
+                    std.sys.Stdio.eprintln("warning: Blood 0.0.30 pkg/tls and pkg/crypto providers are unaudited")
+                    let ok = provide { crypto.Unaudited, tls.Unaudited } {
+                        if flags.subcmd == "verify" {
+                            match pg_verify_live_roundtrip(flags.db_url) {
+                                .Ok(msg) => {
+                                    println_out("postgres verify (${redact_url_credentials(flags.db_url)}): ${msg}")
+                                    true
+                                },
+                                .Err(e) => {
+                                    std.sys.Stdio.eprintln("error: ${format_pg_pool_error(e)}")
+                                    false
+                                },
+                            }
+                        } else {
+                            let pcfg = PgPoolConfig { database_url: flags.db_url.clone(), max_size: 2u64 }
+                            match PgPool.connect_with_warm(pcfg) {
+                                .Ok(pool) => {
+                                    let res = pool.migrate_core()
+                                    PgPool.close(move pool)
+                                    match res {
+                                        .Ok(n) => {
+                                            println_out("migrated postgres (${redact_url_credentials(flags.db_url)}): ${n} DDL statements applied (schema_version=${SCHEMA_VERSION})")
+                                            true
+                                        },
+                                        .Err(e) => {
+                                            std.sys.Stdio.eprintln("error: ${format_pg_pool_error(e)}")
+                                            false
+                                        },
+                                    }
+                                },
+                                .Err(e) => {
+                                    std.sys.Stdio.eprintln("error: ${format_pg_pool_error(e)}")
+                                    false
+                                },
+                            }
+                        }
+                    }
+                    if !ok { fail_exit("PostgreSQL migration failed") }
+                    return
+                }
                 if !flags.subcmd.is_empty() {
                     if flags.arg2.is_empty() { fail_exit("use migrate <app> <target migration number|zero>"); return }
                     match (try open_db(cfg.db_path)) {
