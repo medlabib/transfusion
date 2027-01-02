@@ -1,0 +1,35 @@
+/// Trusted reverse-proxy `X-Forwarded-For` client IP resolution.
+/// Walks right-to-left skipping only explicitly allowlisted proxy IPs so spoofed leftmost entries cannot bypass rate limits.
+namespace transfusion
+
+fn is_trusted_proxy(ip: str, trusted: [str]) -> bool {
+    let target = ip.trim()
+    for i: u64 in 0..trusted.len() {
+        if trusted[i].trim() == target { return true }
+    }
+    false
+}
+
+/// Resolves the effective client IP from `peer_ip` and optional `X-Forwarded-For` header.
+/// If `peer_ip` is not in `trusted_proxies`, `X-Forwarded-For` is completely ignored.
+pub fn resolve_client_ip(peer_ip: str, xff_header: Option<str>, trusted_proxies: [str]) -> str {
+    let peer = peer_ip.trim()
+    if trusted_proxies.is_empty() || !is_trusted_proxy(peer, trusted_proxies) {
+        return peer.clone()
+    }
+    let .Some(xff) = xff_header else { return peer.clone() }
+    if xff.trim().is_empty() || has_ctl_chars(xff) || xff.len() > 1024u64 {
+        return peer.clone()
+    }
+    let hops = xff.split(",")
+    let i = hops.len()
+    while i > 0u64 {
+        i -= 1u64
+        let candidate = hops[i].trim()
+        if candidate.is_empty() { continue }
+        if !is_trusted_proxy(candidate, trusted_proxies) {
+            return candidate.clone()
+        }
+    }
+    peer.clone()
+}

@@ -77,6 +77,37 @@ pub fn validate_model_form(
     }
 }
 
+/// Validates a bounded batch of forms (Django `FormSet`) atomically: returns all typed
+/// assignment lists if every row is valid, or all per-row `FormState` objects if any row fails.
+pub fn validate_formset(
+    mut db: bsqlite.Database,
+    spec: ModelAdminSpec,
+    forms: [Map<str, str>],
+    tenant_id: str,
+) -> Result<Vec<Vec<transfusion_orm.Assignment>>, Vec<FormState>> needs { std.sys.Fs } {
+    if forms.len() > MAX_BULK_IDS {
+        let s = FormState.empty()
+        s.non_field_errors.push("FormSet exceeds ${MAX_BULK_IDS} rows.")
+        return .Err([move s])
+    }
+    let ok_rows = Vec.new<Vec<transfusion_orm.Assignment>>()
+    let err_states = Vec.new<FormState>()
+    let any_err = false
+    for i: u64 in 0..forms.len() {
+        match validate_model_form(mut db, spec, forms[i], tenant_id, .None) {
+            .Ok(assigns) => {
+                ok_rows.push(move assigns)
+                err_states.push(FormState.from_values(forms[i].clone()))
+            },
+            .Err(st) => {
+                any_err = true
+                err_states.push(move st)
+            },
+        }
+    }
+    if any_err { .Err(move err_states) } else { .Ok(move ok_rows) }
+}
+
 fn model_accepts_files(spec: ModelAdminSpec) -> bool {
     for i: u64 in 0..spec.field_specs.len() {
         if spec.field_specs[i].editable && (spec.field_specs[i].widget is .File) { return true }
@@ -157,6 +188,18 @@ fn validate_model_form_uploads(
             continue
         }
         let raw = raw_opt ?? ""
+        if !spec.field_cleaners.is_empty() {
+            for ci: u64 in 0..spec.field_cleaners.len() {
+                if spec.field_cleaners[ci].0 == fs.name {
+                    let cleaner = spec.field_cleaners[ci].1
+                    match cleaner(raw) {
+                        .Ok(cleaned) => { raw = cleaned.clone() },
+                        .Err(em) => { upload_errors.insert(fs.name.clone(), em.clone()) },
+                    }
+                    break
+                }
+            }
+        }
         preserved.insert(fs.name.clone(), raw.clone())
         if fs.nullable && raw.trim().is_empty() {
             // Omit empty optional nullable fields so validate_form does not fail int/float parsing.

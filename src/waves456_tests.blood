@@ -1,0 +1,99 @@
+namespace transfusion
+
+fn clean_project_name_hook(raw: str) -> Result<str, str> {
+    let t = raw.trim()
+    if t == "forbidden" { return .Err("name disallowed by clean_name") }
+    .Ok(std.text.ascii_upper_str(t))
+}
+
+test "wave 4 field_cleaners and standalone FormSet validation" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let db = bsqlite.Database.open_writer("/w4_forms.db", "")?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("PRAGMA foreign_keys=ON;")?
+        assert migrate(mut db)? == SCHEMA_VERSION
+
+        let spec = workspace_projects_admin()
+        spec.field_cleaners.push(("name", clean_project_name_hook))
+
+        let bad_row = Map.new<str, str>()
+        bad_row.insert("name", "forbidden")
+        bad_row.insert("slug", "bad-slug")
+        let good_row = Map.new<str, str>()
+        good_row.insert("name", "  alpha ")
+        good_row.insert("slug", "alpha")
+
+        assert validate_model_form(mut db, spec, bad_row, "default", .None) is .Err(_)
+        let ok = validate_model_form(mut db, spec, good_row, "default", .None)
+        assert ok is .Ok(_)
+        if ok is .Ok(assigns) {
+            let found_upper = false
+            for i: u64 in 0..assigns.len() {
+                if assigns[i].col == "name" && assigns[i].val == .Text("ALPHA") {
+                    found_upper = true
+                }
+            }
+            assert found_upper
+        }
+
+        let r1 = Map.new<str, str>()
+        r1.insert("name", "one")
+        r1.insert("slug", "one")
+        let r2 = Map.new<str, str>()
+        r2.insert("name", "forbidden")
+        r2.insert("slug", "two")
+        assert validate_formset(mut db, spec, [move r1, move r2], "default") is .Err(_)
+
+        let g1 = Map.new<str, str>()
+        g1.insert("name", "one")
+        g1.insert("slug", "one")
+        let g2 = Map.new<str, str>()
+        g2.insert("name", "two")
+        g2.insert("slug", "two")
+        let ok_fs = validate_formset(mut db, spec, [move g1, move g2], "default")
+        assert ok_fs is .Ok(rows) && rows.len() == 2u64
+    }
+}
+
+test "wave 5 multi-level messages, i18n catalogs, and UTC datetime helpers" {
+    let q = MessageQueue.new()
+    q.info("Welcome")
+    q.success("Saved <ok>")
+    q.warning("Check disk")
+    q.error("Failed")
+    let encoded = q.to_json()
+    let decoded = MessageQueue.from_json(encoded)
+    assert decoded.items.len() == 4u64
+    let html_out = decoded.render_html()
+    assert html_out.contains("msg-info") && html_out.contains("role=\"status\"")
+    assert html_out.contains("msg-error") && html_out.contains("role=\"alert\"")
+    assert html_out.contains("&lt;ok&gt;") && !html_out.contains("<ok>")
+
+    let tr = Translator.from_toml("fr", "# comment\nwelcome = \"Bienvenue\"\n")
+    assert tr.t("welcome") == "Bienvenue"
+    assert tr.t("missing_key") == "missing_key"
+    assert negotiate_locale("es-ES;q=0.5, fr-CA;q=0.9, en;q=0.8", ["en", "fr"], "en") == "fr"
+    assert negotiate_locale("de-DE", ["en", "fr"], "en") == "en"
+
+    assert format_unix_iso_utc(0i64) == "1970-01-01T00:00:00Z"
+    assert format_unix_iso_utc(1767225600i64) == "2026-01-01T00:00:00Z"
+    assert format_unix_date_offset(0i64, 3600i64) == "1970-01-01"
+    assert is_valid_iso_date("2024-02-29")
+    assert !is_valid_iso_date("2025-02-29")
+    assert !is_valid_iso_date("2026-13-01")
+    assert parse_tz_offset_s("Z") == .Ok(0i64)
+    assert parse_tz_offset_s("+01:00") == .Ok(3600i64)
+    assert parse_tz_offset_s("-05:30") == .Ok(-19800i64)
+    assert parse_tz_offset_s("+99:00") is .Err(_)
+}
+
+test "wave 6 trusted proxy X-Forwarded-For prevents client IP spoofing" {
+    // Untrusted peer: ignore XFF completely.
+    assert resolve_client_ip("203.0.113.5", .Some("1.2.3.4"), ["10.0.0.1"]) == "203.0.113.5"
+    // Trusted proxy: walk right-to-left skipping trusted hops; spoofed leftmost entry is ignored.
+    assert resolve_client_ip("10.0.0.1", .Some("9.9.9.9, 198.51.100.7, 10.0.0.2"), ["10.0.0.1", "10.0.0.2"]) == "198.51.100.7"
+    // Empty trusted list: never trust XFF.
+    assert resolve_client_ip("10.0.0.1", .Some("198.51.100.7"), []) == "10.0.0.1"
+    // Control chars rejected.
+    assert resolve_client_ip("10.0.0.1", .Some("1.2.3.4\r\nX: y"), ["10.0.0.1"]) == "10.0.0.1"
+}

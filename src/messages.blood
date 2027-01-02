@@ -1,0 +1,107 @@
+/// Django-style multi-level flash message queue (`info`, `success`, `warning`, `error`).
+namespace transfusion
+
+pub const MAX_FLASH_MESSAGES: u64 = 16u64
+pub const MAX_FLASH_TEXT_BYTES: u64 = 512u64
+
+@derive(Eq, Show)
+pub enum MessageLevel {
+    Info
+    Success
+    Warning
+    Error
+}
+
+pub fn MessageLevel.as_str(lvl: MessageLevel) -> str {
+    match lvl {
+        .Info => "info",
+        .Success => "success",
+        .Warning => "warning",
+        .Error => "error",
+    }
+}
+
+pub fn MessageLevel.parse(raw: str) -> MessageLevel {
+    match std.text.ascii_lower_str(raw.trim()) {
+        "success" => .Success,
+        "warning" => .Warning,
+        "error" => .Error,
+        _ => .Info,
+    }
+}
+
+pub struct MessageItem {
+    pub level: MessageLevel
+    pub text: str
+}
+
+pub struct MessageQueue {
+    pub items: Vec<MessageItem>
+}
+
+pub fn MessageQueue.new() -> MessageQueue {
+    MessageQueue { items: Vec.new<MessageItem>() }
+}
+
+pub fn MessageQueue.push(mut q: MessageQueue, level: MessageLevel, text: str) {
+    if q.items.len() >= MAX_FLASH_MESSAGES { return }
+    let clean = sanitize_err_msg(text)
+    if clean.is_empty() { return }
+    let capped = if clean.len() > MAX_FLASH_TEXT_BYTES {
+        clean[0u64..MAX_FLASH_TEXT_BYTES].clone()
+    } else {
+        clean
+    }
+    q.items.push(MessageItem { level: level.clone(), text: move capped })
+}
+
+pub fn MessageQueue.info(mut q: MessageQueue, text: str) { q.push(.Info, text) }
+pub fn MessageQueue.success(mut q: MessageQueue, text: str) { q.push(.Success, text) }
+pub fn MessageQueue.warning(mut q: MessageQueue, text: str) { q.push(.Warning, text) }
+pub fn MessageQueue.error(mut q: MessageQueue, text: str) { q.push(.Error, text) }
+
+pub fn MessageQueue.to_json(q: MessageQueue) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    for i: u64 in 0..q.items.len() {
+        if i > 0u64 { out.push_byte(',') }
+        out.push_str("{\"level\":")
+        push_json_str(mut out, q.items[i].level.as_str())
+        out.push_str(",\"text\":")
+        push_json_str(mut out, q.items[i].text)
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    out.to_str() ?? "[]"
+}
+
+pub fn MessageQueue.from_json(raw: str) -> MessageQueue {
+    let q = MessageQueue.new()
+    if raw.len() > 16384u64 { return move q }
+    let bytes: [u8] = raw
+    let cur = std.json.Cursor.new(bytes)
+    let k = cur.kind() catch { _ => return move q }
+    if !(k is .Array) { return move q }
+    while (cur.next_elem() catch { _ => .None }) is .Some(elem) {
+        if q.items.len() >= MAX_FLASH_MESSAGES { break }
+        let lvl = (elem.opt_str("level") catch { _ => .None }) ?? "info"
+        let txt = (elem.opt_str("text") catch { _ => .None }) ?? ""
+        q.push(MessageLevel.parse(lvl), txt)
+    }
+    move q
+}
+
+/// Renders all queued messages as autoescaped accessible HTML banners (zero inline JS).
+pub fn MessageQueue.render_html(q: MessageQueue) -> str {
+    if q.items.is_empty() { return "" }
+    let out = std.bytes.Bytes.new()
+    out.push_str("<div class=\"messages\">")
+    for i: u64 in 0..q.items.len() {
+        let m = q.items[i]
+        let lvl = m.level.as_str()
+        let role = if m.level is .Error || m.level is .Warning { "alert" } else { "status" }
+        out.push_str("<div class=\"msg msg-${lvl}\" role=\"${role}\">${html.escape_text(m.text)}</div>")
+    }
+    out.push_str("</div>")
+    out.to_str() ?? ""
+}

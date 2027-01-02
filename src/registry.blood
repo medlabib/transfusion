@@ -67,6 +67,7 @@ pub struct ModelAdminSpec {
     pub fieldsets: Vec<AdminFieldset> = []
     pub bulk_actions: Vec<str> = []
     pub signals: ModelSignalHooks = ModelSignalHooks { pre_save: [], post_save: [], pre_delete: [], post_delete: [] }
+    pub field_cleaners: Vec<(str, fn(str) -> Result<str, str>)> = []
     pub tenant_scoped: bool = true
     pub builtin: bool = false
     pub has_timestamps: bool = true

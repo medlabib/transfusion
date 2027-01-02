@@ -1,0 +1,74 @@
+/// Minimal TOML translation catalog and Accept-Language negotiation (Django i18n style).
+namespace transfusion
+
+pub struct Translator {
+    pub locale: str
+    pub entries: Map<str, str>
+}
+
+pub fn Translator.new(locale: str) -> Translator {
+    Translator { locale: locale.clone(), entries: Map.new<str, str>() }
+}
+
+/// Parses flat `key = "value"` translation lines (ignoring comments and blank lines).
+pub fn Translator.from_toml(locale: str, content: str) -> Translator {
+    let tr = Translator.new(locale)
+    let lines = content.split("\n")
+    for i: u64 in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() || line.starts_with("#") || line.starts_with("[") { continue }
+        if (try line.find("=")) is .Ok(eq) {
+            let k = line[0u64..eq].trim()
+            let v = strip_quotes(line[eq + 1u64..line.len()].trim())
+            if !k.is_empty() && !has_ctl_chars(k) && !has_ctl_chars(v) {
+                tr.entries.insert(k.clone(), move v)
+            }
+        }
+    }
+    move tr
+}
+
+pub fn Translator.t(tr: Translator, key: str) -> str {
+    tr.entries.lookup(key) ?? key.clone()
+}
+
+/// Negotiates the best supported locale from an HTTP `Accept-Language` header.
+/// Matches exact tag first (e.g. `fr-CA`), then primary subtag (`fr`), falling back to `default_locale`.
+pub fn negotiate_locale(accept_lang: str, supported: [str], default_locale: str) -> str {
+    if accept_lang.trim().is_empty() || supported.is_empty() {
+        return default_locale.clone()
+    }
+    let best_locale = default_locale.clone()
+    let best_q: f64 = -1.0
+    let parts = accept_lang.split(",")
+    for i: u64 in 0..parts.len() {
+        let seg = parts[i].trim()
+        if seg.is_empty() { continue }
+        let tag = seg.clone()
+        let q: f64 = 1.0
+        if (try seg.find(";")) is .Ok(semi) {
+            tag = seg[0u64..semi].trim()
+            let qpart = std.text.ascii_lower_str(seg[semi + 1u64..seg.len()].trim())
+            if qpart.starts_with("q=") {
+                let parsed = std.num.parse_f64(qpart[2u64..qpart.len()].trim()) catch { _ => 0.0 }
+                if std.f64.is_finite(parsed) && parsed >= 0.0 && parsed <= 1.0 {
+                    q = parsed
+                } else {
+                    q = 0.0
+                }
+            }
+        }
+        if q <= 0.0 || q <= best_q { continue }
+        let low_tag = std.text.ascii_lower_str(tag)
+        let primary = if (try low_tag.find("-")) is .Ok(dash) { low_tag[0u64..dash].clone() } else { low_tag.clone() }
+        for si: u64 in 0..supported.len() {
+            let sup = std.text.ascii_lower_str(supported[si])
+            if sup == low_tag || sup == primary {
+                best_locale = supported[si].clone()
+                best_q = q
+                break
+            }
+        }
+    }
+    best_locale
+}
