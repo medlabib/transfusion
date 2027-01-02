@@ -69,3 +69,37 @@ test "template output limit applies to trailing literal text" {
     for i: u64 in 0u64..524289u64 { large.push_byte('x') }
     assert render_template_str(large.to_str() ?? "", TemplateContext.new()) is .Err
 }
+
+fn tpl_exclaim(val: str, arg: str) -> str {
+    let suffix = if arg.is_empty() { "!" } else { arg }
+    "${val}${suffix}"
+}
+
+fn tpl_site_processor(mut ctx: TemplateContext) {
+    ctx.set("site_name", "Transfusion")
+}
+
+test "template wave 2 supports float, boolean ops, loop vars, with/set, built-in and custom filters, and processors" {
+    let ctx = TemplateContext.new()
+    ctx.apply_processor(tpl_site_processor)
+    ctx.register_filter("exclaim", tpl_exclaim)
+    ctx.set_value("price", .Float { value: 9.5 })
+    ctx.set_value("role", .Text { value: "editor" })
+    ctx.set_value("tags", .List { items: [.Text { value: "blood" }, .Text { value: "web" }] })
+    ctx.set_value("headline", .Text { value: "Hello World from Transfusion!" })
+    ctx.set_value("raw_html", .Text { value: "<b>x</b>" })
+
+    assert render_template_str("{{ site_name|exclaim:'!!' }}", ctx) == .Ok("Transfusion!!")
+    assert render_template_str("{{ headline|slugify }}", ctx) == .Ok("hello-world-from-transfusion")
+    assert render_template_str("{{ headline|truncate:14 }}", ctx) == .Ok("Hello World...")
+    assert render_template_str("{{ tags|join:', ' }}", ctx) == .Ok("blood, web")
+    // json filter still autoescapes HTML characters unless |safe is explicitly used.
+    assert render_template_str("{{ raw_html|json }}", ctx) == .Ok("&quot;&lt;b&gt;x&lt;/b&gt;&quot;")
+
+    assert render_template_str("{% if price > 5.0 and role in tags %}bad{% elif price > 5.0 and 'blood' in tags and 'rust' not in tags %}ok{% else %}no{% endif %}", ctx) == .Ok("ok")
+    assert render_template_str("{% if role == 'admin' or price == 9.5 %}match{% endif %}", ctx) == .Ok("match")
+
+    assert render_template_str("{% for t in tags %}{{ loop.index }}:{{ t }}{% if loop.first %}(F){% endif %}{% if loop.last %}(L){% endif %};{% endfor %}", ctx) == .Ok("1:blood(F);2:web(L);")
+    assert render_template_str("{% with label='Hi' %}{{ label }}{% endwith %}:{{ label }}", ctx) == .Ok("Hi:")
+    assert render_template_str("{% set x='saved' %}{{ x }}", ctx) == .Ok("saved")
+}
