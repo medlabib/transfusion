@@ -24,6 +24,9 @@ struct CliFlags {
     pub db_url: str
     pub redis_url: str
     pub apps_fixtures: bool
+    pub auth_fixtures: bool
+    pub to_email: str
+    pub from_email: str
 }
 
 fn collect_args() -> Vec<str> needs { std.sys.Env } {
@@ -69,6 +72,9 @@ fn apply_cli_overrides(mut cfg: TransfusionConfig, args: [str]) -> Result<CliFla
         db_url: "",
         redis_url: "",
         apps_fixtures: false,
+        auth_fixtures: false,
+        to_email: "",
+        from_email: "noreply@localhost",
     }
     let i: u64 = 1u64
     while i < args.len() {
@@ -85,6 +91,17 @@ fn apply_cli_overrides(mut cfg: TransfusionConfig, args: [str]) -> Result<CliFla
         } else if a == "--apps" || a == "--app-fixtures" {
             flags.apps_fixtures = true
             i += 1u64
+        } else if a == "--auth" || a == "--auth-fixtures" {
+            flags.auth_fixtures = true
+            i += 1u64
+        } else if a == "--to" {
+            if i + 1u64 >= args.len() { return .Err("--to requires an email address") }
+            flags.to_email = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--from" {
+            if i + 1u64 >= args.len() { return .Err("--from requires an email address") }
+            flags.from_email = args[i + 1u64].clone()
+            i += 2u64
         } else if a == "--check-once" {
             flags.check_once = true
             i += 1u64
@@ -298,7 +315,7 @@ fn run_mcp_stdio(mut db: bsqlite.Database, cfg: TransfusionConfig, approval_acto
 }
 
 fn usage() -> str {
-    "transfusion ${VERSION} - agent-first batteries-included backend in Blood\n\nCommands:\n  serve [--host H] [--port P] [--db PATH] [--apps-dir D] [--static-dir D] [--templates-dir D] [--media-dir D] [--dev] [--tls-cert CERT --tls-key KEY]\n  dev [--host H] [--port P] [--db PATH] [--watch PATH] [--check-once]\n  redis-serve [--host H] [--port P] [--aof PATH]\n  probe [--db-url URL] [--redis-url URL]\n  startproject <dir>\n  startapp <name> [--fields f1:type,f2:type] [--out DIR]\n  apps list [--dir DIR]\n  makemigrations <app> [--fields f1:type,f2:type] [--name LABEL] [--out DIR]\n  showmigrations [--db PATH] [--apps-dir D]\n  collectstatic [--static-dir D] [--out D]\n  new <dir>\n  scaffold model <name> [--fields f1:type,f2:type] [--out DIR] [--stdout]\n  config check\n  migrate [--db PATH] [--apps-dir D]\n  migrate <app> <target|zero> [--db PATH] [--apps-dir D]\n  check [--deploy] [--db PATH]\n  dumpdata [--db PATH]\n  loaddata [--db PATH] [--file PATH]\n  fixtures load [--db PATH] [--file PATH]\n  createsuperuser --username U [--password P] [--role admin|user|agent] [--db PATH]\n  changepassword --username U [--password P] [--db PATH]\n  jobs list|run [--db PATH]\n  webhooks dispatch [--db PATH]\n  routes | showurls\n  schema graphql|openapi|json|agent|asyncapi|proto\n  sdk ts\n  mcp --stdio [--db PATH]\n  mcp approve <approval-id> --action <delete_item|delete_project> --target-id <id> [--db PATH]\n  manage <command> [args...]\n  doctor\n"
+    "transfusion ${VERSION} - agent-first batteries-included backend in Blood\n\nCommands:\n  serve [--host H] [--port P] [--db PATH] [--apps-dir D] [--static-dir D] [--templates-dir D] [--media-dir D] [--dev] [--tls-cert CERT --tls-key KEY]\n  dev [--host H] [--port P] [--db PATH] [--watch PATH] [--check-once]\n  redis-serve [--host H] [--port P] [--aof PATH]\n  probe [--db-url URL] [--redis-url URL]\n  startproject <dir>\n  startapp <name> [--fields f1:type,f2:type] [--out DIR]\n  apps list [--dir DIR]\n  makemigrations <app> [--fields f1:type,f2:type] [--name LABEL] [--out DIR]\n  squashmigrations <app> <max_version> [--apps-dir D]\n  showmigrations [--db PATH] [--apps-dir D]\n  collectstatic [--static-dir D] [--out D]\n  new <dir>\n  scaffold model <name> [--fields f1:type,f2:type] [--out DIR] [--stdout]\n  config check\n  diffsettings\n  migrate [--db PATH] [--apps-dir D]\n  migrate <app> <target|zero> [--db PATH] [--apps-dir D]\n  check [--deploy] [--db PATH]\n  dumpdata [--apps|--auth] [--db PATH]\n  loaddata [--apps|--auth] [--db PATH] [--file PATH]\n  fixtures load [--db PATH] [--file PATH]\n  createsuperuser --username U [--password P] [--role admin|user|agent] [--db PATH]\n  changepassword --username U [--password P] [--db PATH]\n  clearsessions [--db PATH]\n  sendtestemail --to ADDR [--from ADDR]\n  jobs list|run [--db PATH]\n  webhooks dispatch [--db PATH]\n  routes | showurls\n  schema graphql|openapi|json|agent|asyncapi|proto\n  sdk ts\n  mcp --stdio [--db PATH]\n  mcp approve <approval-id> --action <delete_item|delete_project> --target-id <id> [--db PATH]\n  manage <command> [args...]\n  doctor\n"
 }
 
 fn fail_exit(msg: str) needs { std.sys.Stdio, std.sys.Process } {
@@ -645,7 +662,7 @@ pub fn run_cli_with_views(
                 fail_exit("unexpected argument for ${cmd}: ${flags.arg2}")
                 return
             }
-        } else if cmd != "mcp" && cmd != "migrate" && !flags.subcmd.is_empty() {
+        } else if cmd != "mcp" && cmd != "migrate" && cmd != "squashmigrations" && !flags.subcmd.is_empty() {
             fail_exit("unexpected argument for ${cmd}: ${flags.subcmd}")
             return
         }
@@ -717,6 +734,9 @@ pub fn run_cli_with_views(
             },
             "routes" | "showurls" => {
                 let _ = try std.sys.Stdio.write_out(routes_table())
+                let core_r = UrlRouter.new()
+                register_core_routes(mut core_r)
+                let _ = try std.sys.Stdio.write_out(core_r.format_routes_table())
                 let custom_tbl = router.format_routes_table()
                 if !custom_tbl.is_empty() {
                     let _ = try std.sys.Stdio.write_out(custom_tbl)
@@ -928,7 +948,9 @@ pub fn run_cli_with_views(
             "dumpdata" => {
                 match (try open_db(cfg.db_path)) {
                     .Ok(db) => {
-                        let res = if flags.apps_fixtures {
+                        let res = if flags.auth_fixtures {
+                            export_auth_fixtures_json(mut db)
+                        } else if flags.apps_fixtures {
                             let fx_reg = AppRegistry.new()
                             let _ = load_apps_into_registry(cfg.apps_dir, mut fx_reg)
                             dump_registered_app_fixtures_json(mut db, fx_reg)
@@ -953,7 +975,23 @@ pub fn run_cli_with_views(
                             return
                         }
                         ensure_default_jobs(mut db)
-                        if flags.apps_fixtures {
+                        if flags.auth_fixtures {
+                            let raw_res = read_bounded_file(flags.file, 2097152u64)
+                            match raw_res {
+                                .Ok(raw) => {
+                                    let res = import_auth_fixtures_json(mut db, raw)
+                                    bsqlite.Database.close(move db)
+                                    match res {
+                                        .Ok((g, p)) => println_out("{\"groups\":${g},\"permissions\":${p}}"),
+                                        .Err(msg) => fail_exit(msg),
+                                    }
+                                },
+                                .Err(msg) => {
+                                    bsqlite.Database.close(move db)
+                                    fail_exit(msg)
+                                },
+                            }
+                        } else if flags.apps_fixtures {
                             let fx_reg = AppRegistry.new()
                             let _ = load_apps_into_registry(cfg.apps_dir, mut fx_reg)
                             let res = load_registered_app_fixtures_from_path(mut db, fx_reg, flags.file)
@@ -972,6 +1010,60 @@ pub fn run_cli_with_views(
                         }
                     },
                     .Err(_) => fail_exit("could not open database ${cfg.db_path}"),
+                }
+            },
+            "squashmigrations" => {
+                if flags.subcmd.is_empty() || flags.arg2.is_empty() {
+                    fail_exit("use: transfusion squashmigrations <app> <max_version> [--apps-dir D]")
+                    return
+                }
+                let max_v = std.num.parse_i64(flags.arg2) catch {
+                    _ => {
+                        fail_exit("max_version must be an integer")
+                        return
+                    },
+                }
+                match squash_app_migrations(cfg.apps_dir, flags.subcmd, max_v) {
+                    .Ok(sql) => { let _ = try std.sys.Stdio.write_out(sql) },
+                    .Err(msg) => fail_exit(msg),
+                }
+            },
+            "clearsessions" => {
+                match (try open_db(cfg.db_path)) {
+                    .Ok(db) => {
+                        let res = clear_expired_sessions_count(mut db)
+                        bsqlite.Database.close(move db)
+                        match res {
+                            .Ok(n) => println_out("cleared ${n} expired session(s)"),
+                            .Err(msg) => fail_exit(msg),
+                        }
+                    },
+                    .Err(_) => fail_exit("could not open database ${cfg.db_path}"),
+                }
+            },
+            "diffsettings" => {
+                let txt = diffsettings_text(cfg)
+                if txt.is_empty() {
+                    println_out("# all settings match defaults")
+                } else {
+                    let _ = try std.sys.Stdio.write_out(txt)
+                }
+            },
+            "sendtestemail" => {
+                if flags.to_email.is_empty() {
+                    fail_exit("use: transfusion sendtestemail --to <email> [--from <email>]")
+                    return
+                }
+                let msg = EmailMessage {
+                    from_addr: flags.from_email.clone(),
+                    to_addrs: [flags.to_email.clone()],
+                    subject: "Transfusion test email",
+                    body_text: "This is a formatted dry-run test email from Transfusion ${VERSION}.",
+                    reply_to: "",
+                }
+                match format_email_rfc5322(msg) {
+                    .Ok(raw) => { let _ = try std.sys.Stdio.write_out(raw) },
+                    .Err(em) => fail_exit(em),
                 }
             },
             "createsuperuser" => {

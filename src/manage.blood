@@ -513,3 +513,53 @@ pub fn bootstrap_admin_from_env(mut db: bsqlite.Database) needs { std.sys.Env, s
         .Err(msg) => std.sys.Stdio.eprintln("warning: admin bootstrap skipped (${msg})"),
     }
 }
+
+/// Django `diffsettings` helper: lists every config key differing from `default_config()`,
+/// redacting secrets and database/Redis URL credentials.
+pub fn diffsettings_text(cfg: TransfusionConfig) -> str {
+    let def = default_config()
+    let out = std.bytes.Bytes.new()
+    if cfg.host != def.host { out.push_str("host = \"${cfg.host}\"\n") }
+    if cfg.port != def.port { out.push_str("port = ${cfg.port}\n") }
+    if cfg.db_path != def.db_path { out.push_str("db_path = \"${cfg.db_path}\"\n") }
+    if cfg.database_url != def.database_url { out.push_str("database_url = \"${redact_url_credentials(cfg.database_url)}\"\n") }
+    if cfg.redis_url != def.redis_url { out.push_str("redis_url = \"${redact_url_credentials(cfg.redis_url)}\"\n") }
+    if cfg.redis_port != def.redis_port { out.push_str("redis_port = ${cfg.redis_port}\n") }
+    if !cfg.redis_password.is_empty() { out.push_str("redis_password = \"<REDACTED>\"\n") }
+    if cfg.redis_aof_path != def.redis_aof_path { out.push_str("redis_aof_path = \"${cfg.redis_aof_path}\"\n") }
+    if cfg.require_auth != def.require_auth { out.push_str("require_auth = ${cfg.require_auth}\n") }
+    if !cfg.api_key.is_empty() { out.push_str("api_key = \"<REDACTED>\"\n") }
+    if cfg.session_ttl_s != def.session_ttl_s { out.push_str("session_ttl_s = ${cfg.session_ttl_s}\n") }
+    if cfg.idempotency_ttl_s != def.idempotency_ttl_s { out.push_str("idempotency_ttl_s = ${cfg.idempotency_ttl_s}\n") }
+    if cfg.mcp_require_approval != def.mcp_require_approval { out.push_str("mcp_require_approval = ${cfg.mcp_require_approval}\n") }
+    if cfg.rate_limit_rpm != def.rate_limit_rpm { out.push_str("rate_limit_rpm = ${cfg.rate_limit_rpm}\n") }
+    if cfg.rate_limit_burst != def.rate_limit_burst { out.push_str("rate_limit_burst = ${cfg.rate_limit_burst}\n") }
+    if cfg.max_connections != def.max_connections { out.push_str("max_connections = ${cfg.max_connections}\n") }
+    if cfg.cookie_secure != def.cookie_secure { out.push_str("cookie_secure = ${cfg.cookie_secure}\n") }
+    if cfg.tls_cert != def.tls_cert { out.push_str("tls_cert = \"${cfg.tls_cert}\"\n") }
+    if cfg.tls_key != def.tls_key { out.push_str("tls_key = \"${cfg.tls_key}\"\n") }
+    if !cfg.encryption_key.is_empty() { out.push_str("encryption_key = \"<REDACTED>\"\n") }
+    if !cfg.jwt_secret.is_empty() { out.push_str("jwt_secret = \"<REDACTED>\"\n") }
+    if cfg.cors_origins != def.cors_origins { out.push_str("cors_origins = \"${cfg.cors_origins}\"\n") }
+    if cfg.public_metrics != def.public_metrics { out.push_str("public_metrics = ${cfg.public_metrics}\n") }
+    if cfg.json_logs != def.json_logs { out.push_str("json_logs = ${cfg.json_logs}\n") }
+    if cfg.apps_dir != def.apps_dir { out.push_str("apps_dir = \"${cfg.apps_dir}\"\n") }
+    if cfg.static_dir != def.static_dir { out.push_str("static_dir = \"${cfg.static_dir}\"\n") }
+    if cfg.templates_dir != def.templates_dir { out.push_str("templates_dir = \"${cfg.templates_dir}\"\n") }
+    if cfg.media_dir != def.media_dir { out.push_str("media_dir = \"${cfg.media_dir}\"\n") }
+    if cfg.trusted_proxies != def.trusted_proxies { out.push_str("trusted_proxies = \"${cfg.trusted_proxies}\"\n") }
+    out.to_str() ?? ""
+}
+
+/// Django `clearsessions` helper: deletes expired rows from `transfusion_sessions` and returns count removed.
+pub fn clear_expired_sessions_count(mut db: bsqlite.Database) -> Result<i64, str> needs { std.sys.Fs, std.sys.Clock } {
+    let now = unix_now_s()
+    let rows = db.query_params("SELECT COUNT(*) FROM transfusion_sessions WHERE expires_at <= ?", [.Int(now)]) catch {
+        e => return .Err("cannot count expired sessions: ${bsqlite.error_text(e)}"),
+    }
+    let count = if rows.get(0u64) is .Some(r) { cell_i64(r, 0u64) } else { 0i64 }
+    let _ = db.exec_params("DELETE FROM transfusion_sessions WHERE expires_at <= ?", [.Int(now)]) catch {
+        e => return .Err("cannot delete expired sessions: ${bsqlite.error_text(e)}"),
+    }
+    .Ok(count)
+}

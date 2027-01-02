@@ -1,0 +1,127 @@
+namespace transfusion
+
+test "static manifest validation, immutable cache headers, and middleware" {
+    let sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let hashed = "/static/__tf_hashed/${sha}/css/app.css"
+    assert is_hashed_static_path(hashed)
+    assert !is_hashed_static_path("/static/__tf_hashed/short/css/app.css")
+    assert !is_hashed_static_path("/static/__tf_hashed/${sha}/../secret")
+    assert !is_hashed_static_path("/static/css/app.css")
+
+    assert static_cache_control(hashed) == STATIC_CACHE_IMMUTABLE
+    assert static_cache_control("/static/css/app.css") == STATIC_CACHE_REVALIDATE
+
+    let json_ok = "{\"version\":1,\"assets\":{\"css/app.css\":\"__tf_hashed/${sha}/css/app.css\"}}"
+    let .Ok(manifest) = StaticManifest.from_json(json_ok) else { assert false; return }
+    assert manifest.resolve_url("css/app.css") == hashed
+    assert manifest.resolve_url("js/other.js") == "/static/js/other.js"
+    assert manifest.resolve_url("../etc/passwd") == ""
+
+    // Invalid version and unhashed target MUST fail closed.
+    assert StaticManifest.from_json("{\"version\":2,\"assets\":{}}") is .Err(_)
+    assert StaticManifest.from_json("{\"version\":1,\"assets\":{\"a.css\":\"a.css\"}}") is .Err(_)
+
+    let req = RouteRequest { method: "GET", path: hashed.clone(), query: "", params: Map.new<str, str>(), headers: Map.new<str, str>(), form: Map.new<str, str>(), body: "", actor: "", role: "", tenant_id: "" }
+    let resp = RouteResponse.text(200u16, "body{}")
+    static_headers_after_middleware(req, mut resp)
+    assert resp.headers.len() == 4u64
+    assert resp.headers[0].0 == "Cache-Control" && resp.headers[0].1 == STATIC_CACHE_IMMUTABLE
+    assert resp.headers[2].0 == "Cross-Origin-Resource-Policy" && resp.headers[2].1 == "same-origin"
+
+    let api_req = RouteRequest { method: "GET", path: "/api/v1/projects", query: "", params: Map.new<str, str>(), headers: Map.new<str, str>(), form: Map.new<str, str>(), body: "", actor: "", role: "", tenant_id: "" }
+    let api_resp = RouteResponse.json(200u16, "{}")
+    static_headers_after_middleware(api_req, mut api_resp)
+    assert api_resp.headers.is_empty()
+}
+
+test "DRF serializer, permissions, pagination, ordering, and DefaultRouter" {
+    let ser = DrfSerializer {
+        fields: ["name", "slug", "secret"],
+        read_only_fields: ["id"],
+        write_only_fields: ["secret"],
+        required_fields: ["name", "slug"],
+    }
+    let cells = Map.new<str, str>()
+    cells.insert("name", "Alpha")
+    cells.insert("slug", "alpha")
+    cells.insert("secret", "top-secret")
+    let out_json = ser.serialize_row(5i64, cells)
+    assert out_json.contains("\"id\":5") && out_json.contains("\"name\":\"Alpha\"")
+    assert !out_json.contains("secret") && !out_json.contains("top-secret")
+
+    // Full POST missing required slug fails with DRF {field: [msg]} map.
+    let bad = ser.validate_payload("{\"name\":\"Alpha\",\"id\":999}", false)
+    assert bad is .Err(_)
+    if bad is .Err(errs) {
+        let ej = drf_errors_json(errs)
+        assert ej.contains("\"slug\":[\"This field is required.\"]")
+    }
+    // Partial PATCH permits omitting slug and strips read-only id.
+    let patch = ser.validate_payload("{\"name\":\"Beta\",\"id\":999}", true)
+    assert patch is .Ok(_)
+    if patch is .Ok(vals) {
+        assert vals.lookup("name") == .Some("Beta")
+        assert vals.lookup("id") is .None
+    }
+
+    let (page, psize) = parse_drf_page_params("page=2&page_size=500", DRF_DEFAULT_PAGE_SIZE, DRF_MAX_PAGE_SIZE)
+    assert page == 2u64 && psize == DRF_MAX_PAGE_SIZE
+    let pag = drf_paginated_json("/api/projects", 250i64, 2u64, 100u64, ["{\"id\":1}"])
+    assert pag.contains("\"count\":250") && pag.contains("page=3") && pag.contains("page=1")
+
+    let (lim, off) = parse_drf_limit_offset("limit=9999&offset=10", 20u64, 100u64)
+    assert lim == 100u64 && off == 10u64
+    assert parse_drf_ordering("ordering=-name", ["id", "name"]) == .Some("-name")
+    assert parse_drf_ordering("ordering=drop_table", ["id", "name"]) is .None
+
+    let dr = DrfRouter.new("/api/drf")
+    dr.register("projects", "workspace", "projects", .IsAuthenticated)
+    let r = UrlRouter.new()
+    dr.mount_into(mut r)
+    assert r.reverse("projects-list", []) == .Some("/api/drf/projects")
+    assert r.reverse("projects-detail", [("id", "9")]) == .Some("/api/drf/projects/9")
+    assert dr.api_root_json() == "{\"projects\":\"/api/drf/projects\"}"
+
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let db = bsqlite.Database.open_writer("/drf_perms.db", "")?
+        defer bsqlite.Database.close(move db)
+        let _ = migrate(mut db)?
+        let anon = AuthResult { ok: false, actor: "", role: "", tenant_id: "default", scopes: "", is_session: false, csrf_token: "", session_hash: "" }
+        let user_auth = AuthResult { ok: true, actor: "u", role: "user", tenant_id: "default", scopes: "read", is_session: false, csrf_token: "", session_hash: "" }
+        let admin_auth = AuthResult { ok: true, actor: "a", role: "admin", tenant_id: "default", scopes: "admin read write delete", is_session: false, csrf_token: "", session_hash: "" }
+        assert drf_check_permission(mut db, .AllowAny, anon, "workspace", "projects", "view", "GET") is .Ok(_)
+        assert drf_check_permission(mut db, .IsAuthenticated, anon, "workspace", "projects", "view", "GET") is .Err((401u16, _))
+        assert drf_check_permission(mut db, .IsStaffOrReadOnly, anon, "workspace", "projects", "view", "GET") is .Ok(_)
+        assert drf_check_permission(mut db, .IsStaffOrReadOnly, user_auth, "workspace", "projects", "add", "POST") is .Err((403u16, _))
+        assert drf_check_permission(mut db, .IsAdminUser, user_auth, "workspace", "projects", "view", "GET") is .Err((403u16, _))
+        assert drf_check_permission(mut db, .IsAdminUser, admin_auth, "workspace", "projects", "view", "GET") is .Ok(_)
+    }
+}
+
+test "manage diffsettings redacts secrets and clearsessions removes only expired rows" {
+    let cfg = default_config()
+    cfg.port = 9090u16
+    cfg.api_key = "super-secret-api-key-value"
+    cfg.jwt_secret = "super-secret-jwt-value-1234567890"
+    cfg.database_url = "postgres://admin:topsecret@db.internal:5432/app"
+    let diff = diffsettings_text(cfg)
+    assert diff.contains("port = 9090")
+    assert diff.contains("api_key = \"<REDACTED>\"")
+    assert diff.contains("jwt_secret = \"<REDACTED>\"")
+    assert diff.contains("postgres://***@db.internal:5432/app")
+    assert !diff.contains("super-secret") && !diff.contains("topsecret")
+
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let db = bsqlite.Database.open_writer("/clearsess.db", "")?
+        defer bsqlite.Database.close(move db)
+        let _ = migrate(mut db)?
+        let .Ok(uid) = create_user(mut db, "alice", "alice-pw", "user") else { assert false; return }
+        let now = unix_now_s()
+        let _ = db.exec_params("INSERT INTO transfusion_sessions (token_hash, user_id, username, role, csrf_token, created_at, expires_at) VALUES (?, ?, 'alice', 'user', 'c1', ?, ?)", [.Text(std.bytes.of_str("expired_h")), .Int(uid), .Int(now - 100i64), .Int(now - 10i64)])?
+        let _ = db.exec_params("INSERT INTO transfusion_sessions (token_hash, user_id, username, role, csrf_token, created_at, expires_at) VALUES (?, ?, 'alice', 'user', 'c2', ?, ?)", [.Text(std.bytes.of_str("active_h")), .Int(uid), .Int(now), .Int(now + 3600i64)])?
+        let cleared = clear_expired_sessions_count(mut db)
+        assert cleared == .Ok(1i64)
+        let rem = db.query("SELECT COUNT(*) FROM transfusion_sessions")?
+        assert rem.get(0u64) is .Some(r) && cell_i64(r, 0u64) == 1i64
+    }
+}

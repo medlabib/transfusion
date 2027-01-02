@@ -1,0 +1,323 @@
+/// Django REST Framework (DRF)-style REST layer built over `AppRegistry`, `UrlRouter`,
+/// `transfusion_orm`, and `permissions.blood`.
+namespace transfusion
+
+pub const DRF_DEFAULT_PAGE_SIZE: u64 = 25u64
+pub const DRF_MAX_PAGE_SIZE: u64 = 100u64
+
+@derive(Eq, Show)
+pub enum DrfPermission {
+    AllowAny
+    IsAuthenticated
+    IsAdminUser
+    IsStaffOrReadOnly
+    DjangoModelPermissions
+}
+
+fn is_safe_http_method(method: str) -> bool {
+    let m = std.text.ascii_upper_str(method.trim())
+    m == "GET" || m == "HEAD" || m == "OPTIONS"
+}
+
+/// Evaluates a DRF permission policy fail-closed, returning `(status, detail)` on denial.
+pub fn drf_check_permission(
+    mut db: bsqlite.Database,
+    perm: DrfPermission,
+    auth: AuthResult,
+    app_label: str,
+    model_name: str,
+    action: str,
+    method: str,
+) -> Result<(), (u16, str)> needs { std.sys.Fs } {
+    match perm {
+        .AllowAny => .Ok(()),
+        .IsAuthenticated => {
+            if auth.ok { .Ok(()) } else { .Err((401u16, "Authentication credentials were not provided.")) }
+        },
+        .IsAdminUser => {
+            if !auth.ok { return .Err((401u16, "Authentication credentials were not provided.")) }
+            if is_superuser_role(auth.role) { .Ok(()) } else { .Err((403u16, "You do not have permission to perform this action.")) }
+        },
+        .IsStaffOrReadOnly => {
+            if is_safe_http_method(method) { return .Ok(()) }
+            if !auth.ok { return .Err((401u16, "Authentication credentials were not provided.")) }
+            if is_staff_role(auth.role) { .Ok(()) } else { .Err((403u16, "Staff privileges required for write operations.")) }
+        },
+        .DjangoModelPermissions => {
+            if !auth.ok { return .Err((401u16, "Authentication credentials were not provided.")) }
+            if user_has_model_perm(mut db, auth, app_label, model_name, action) {
+                .Ok(())
+            } else {
+                .Err((403u16, "You do not have ${action} permission for ${app_label}.${model_name}."))
+            }
+        },
+    }
+}
+
+/// Declarative DRF-style serializer defining exposed, read-only, write-only, and required fields.
+pub struct DrfSerializer {
+    pub fields: Vec<str>
+    pub read_only_fields: Vec<str>
+    pub write_only_fields: Vec<str>
+    pub required_fields: Vec<str>
+}
+
+pub fn DrfSerializer.from_admin_spec(spec: ModelAdminSpec) -> DrfSerializer {
+    let fields = Vec.new<str>()
+    let ro = Vec.new<str>()
+    let req = Vec.new<str>()
+    for i: u64 in 0..spec.field_specs.len() {
+        let fs = spec.field_specs[i]
+        fields.push(fs.name.clone())
+        if !fs.editable || is_readonly_field(spec, fs.name) {
+            ro.push(fs.name.clone())
+        } else if !fs.nullable {
+            req.push(fs.name.clone())
+        }
+    }
+    DrfSerializer {
+        fields: move fields,
+        read_only_fields: move ro,
+        write_only_fields: Vec.new<str>(),
+        required_fields: move req,
+    }
+}
+
+fn str_list_contains(xs: [str], needle: str) -> bool {
+    for i: u64 in 0..xs.len() {
+        if xs[i] == needle { return true }
+    }
+    false
+}
+
+/// Serializes one row as JSON honoring `fields` and omitting `write_only_fields`.
+pub fn DrfSerializer.serialize_row(ser: DrfSerializer, row_id: i64, cells: Map<str, str>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"id\":${row_id}")
+    for i: u64 in 0..ser.fields.len() {
+        let f = ser.fields[i]
+        if f == "id" || str_list_contains(ser.write_only_fields.view_of(), f) { continue }
+        out.push_byte(',')
+        push_json_str(mut out, f)
+        out.push_byte(':')
+        if cells.lookup(f) is .Some(v) {
+            push_json_str(mut out, v)
+        } else {
+            out.push_str("null")
+        }
+    }
+    out.push_byte('}')
+    out.to_str() ?? "{}"
+}
+
+/// Validates a JSON request body against serializer rules, ignoring read-only fields on write
+/// and returning DRF-format `{field: [messages]}` errors when invalid.
+pub fn DrfSerializer.validate_payload(
+    ser: DrfSerializer,
+    body_json: str,
+    partial: bool,
+) -> Result<Map<str, str>, Map<str, Vec<str>>> {
+    let errs = Map.new<str, Vec<str>>()
+    let vals = Map.new<str, str>()
+    let bytes: [u8] = body_json
+    let cur = std.json.Cursor.new(bytes)
+    let rk = cur.kind() catch { _ => {
+        errs.insert("non_field_errors", ["JSON parse error."])
+        return .Err(move errs)
+    } }
+    if !(rk is .Object) {
+        errs.insert("non_field_errors", ["Expected a JSON object."])
+        return .Err(move errs)
+    }
+    for i: u64 in 0..ser.fields.len() {
+        let f = ser.fields[i]
+        if str_list_contains(ser.read_only_fields.view_of(), f) { continue }
+        let fc_opt = cur.get_field(f) catch { _ => {
+            errs.insert(f.clone(), ["Invalid value."])
+            continue
+        } }
+        let .Some(fc) = fc_opt else {
+            if !partial && str_list_contains(ser.required_fields.view_of(), f) {
+                errs.insert(f.clone(), ["This field is required."])
+            }
+            continue
+        }
+        let fk = fc.kind() catch { _ => {
+            errs.insert(f.clone(), ["Invalid JSON value."])
+            continue
+        } }
+        match fk {
+            .Null => { vals.insert(f.clone(), "") },
+            .Str => { vals.insert(f.clone(), fc.as_str() catch { _ => "" }) },
+            .Bool => { vals.insert(f.clone(), if (fc.as_bool() catch { _ => false }) { "true" } else { "false" }) },
+            .Number => {
+                if (try fc.as_i64()) is .Ok(iv) {
+                    vals.insert(f.clone(), "${iv}")
+                } else {
+                    let fv = fc.as_f64() catch { _ => 0.0 }
+                    vals.insert(f.clone(), "${fv}")
+                }
+            },
+            _ => {
+                errs.insert(f.clone(), ["Nested objects/arrays must be serialized as strings."])
+            },
+        }
+    }
+    if !errs.keys().is_empty() {
+        return .Err(move errs)
+    }
+    .Ok(move vals)
+}
+
+/// Formats DRF field errors as canonical JSON: `{"field": ["msg1", ...]}`.
+pub fn drf_errors_json(errs: Map<str, Vec<str>>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('{')
+    let keys = errs.keys()
+    for i: u64 in 0..keys.len() {
+        if i > 0u64 { out.push_byte(',') }
+        let k = keys[i]
+        push_json_str(mut out, k)
+        out.push_str(":[")
+        let msgs = errs.lookup(k) ?? []
+        for mi: u64 in 0..msgs.len() {
+            if mi > 0u64 { out.push_byte(',') }
+            push_json_str(mut out, msgs[mi])
+        }
+        out.push_byte(']')
+    }
+    out.push_byte('}')
+    out.to_str() ?? "{}"
+}
+
+pub fn drf_error_response(status: u16, detail: str) -> RouteResponse {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"detail\":")
+    push_json_str(mut out, detail)
+    out.push_byte('}')
+    RouteResponse.json(status, out.to_str() ?? "{\"detail\":\"error\"}")
+}
+
+/// Parses bounded DRF `page` and `page_size` query params.
+pub fn parse_drf_page_params(query: str, default_size: u64, max_size: u64) -> (u64, u64) {
+    let p_raw = query_param_raw(query, "page")
+    let page = if is_ascii_digits(p_raw) { std.num.parse_u64(p_raw) catch { _ => 1u64 } } else { 1u64 }
+    let safe_page = if page == 0u64 { 1u64 } else { page }
+    let s_raw = query_param_raw(query, "page_size")
+    let raw_size = if is_ascii_digits(s_raw) { std.num.parse_u64(s_raw) catch { _ => default_size } } else { default_size }
+    let safe_size = if raw_size == 0u64 { default_size } else if raw_size > max_size { max_size } else { raw_size }
+    (safe_page, safe_size)
+}
+
+/// Formats a DRF `PageNumberPagination` JSON envelope (`count`, `next`, `previous`, `results`).
+pub fn drf_paginated_json(base_url: str, count: i64, page: u64, page_size: u64, results_json: [str]) -> str {
+    let safe_count = if count < 0i64 { 0u64 } else { count.to_u64() }
+    let total_pages = if safe_count == 0u64 { 1u64 } else { (safe_count + page_size - 1u64) / page_size }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"count\":${count},\"next\":")
+    if page < total_pages {
+        push_json_str(mut out, "${base_url}?page=${page + 1u64}&page_size=${page_size}")
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(",\"previous\":")
+    if page > 1u64 {
+        push_json_str(mut out, "${base_url}?page=${page - 1u64}&page_size=${page_size}")
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(",\"results\":[")
+    for i: u64 in 0..results_json.len() {
+        if i > 0u64 { out.push_byte(',') }
+        out.push_str(results_json[i])
+    }
+    out.push_str("]}")
+    out.to_str() ?? "{\"count\":0,\"next\":null,\"previous\":null,\"results\":[]}"
+}
+
+/// Parses bounded DRF `limit` and `offset` query params.
+pub fn parse_drf_limit_offset(query: str, default_limit: u64, max_limit: u64) -> (u64, u64) {
+    let l_raw = query_param_raw(query, "limit")
+    let raw_limit = if is_ascii_digits(l_raw) { std.num.parse_u64(l_raw) catch { _ => default_limit } } else { default_limit }
+    let safe_limit = if raw_limit == 0u64 { default_limit } else if raw_limit > max_limit { max_limit } else { raw_limit }
+    let o_raw = query_param_raw(query, "offset")
+    let raw_off = if is_ascii_digits(o_raw) { std.num.parse_u64(o_raw) catch { _ => 0u64 } } else { 0u64 }
+    let safe_off = if raw_off > 100000u64 { 100000u64 } else { raw_off }
+    (safe_limit, safe_off)
+}
+
+/// Validates DRF `?ordering=[-]<field>` against an explicit field allowlist.
+pub fn parse_drf_ordering(query: str, allowlist: [str]) -> Option<str> {
+    let raw = query_param_raw(query, "ordering").trim()
+    if raw.is_empty() { return .None }
+    let desc = raw.starts_with("-")
+    let col = if desc { raw[1u64..raw.len()].clone() } else { raw.clone() }
+    if !str_list_contains(allowlist, col) { return .None }
+    .Some(if desc { "-${col}" } else { col })
+}
+
+pub struct DrfViewSetEntry {
+    pub prefix: str
+    pub app_label: str
+    pub model_name: str
+    pub permission: DrfPermission
+}
+
+/// DRF-style `DefaultRouter` registering model viewsets and generating an API root index.
+pub struct DrfRouter {
+    pub api_prefix: str
+    pub entries: Vec<DrfViewSetEntry>
+}
+
+pub fn DrfRouter.new(api_prefix: str) -> DrfRouter {
+    let clean = api_prefix.trim()
+    let norm = if clean.is_empty() { "/api" } else if clean.ends_with("/") { clean[0u64..clean.len() - 1u64].clone() } else { clean.clone() }
+    DrfRouter { api_prefix: move norm, entries: Vec.new<DrfViewSetEntry>() }
+}
+
+pub fn DrfRouter.register(
+    mut dr: DrfRouter,
+    prefix: str,
+    app_label: str,
+    model_name: str,
+    move permission: DrfPermission,
+) {
+    let clean = prefix.trim()
+    if clean.is_empty() || clean.contains("/") || has_ctl_chars(clean) { return }
+    dr.entries.push(DrfViewSetEntry {
+        prefix: clean.clone(),
+        app_label: app_label.clone(),
+        model_name: model_name.clone(),
+        permission: move permission,
+    })
+}
+
+/// Mounts all registered viewsets onto a `UrlRouter` (`<prefix>-list`, `<prefix>-create`,
+/// `<prefix>-detail`, `<prefix>-update`, `<prefix>-delete`).
+pub fn DrfRouter.mount_into(dr: DrfRouter, mut url_router: UrlRouter) {
+    for i: u64 in 0..dr.entries.len() {
+        let e = dr.entries[i]
+        let list_path = "${dr.api_prefix}/${e.prefix}"
+        let detail_path = "${dr.api_prefix}/${e.prefix}/<int:id>"
+        url_router.add_model_view("${e.prefix}-list", list_path, e.app_label, e.model_name, .List)
+        url_router.add_model_view("${e.prefix}-create", list_path, e.app_label, e.model_name, .Create)
+        url_router.add_model_view("${e.prefix}-detail", detail_path, e.app_label, e.model_name, .Detail)
+        url_router.add_model_view("${e.prefix}-update", detail_path, e.app_label, e.model_name, .Update)
+        url_router.add_model_view("${e.prefix}-delete", detail_path, e.app_label, e.model_name, .Delete)
+    }
+}
+
+/// Generates a DRF-style API Root JSON index mapping each viewset prefix to its list endpoint.
+pub fn DrfRouter.api_root_json(dr: DrfRouter) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('{')
+    for i: u64 in 0..dr.entries.len() {
+        if i > 0u64 { out.push_byte(',') }
+        let e = dr.entries[i]
+        push_json_str(mut out, e.prefix)
+        out.push_byte(':')
+        push_json_str(mut out, "${dr.api_prefix}/${e.prefix}")
+    }
+    out.push_byte('}')
+    out.to_str() ?? "{}"
+}

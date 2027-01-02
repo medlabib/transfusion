@@ -1,0 +1,139 @@
+/// Static manifest loader and WhiteNoise/Django-style static asset middleware.
+namespace transfusion
+
+pub const STATIC_HASHED_PREFIX: str = "/static/__tf_hashed/"
+pub const STATIC_CACHE_IMMUTABLE: str = "public, max-age=31536000, immutable"
+pub const STATIC_CACHE_REVALIDATE: str = "public, max-age=300, must-revalidate"
+
+/// Returns true only for `/static/__tf_hashed/<64 lowercase hex>/<safe-rel-path>`.
+pub fn is_hashed_static_path(url_path: str) -> bool {
+    if !url_path.starts_with(STATIC_HASHED_PREFIX) { return false }
+    let rest = url_path[STATIC_HASHED_PREFIX.len()..url_path.len()].clone()
+    if rest.len() <= 65u64 || rest.byte(64u64) != '/' { return false }
+    for i: u64 in 0..64u64 {
+        let c = rest.byte(i)
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return false }
+    }
+    let rel = rest[65u64..rest.len()].clone()
+    validate_safe_rel_path(rel) is .Ok(_)
+}
+
+/// Returns immutable 1-year Cache-Control for content-hashed assets, revalidating 5-minute policy otherwise.
+pub fn static_cache_control(url_path: str) -> str {
+    if is_hashed_static_path(url_path) {
+        STATIC_CACHE_IMMUTABLE
+    } else {
+        STATIC_CACHE_REVALIDATE
+    }
+}
+
+/// Security and caching headers emitted for `/static/*` responses.
+pub fn static_security_headers(url_path: str) -> Vec<(str, str)> {
+    [
+        ("Cache-Control", static_cache_control(url_path)),
+        ("X-Content-Type-Options", "nosniff"),
+        ("Cross-Origin-Resource-Policy", "same-origin"),
+        ("Vary", "Accept-Encoding"),
+        ("Accept-Ranges", "bytes"),
+    ]
+}
+
+fn has_response_header(resp: RouteResponse, lower_name: str) -> bool {
+    for i: u64 in 0..resp.headers.len() {
+        if std.text.ascii_lower_str(resp.headers[i].0) == lower_name { return true }
+    }
+    false
+}
+
+/// `MiddlewareStack` after-hook enforcing safe caching, `nosniff`, CORP, and `Vary` on `/static/*` responses.
+pub fn static_headers_after_middleware(req: RouteRequest, mut resp: RouteResponse) {
+    if !req.path.starts_with("/static/") { return }
+    if !has_response_header(resp, "cache-control") {
+        resp.headers.push(("Cache-Control", static_cache_control(req.path)))
+    }
+    if !has_response_header(resp, "x-content-type-options") {
+        resp.headers.push(("X-Content-Type-Options", "nosniff"))
+    }
+    if !has_response_header(resp, "cross-origin-resource-policy") {
+        resp.headers.push(("Cross-Origin-Resource-Policy", "same-origin"))
+    }
+    if !has_response_header(resp, "vary") {
+        resp.headers.push(("Vary", "Accept-Encoding"))
+    }
+}
+
+/// In-memory lookup table loaded from `collectstatic`'s `static-manifest.json`.
+pub struct StaticManifest {
+    pub assets: Map<str, str>
+}
+
+pub fn StaticManifest.new() -> StaticManifest {
+    StaticManifest { assets: Map.new<str, str>() }
+}
+
+/// Parses a `static-manifest.json` v1 document, validating every logical key and hashed target path.
+pub fn StaticManifest.from_json(raw: str) -> Result<StaticManifest, str> {
+    if raw.len() > 2097152u64 { return .Err("static manifest exceeds 2 MiB limit") }
+    let bytes: [u8] = raw
+    let cur = std.json.Cursor.new(bytes)
+    let rk = cur.kind() catch { _ => return .Err("invalid static manifest JSON") }
+    if !(rk is .Object) { return .Err("static manifest must be a JSON object") }
+    let ver = (cur.opt_i64("version") catch { _ => .None }) ?? 0i64
+    if ver != 1i64 { return .Err("unsupported static manifest version") }
+    let .Some(ac_raw) = (cur.get_field("assets") catch { _ => .None }) else {
+        return .Err("static manifest missing 'assets' object")
+    }
+    let ac = ac_raw
+    if !((ac.kind() catch { _ => .Null }) is .Object) {
+        return .Err("static manifest 'assets' must be an object")
+    }
+    let manifest = StaticManifest.new()
+    while (ac.next_field() catch { _ => .None }) is .Some(field) {
+        if manifest.assets.keys().len() >= 2048u64 {
+            return .Err("static manifest exceeds 2048 entries")
+        }
+        let k = field.key_str() catch { _ => return .Err("static manifest key must be string") }
+        let target = field.value.as_str() catch { _ => return .Err("static manifest value must be string") }
+        let safe_k = validate_safe_rel_path(k)?
+        let safe_t = validate_safe_rel_path(target)?
+        if !is_hashed_static_path("/static/${safe_t}") {
+            return .Err("static manifest target is not a valid hashed asset path: ${safe_t}")
+        }
+        manifest.assets.insert(move safe_k, move safe_t)
+    }
+    .Ok(move manifest)
+}
+
+/// Safely loads `static-manifest.json` from a symlink-free static root directory.
+pub fn StaticManifest.load_from_dir(static_dir: str) -> Result<StaticManifest, str> needs { std.sys.Fs } {
+    let full = check_no_symlinks_under(static_dir, "static-manifest.json")?
+    let bytes = match read_asset_bounded(full, 2097152u64) {
+        .Ok(b) => move b,
+        .Err(_) => return .Err("cannot read static-manifest.json"),
+    }
+    let text = std.text.from_utf8_slice(bytes.view_of()) catch { _ => return .Err("static-manifest.json is not valid UTF-8") }
+    StaticManifest.from_json(text)
+}
+
+/// Resolves a logical asset path (e.g. `css/app.css`) to its hashed `/static/__tf_hashed/...` URL when present,
+/// falling back to percent-encoded `/static/<path>` if absent. Returns empty string on unsafe paths.
+pub fn StaticManifest.resolve_url(m: StaticManifest, logical_path: str) -> str {
+    let .Ok(safe_rel) = validate_safe_rel_path(logical_path) else { return "" }
+    let target = m.assets.lookup(safe_rel) ?? safe_rel
+    let parts = target.split("/")
+    let out = std.bytes.Bytes.new()
+    out.push_str("/static/")
+    for i: u64 in 0..parts.len() {
+        if i > 0u64 { out.push_byte('/') }
+        out.push_str(percent_encode_component(parts[i]))
+    }
+    out.to_str() ?? ""
+}
+
+/// Convenience middleware stack adding dotfiles protection, static manifest/cache headers,
+/// `nosniff`, and `Vary` headers.
+pub fn default_static_middleware() -> MiddlewareStack {
+    let mw = default_django_middleware()
+    mw.use_after(static_headers_after_middleware)
+    move mw
+}

@@ -645,7 +645,7 @@ fn dispatch_request(
     if (m is .Get || m is .Head) && path.starts_with("/static/") {
         match resolve_static_file(h.cfg.static_dir, path) {
             .Ok((ct, data)) => {
-                serve_static_asset(mut tx, ct, data.view_of(), head, rx, request_id, date, close)
+                serve_static_asset(mut tx, path, ct, data.view_of(), head, rx, request_id, date, close)
             },
             .Err(st) => write_full_response(mut tx, st, "text/plain; charset=utf-8", if st == 400u16 { "bad static path" } else if st == 413u16 { "static file too large" } else { "not found" }, request_id, [], date, close),
         }
