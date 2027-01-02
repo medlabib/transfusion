@@ -1,0 +1,155 @@
+namespace transfusion
+
+fn sig_normalize_title(mut ctx: SignalContext) -> Result<(), str> {
+    if ctx.get_text("title") is .Some(t) {
+        if t == "forbidden" {
+            return .Err("title blocked by pre_save signal")
+        }
+        ctx.set_text("title", "[sig] ${t}")
+    }
+    .Ok(())
+}
+
+fn sig_veto_delete(ev: SignalEvent) -> Result<(), str> {
+    if ev.object_id == 1i64 {
+        return .Err("delete vetoed by pre_delete signal")
+    }
+    .Ok(())
+}
+
+fn mw_tag_before(mut ctx: MiddlewareCtx) -> Option<RouteResponse> {
+    ctx.extra_headers.push(("X-MW-Before", "ran"))
+    .None
+}
+
+fn mw_tag_after(_req: RouteRequest, mut resp: RouteResponse) {
+    resp.headers.push(("X-MW-After", "ran"))
+    // Framing header must be silently blocked by is_safe_middleware_header.
+    resp.headers.push(("Content-Length", "99999"))
+}
+
+fn mw_ping_view(_req: RouteRequest) -> RouteResponse {
+    RouteResponse.json(200u16, "{\"pong\":true}")
+}
+
+test "model signals mutate, reject pre_save, and veto pre_delete" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let db = bsqlite.Database.open_writer("/sig_test.db", "")?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("PRAGMA foreign_keys=ON;")?
+        assert migrate(mut db)? == SCHEMA_VERSION
+
+        let spec = workspace_projects_admin()
+        spec.signals.on_pre_save(sig_normalize_title)
+        spec.signals.on_pre_delete(sig_veto_delete)
+
+        let bad_a: Vec<transfusion_orm.Assignment> = [
+            transfusion_orm.Assignment { col: "name", val: .Text("Blocked") },
+            transfusion_orm.Assignment { col: "slug", val: .Text("blocked") },
+            transfusion_orm.Assignment { col: "title", val: .Text("forbidden") },
+        ]
+        assert registry_create_row(mut db, spec, move bad_a, "tester", "default") is .Err(_)
+
+        let good_a: Vec<transfusion_orm.Assignment> = [
+            transfusion_orm.Assignment { col: "name", val: .Text("Alpha") },
+            transfusion_orm.Assignment { col: "slug", val: .Text("alpha") },
+            transfusion_orm.Assignment { col: "description", val: .Text("ok") },
+        ]
+        let created = registry_create_row(mut db, spec, move good_a, "tester", "default")
+        assert created is .Ok(1i64)
+
+        // pre_delete vetoes deletion of id=1.
+        assert registry_delete_row(mut db, spec, 1i64, "tester", "default") is .Err(_)
+        assert registry_get_row(mut db, spec, 1i64, "default") is .Ok(.Some(_))
+    }
+}
+
+test "declarative o2o and json field descriptors generate UNIQUE FK and JSON DDL" {
+    let parsed = parse_declarative_fields("owner_id:o2o(owners|name|SET NULL)?,meta:json")
+    assert parsed is .Ok(_)
+    if parsed is .Ok(fields) {
+        let model = build_declarative_orm_model("profiles", fields.view_of(), true)
+        assert model is .Ok(_)
+        if model is .Ok(m) {
+            let sql_r = m.create_table_sql(.Sqlite)
+            assert sql_r is .Ok(_)
+            if sql_r is .Ok(sql) {
+                assert sql.contains("UNIQUE")
+                assert sql.contains("REFERENCES owners(id) ON DELETE SET NULL")
+                assert sql.contains("meta")
+            }
+        }
+    }
+    assert parse_declarative_fields("owner_id:o2o(owners|name|SET NULL)") is .Err(_)
+}
+
+test "url router supports uuid and path converters, HEAD->GET, and allowed_methods" {
+    let r = UrlRouter.new()
+    r.add("doc", "GET", "/docs/<uuid:doc_id>/<path:sub>", .PureView { func: mw_ping_view }, "doc", "public")
+    let uid = "550e8400-e29b-41d4-a716-446655440000"
+    assert r.match_route("GET", "/docs/not-a-uuid/a/b") is .None
+    assert r.match_route("GET", "/docs/${uid}/../secret") is .None
+    let matched = r.match_route("HEAD", "/docs/${uid}/guide/intro.md")
+    assert matched is .Some(_)
+    if matched is .Some((_, params)) {
+        assert params.lookup("doc_id") == .Some(uid.clone())
+        assert params.lookup("sub") == .Some("guide/intro.md")
+    }
+    let rev = r.reverse("doc", [("doc_id", uid.clone()), ("sub", "guide/intro.md")])
+    assert rev == .Some("/docs/${uid}/guide/intro.md")
+    assert r.reverse("doc", [("doc_id", uid.clone()), ("sub", "../escape")]) is .None
+
+    let allow = r.allowed_methods("/docs/${uid}/guide/intro.md")
+    assert vec_contains_str(allow.view_of(), "GET")
+    assert vec_contains_str(allow.view_of(), "HEAD")
+
+    assert append_slash_redirect(r, "GET", "/docs") is .None
+    let slash_r = UrlRouter.new()
+    slash_r.add("about", "GET", "/about/", .PureView { func: mw_ping_view }, "about", "public")
+    assert append_slash_redirect(slash_r, "GET", "/about") == .Some("/about/")
+}
+
+test "global middleware pipeline runs on core and custom routes, blocks dotfiles, and returns 405 Allow" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, RouteViews.Unconfigured } {
+        let db = bsqlite.Database.open_writer("/mw_global.db", "")?
+        match (try {
+            let _ = db.exec("PRAGMA foreign_keys=ON;")?
+            migrate(mut db)?
+        }) {
+            .Ok(v) => assert v == SCHEMA_VERSION,
+            .Err(e) => { bsqlite.Database.close(move db); fail e },
+        }
+
+        let router = UrlRouter.new()
+        router.add("ping", "GET", "/custom/ping", .PureView { func: mw_ping_view }, "ping", "public")
+        let mw = default_django_middleware()
+        mw.use_before(mw_tag_before)
+        mw.use_after(mw_tag_after)
+
+        let cfg = wb_cfg("master-secret", "")
+        let app = TransfusionApp.new_with(move db, move cfg, default_app_registry(), move router, move mw)?
+        defer TransfusionApp.close(move app)
+
+        // Core route runs global before/after middleware and blocks framing header injection.
+        let health = dispatch_raw(mut app, "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        assert health.starts_with("HTTP/1.1 200")
+        assert health.contains("X-MW-Before: ran")
+        assert health.contains("X-MW-After: ran")
+        assert !health.contains("Content-Length: 99999")
+
+        // Dotfile blocked with 404 by middleware on public/authenticated paths; /.well-known/agent.json remains reachable.
+        assert dispatch_raw(mut app, "GET /static/.env HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").starts_with("HTTP/1.1 404")
+        assert dispatch_raw(mut app, "GET /.env HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").starts_with("HTTP/1.1 401")
+        assert dispatch_raw(mut app, "GET /.env HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer master-secret\r\n\r\n").starts_with("HTTP/1.1 404")
+        assert dispatch_raw(mut app, "GET /.well-known/agent.json HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").starts_with("HTTP/1.1 200")
+
+        // Custom URL route returns 405 with Allow header when called with wrong method by an authenticated client.
+        let wrong_m = dispatch_raw(mut app, "DELETE /custom/ping HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer master-secret\r\n\r\n")
+        assert wrong_m.starts_with("HTTP/1.1 405")
+        assert wrong_m.contains("Allow: GET, HEAD")
+
+        // ALLOWED_HOSTS check.
+        assert host_allowed("api.example.com:8443", [".example.com"])
+        assert !host_allowed("evil.com", [".example.com"])
+    }
+}

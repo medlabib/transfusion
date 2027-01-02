@@ -489,9 +489,82 @@ pub fn handle_request_with_views(
     let start_ns = std.sys.Clock.now()
     h.seq += 1u64
     let ctx = before_request_hook(rx, head, h.seq)
-    let (path, _q) = target_path_query(rx, head)
+    let (path, q) = target_path_query(rx, head)
     let m_str = method_name(head.method)
-    dispatch_request(mut h, ctx, head, rx, body_span, peer_key, date, close, mut tx)
+    let mw_headers = Map.new<str, str>()
+    if header_opt(rx, head, "Host") is .Some(hv) { mw_headers.insert("host", hv) }
+    if header_opt(rx, head, "Origin") is .Some(ov) { mw_headers.insert("origin", ov) }
+    if header_opt(rx, head, "Content-Type") is .Some(cv) { mw_headers.insert("content-type", cv) }
+    let mw_ctx = MiddlewareCtx {
+        req: RouteRequest {
+            method: m_str.clone(),
+            path: path.clone(),
+            query: q,
+            params: Map.new<str, str>(),
+            headers: move mw_headers,
+            form: Map.new<str, str>(),
+            body: "",
+            actor: "",
+            role: "",
+            tenant_id: "",
+        },
+        extra_headers: [],
+    }
+    let early: Option<RouteResponse> = .None
+    for bi: u64 in 0..h.middleware.before.len() {
+        let hook = h.middleware.before[bi]
+        if hook(mut mw_ctx) is .Some(resp) {
+            early = .Some(RouteResponse {
+                status: resp.status,
+                content_type: resp.content_type.clone(),
+                body: resp.body.clone(),
+                headers: resp.headers.clone(),
+            })
+            break
+        }
+    }
+    if early is .Some(early_resp) {
+        for ai: u64 in 0..h.middleware.after.len() {
+            let ahook = h.middleware.after[ai]
+            ahook(mw_ctx.req, mut early_resp)
+        }
+        let out_hdrs = Vec.new<(str, str)>()
+        out_hdrs.push(("Cache-Control", "private, no-store"))
+        for hi: u64 in 0..mw_ctx.extra_headers.len() {
+            if is_safe_middleware_header(mw_ctx.extra_headers[hi].0) && std.text.ascii_lower_str(mw_ctx.extra_headers[hi].0) != "cache-control" {
+                out_hdrs.push(mw_ctx.extra_headers[hi].clone())
+            }
+        }
+        for hi: u64 in 0..early_resp.headers.len() {
+            if is_safe_middleware_header(early_resp.headers[hi].0) && std.text.ascii_lower_str(early_resp.headers[hi].0) != "cache-control" {
+                out_hdrs.push(early_resp.headers[hi].clone())
+            }
+        }
+        write_full_response(mut tx, early_resp.status, early_resp.content_type, early_resp.body, ctx.request_id, out_hdrs.view_of(), date, close)
+    } else {
+        dispatch_request(mut h, ctx, head, rx, body_span, peer_key, date, close, mut tx)
+        if !h.middleware.after.is_empty() || !mw_ctx.extra_headers.is_empty() {
+            let after_resp = RouteResponse { status: parse_response_status(tx.view_of()), content_type: "", body: "", headers: [] }
+            for ai: u64 in 0..h.middleware.after.len() {
+                let ahook = h.middleware.after[ai]
+                ahook(mw_ctx.req, mut after_resp)
+            }
+            let splice_hdrs = Vec.new<(str, str)>()
+            for hi: u64 in 0..mw_ctx.extra_headers.len() {
+                if is_safe_middleware_header(mw_ctx.extra_headers[hi].0) {
+                    splice_hdrs.push(mw_ctx.extra_headers[hi].clone())
+                }
+            }
+            for hi: u64 in 0..after_resp.headers.len() {
+                if is_safe_middleware_header(after_resp.headers[hi].0) {
+                    splice_hdrs.push(after_resp.headers[hi].clone())
+                }
+            }
+            if !splice_hdrs.is_empty() {
+                splice_cors_headers(mut tx, splice_hdrs.view_of())
+            }
+        }
+    }
     if !(head.method is .Options) && (path.starts_with("/api/") || path == "/graphql" || path == "/graphql/schema") {
         let ch = cors_headers_for(h.cfg, header_opt(rx, head, "Origin"))
         splice_cors_headers(mut tx, ch.view_of())
@@ -1240,6 +1313,17 @@ fn dispatch_request(
         dispatch_custom_router_route(mut h, matched_pat, path_params.clone(), m_str, path, query, body_str, rx, head, auth, request_id, date, close, mut tx)
         return
     }
+    let allowed = h.router.allowed_methods(path)
+    if !allowed.is_empty() {
+        let abuf = std.bytes.Bytes.new()
+        for ai: u64 in 0..allowed.len() {
+            if ai > 0u64 { abuf.push_str(", ") }
+            abuf.push_str(allowed[ai])
+        }
+        let allow_hdr = abuf.to_str() ?? ""
+        write_full_response(mut tx, 405u16, "application/json; charset=utf-8", error_envelope("method_not_allowed", "method ${m_str} not allowed on ${path}", "Use one of: ${allow_hdr}.", false, request_id), request_id, [("Allow", allow_hdr)], date, close)
+        return
+    }
     write_json_response(mut tx, 404u16, error_envelope("not_found", "no route for ${m_str} ${path}", "Inspect GET /.well-known/agent.json or GET /openapi.json.", false, request_id), request_id, false, date, close)
 }
 
@@ -1300,36 +1384,11 @@ fn dispatch_custom_router_route(
         role: auth.role.clone(),
         tenant_id: auth.tenant_id.clone(),
     }
-    let mw_ctx = MiddlewareCtx { req: rreq, extra_headers: [] }
-    let early: Option<RouteResponse> = .None
-    for bi: u64 in 0..h.middleware.before.len() {
-        let hook = h.middleware.before[bi]
-        if hook(mut mw_ctx) is .Some(resp) {
-            early = .Some(RouteResponse {
-                status: resp.status,
-                content_type: resp.content_type.clone(),
-                body: resp.body.clone(),
-                headers: resp.headers.clone(),
-            })
-            break
-        }
-    }
-    let final_resp = match early {
-        .Some(er) => move er,
-        .None => eval_route_handler(mut h, matched_pat.handler, mw_ctx.req, auth, request_id, m_str, media_type_is(rx, head, "application/json")),
-    }
-    for ai: u64 in 0..h.middleware.after.len() {
-        let ahook = h.middleware.after[ai]
-        ahook(mw_ctx.req, mut final_resp)
-    }
+    let final_resp = eval_route_handler(mut h, matched_pat.handler, rreq, auth, request_id, m_str, media_type_is(rx, head, "application/json"))
     let out_hdrs = Vec.new<(str, str)>()
     // Custom handlers can use authenticated identity or session values.
-    // Force private, non-cacheable responses, including middleware short circuits.
+    // Force private, non-cacheable responses.
     out_hdrs.push(("Cache-Control", "private, no-store"))
-    for hi: u64 in 0..mw_ctx.extra_headers.len() {
-        if std.text.ascii_lower_str(mw_ctx.extra_headers[hi].0) == "cache-control" { continue }
-        out_hdrs.push(mw_ctx.extra_headers[hi].clone())
-    }
     for hi: u64 in 0..final_resp.headers.len() {
         if std.text.ascii_lower_str(final_resp.headers[hi].0) == "cache-control" { continue }
         out_hdrs.push(final_resp.headers[hi].clone())

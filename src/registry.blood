@@ -66,6 +66,7 @@ pub struct ModelAdminSpec {
     pub readonly_fields: Vec<str> = []
     pub fieldsets: Vec<AdminFieldset> = []
     pub bulk_actions: Vec<str> = []
+    pub signals: ModelSignalHooks = ModelSignalHooks { pre_save: [], post_save: [], pre_delete: [], post_delete: [] }
     pub tenant_scoped: bool = true
     pub builtin: bool = false
     pub has_timestamps: bool = true
@@ -695,6 +696,22 @@ pub fn registry_create_row(
             assignments.push(transfusion_orm.Assignment { col: "updated_at", val: .Int(now) })
         }
     }
+    if !spec.signals.pre_save.is_empty() {
+        let sctx = SignalContext {
+            event: SignalEvent {
+                action: .Create,
+                app_label: spec.app_label.clone(),
+                model_name: spec.model_name.clone(),
+                table: spec.model.table.clone(),
+                object_id: 0i64,
+                tenant_id: tenant_id.clone(),
+                actor: actor.clone(),
+            },
+            assignments: move assignments,
+        }
+        run_pre_save_hooks(spec.signals, mut sctx)?
+        assignments = move sctx.assignments
+    }
     let stmt = match transfusion_orm.build_insert(spec.model.clone(), assignments.view_of(), ["id"], .Sqlite) {
         .Ok(s) => move s,
         .Err(e) => return .Err(transfusion_orm.format_error(e)),
@@ -722,6 +739,17 @@ pub fn registry_create_row(
         found
     }
     record_admin_log(mut db, actor, spec.app_label, spec.model_name, "${new_id}", repr, "add", "Added ${spec.verbose_name}.")
+    if !spec.signals.post_save.is_empty() {
+        run_post_save_hooks(spec.signals, SignalEvent {
+            action: .Create,
+            app_label: spec.app_label.clone(),
+            model_name: spec.model_name.clone(),
+            table: spec.model.table.clone(),
+            object_id: new_id,
+            tenant_id: tenant_id.clone(),
+            actor: actor.clone(),
+        })
+    }
     .Ok(new_id)
 }
 
@@ -737,6 +765,22 @@ pub fn registry_update_row(
     let now = unix_now_s()
     if spec.has_timestamps && spec.model.has_field("updated_at") {
         assignments.push(transfusion_orm.Assignment { col: "updated_at", val: .Int(now) })
+    }
+    if !spec.signals.pre_save.is_empty() {
+        let sctx = SignalContext {
+            event: SignalEvent {
+                action: .Update,
+                app_label: spec.app_label.clone(),
+                model_name: spec.model_name.clone(),
+                table: spec.model.table.clone(),
+                object_id: id,
+                tenant_id: tenant_id.clone(),
+                actor: actor.clone(),
+            },
+            assignments: move assignments,
+        }
+        run_pre_save_hooks(spec.signals, mut sctx)?
+        assignments = move sctx.assignments
     }
     let q = transfusion_orm.Query.from(spec.model.clone()).where_eq("id", .Int(id))
     if spec.tenant_scoped && spec.model.has_field("tenant_id") {
@@ -764,6 +808,17 @@ pub fn registry_update_row(
         }
     }
     record_admin_log(mut db, actor, spec.app_label, spec.model_name, "${id}", repr, "change", "Updated ${spec.verbose_name}.")
+    if !spec.signals.post_save.is_empty() {
+        run_post_save_hooks(spec.signals, SignalEvent {
+            action: .Update,
+            app_label: spec.app_label.clone(),
+            model_name: spec.model_name.clone(),
+            table: spec.model.table.clone(),
+            object_id: id,
+            tenant_id: tenant_id.clone(),
+            actor: actor.clone(),
+        })
+    }
     .Ok(())
 }
 
@@ -780,6 +835,18 @@ pub fn registry_delete_row(
         .Some(row) => registry_row_repr(spec, row),
         .None => return .Ok(false),
     }
+    let del_ev = SignalEvent {
+        action: .Delete,
+        app_label: spec.app_label.clone(),
+        model_name: spec.model_name.clone(),
+        table: spec.model.table.clone(),
+        object_id: id,
+        tenant_id: tenant_id.clone(),
+        actor: actor.clone(),
+    }
+    if !spec.signals.pre_delete.is_empty() {
+        run_pre_delete_hooks(spec.signals, del_ev.clone())?
+    }
     let q = transfusion_orm.Query.from(spec.model.clone()).where_eq("id", .Int(id))
     if spec.tenant_scoped && spec.model.has_field("tenant_id") {
         q = q.for_tenant(tenant_id)
@@ -794,6 +861,9 @@ pub fn registry_delete_row(
     }
     if ch > 0i64 {
         record_admin_log(mut db, actor, spec.app_label, spec.model_name, "${id}", repr, "delete", "Deleted ${spec.verbose_name}.")
+        if !spec.signals.post_delete.is_empty() {
+            run_post_delete_hooks(spec.signals, del_ev)
+        }
         .Ok(true)
     } else {
         .Ok(false)

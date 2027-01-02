@@ -1,0 +1,106 @@
+/// Django-style per-model lifecycle signals (`pre_save`, `post_save`, `pre_delete`, `post_delete`).
+/// Hooks run synchronously around `registry_create_row`, `registry_update_row`, and `registry_delete_row`.
+namespace transfusion
+
+@derive(Eq, Show)
+pub enum SignalAction {
+    Create
+    Update
+    Delete
+}
+
+pub struct SignalEvent {
+    pub action: SignalAction
+    pub app_label: str
+    pub model_name: str
+    pub table: str
+    pub object_id: i64
+    pub tenant_id: str
+    pub actor: str
+}
+
+pub struct SignalContext {
+    pub event: SignalEvent
+    pub assignments: Vec<transfusion_orm.Assignment>
+}
+
+pub struct ModelSignalHooks {
+    pub pre_save: Vec<fn(mut SignalContext) -> Result<(), str>> = []
+    pub post_save: Vec<fn(SignalEvent) -> ()> = []
+    pub pre_delete: Vec<fn(SignalEvent) -> Result<(), str>> = []
+    pub post_delete: Vec<fn(SignalEvent) -> ()> = []
+}
+
+pub fn ModelSignalHooks.new() -> ModelSignalHooks {
+    ModelSignalHooks { pre_save: [], post_save: [], pre_delete: [], post_delete: [] }
+}
+
+pub fn ModelSignalHooks.on_pre_save(mut s: ModelSignalHooks, hook: fn(mut SignalContext) -> Result<(), str>) {
+    s.pre_save.push(hook)
+}
+
+pub fn ModelSignalHooks.on_post_save(mut s: ModelSignalHooks, hook: fn(SignalEvent) -> ()) {
+    s.post_save.push(hook)
+}
+
+pub fn ModelSignalHooks.on_pre_delete(mut s: ModelSignalHooks, hook: fn(SignalEvent) -> Result<(), str>) {
+    s.pre_delete.push(hook)
+}
+
+pub fn ModelSignalHooks.on_post_delete(mut s: ModelSignalHooks, hook: fn(SignalEvent) -> ()) {
+    s.post_delete.push(hook)
+}
+
+pub fn SignalContext.set_text(mut ctx: SignalContext, col: str, val: str) {
+    for i: u64 in 0..ctx.assignments.len() {
+        if ctx.assignments[i].col == col {
+            ctx.assignments[i].val = .Text(val.clone())
+            return
+        }
+    }
+    ctx.assignments.push(transfusion_orm.Assignment { col: col.clone(), val: .Text(val.clone()) })
+}
+
+pub fn SignalContext.get_text(ctx: SignalContext, col: str) -> Option<str> {
+    for i: u64 in 0..ctx.assignments.len() {
+        if ctx.assignments[i].col == col {
+            if ctx.assignments[i].val is .Text(s) { return .Some(s.clone()) }
+            return .None
+        }
+    }
+    .None
+}
+
+fn run_pre_save_hooks(hooks: ModelSignalHooks, mut ctx: SignalContext) -> Result<(), str> {
+    for i: u64 in 0..hooks.pre_save.len() {
+        let h = hooks.pre_save[i]
+        if h(mut ctx) is .Err(e) {
+            return .Err(e.clone())
+        }
+    }
+    .Ok(())
+}
+
+fn run_post_save_hooks(hooks: ModelSignalHooks, event: SignalEvent) {
+    for i: u64 in 0..hooks.post_save.len() {
+        let h = hooks.post_save[i]
+        h(event)
+    }
+}
+
+fn run_pre_delete_hooks(hooks: ModelSignalHooks, event: SignalEvent) -> Result<(), str> {
+    for i: u64 in 0..hooks.pre_delete.len() {
+        let h = hooks.pre_delete[i]
+        if h(event) is .Err(e) {
+            return .Err(e.clone())
+        }
+    }
+    .Ok(())
+}
+
+fn run_post_delete_hooks(hooks: ModelSignalHooks, event: SignalEvent) {
+    for i: u64 in 0..hooks.post_delete.len() {
+        let h = hooks.post_delete[i]
+        h(event)
+    }
+}

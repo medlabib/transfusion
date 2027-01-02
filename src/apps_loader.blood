@@ -42,6 +42,7 @@ struct DeclarativeField {
     kind: str
     choices: Vec<str> = []
     nullable: bool = false
+    unique: bool = false
     fk_table: str = ""
     fk_display: str = ""
     fk_delete: str = ""
@@ -64,10 +65,13 @@ fn parse_declarative_fields(raw: str) -> Result<Vec<DeclarativeField>, str> {
         let nullable = raw_kind.ends_with("?")
         let kind = if nullable { raw_kind[0u64..raw_kind.len() - 1u64].trim() } else { raw_kind }
         let field = DeclarativeField { name: name.clone(), kind: kind.clone(), nullable: nullable }
-        if kind.starts_with("fk(") && kind.ends_with(")") {
-            let args = kind[3u64..kind.len() - 1u64].clone().split("|")
+        let is_o2o = kind.starts_with("o2o(") && kind.ends_with(")")
+        let is_fk = kind.starts_with("fk(") && kind.ends_with(")")
+        if is_fk || is_o2o {
+            let prefix_len = if is_o2o { 4u64 } else { 3u64 }
+            let args = kind[prefix_len..kind.len() - 1u64].clone().split("|")
             if args.len() < 2u64 || args.len() > 3u64 {
-                return .Err("field '${name}' requires fk(table|display_column[|ON DELETE action])")
+                return .Err("field '${name}' requires ${if is_o2o { "o2o" } else { "fk" }}(table|display_column[|ON DELETE action])")
             }
             let table = args[0].trim()
             let display = args[1].trim()
@@ -80,6 +84,7 @@ fn parse_declarative_fields(raw: str) -> Result<Vec<DeclarativeField>, str> {
                 return .Err("field '${name}' has an invalid ON DELETE action (SET NULL requires a nullable field)")
             }
             field.kind = "fk"
+            field.unique = is_o2o
             field.fk_table = move table
             field.fk_display = move display
             field.fk_delete = move policy
@@ -96,7 +101,7 @@ fn parse_declarative_fields(raw: str) -> Result<Vec<DeclarativeField>, str> {
                 field.choices.push(move value)
             }
             field.kind = "choices"
-        } else if kind != "file" && !is_allowed_field_type(kind) {
+        } else if kind != "file" && kind != "json" && !is_allowed_field_type(kind) {
             return .Err("unsupported field type '${kind}'")
         }
         if !is_valid_ident(name, 1u64, 41u64) || name == "tenant_id" || is_reserved_field(name) || is_reserved_keyword(name) {
@@ -150,12 +155,14 @@ fn build_declarative_orm_model(table: str, fields: [DeclarativeField], tenant_sc
             "int" | "fk" => .Integer,
             "bool" => .Bool,
             "float" => .Real,
+            "json" => .Json,
             _ => .Text,
         }
         let def_sql = if sf.nullable { "" } else {
             match sf.kind {
                 "bool" | "int" => "0",
                 "float" => "0.0",
+                "json" => "'{}'",
                 "fk" | "choices" | "file" => "",
                 _ => "''",
             }
@@ -164,7 +171,7 @@ fn build_declarative_orm_model(table: str, fields: [DeclarativeField], tenant_sc
             name: sf.name.clone(),
             kind: fkind,
             default_sql: def_sql,
-            unique: sf.kind == "slug",
+            unique: sf.unique || sf.kind == "slug",
             nullable: sf.nullable,
             fk_table: sf.fk_table.clone(),
             fk_col: if sf.kind == "fk" { "id" } else { "" },
@@ -263,7 +270,7 @@ fn build_model_spec_from_manifest(app_dir_name: str, manifest: str) -> Result<Mo
             "email" => transfusion_schema.FieldRule.email_field(sf.name, !sf.nullable),
             "url" => transfusion_schema.FieldRule.url_field(sf.name, false),
             "uuid" => transfusion_schema.FieldRule.uuid_field(sf.name, false),
-            "text" => transfusion_schema.FieldRule.str_field(sf.name, false, 0u64, 32768u64),
+            "text" | "json" => transfusion_schema.FieldRule.str_field(sf.name, false, 0u64, 32768u64),
             _ => transfusion_schema.FieldRule.str_field(sf.name, !sf.nullable, 1u64, 240u64),
         }
         rules.push(move rule)
@@ -275,13 +282,13 @@ fn build_model_spec_from_manifest(app_dir_name: str, manifest: str) -> Result<Mo
             "email" => .Email,
             "url" => .Url,
             "uuid" => .Uuid,
-            "text" => .Textarea,
+            "text" | "json" => .Textarea,
             "fk" => .ForeignKey,
             "choices" => .Select,
             "file" => .File,
             _ => .Text,
         }
-        let show_list = sf.kind != "text"
+        let show_list = sf.kind != "text" && sf.kind != "json"
         fspecs.push(AdminFieldSpec {
             name: sf.name.clone(),
             label: lbl,
@@ -291,7 +298,7 @@ fn build_model_spec_from_manifest(app_dir_name: str, manifest: str) -> Result<Mo
             fk_display_col: sf.fk_display.clone(),
             nullable: sf.nullable,
             show_in_list: show_list,
-            unique: sf.kind == "slug",
+            unique: sf.unique || sf.kind == "slug",
         })
         if sf.kind == "str" || sf.kind == "text" || sf.kind == "slug" || sf.kind == "email" {
             auto_search.push(sf.name.clone())

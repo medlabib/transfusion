@@ -227,6 +227,43 @@ pub fn UrlRouter.include_namespaced(mut r: UrlRouter, prefix: str, namespace_nam
     }
 }
 
+fn is_hex_byte(c: u8) -> bool {
+    (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+pub fn is_valid_uuid(s: str) -> bool {
+    if s.len() != 36u64 { return false }
+    let b: [u8] = s
+    for i: u64 in 0..36u64 {
+        if i == 8u64 || i == 13u64 || i == 18u64 || i == 23u64 {
+            if b[i] != '-' { return false }
+        } else if !is_hex_byte(b[i]) {
+            return false
+        }
+    }
+    true
+}
+
+fn is_safe_subpath(value: str) -> bool {
+    if value.is_empty() || value.starts_with("/") || value.contains("\\") || has_ctl_chars(value) {
+        return false
+    }
+    let segs = value.split("/")
+    for i: u64 in 0..segs.len() {
+        let s = segs[i]
+        if s.is_empty() || s == "." || s == ".." { return false }
+    }
+    true
+}
+
+fn path_converter_name(pat_seg: str) -> Option<str> {
+    if pat_seg.starts_with("<path:") && pat_seg.ends_with(">") && pat_seg.len() > 7u64 {
+        let key = pat_seg[6u64..pat_seg.len() - 1u64].clone()
+        if !key.is_empty() { return .Some(key) }
+    }
+    .None
+}
+
 fn match_segment(pat_seg: str, path_seg: str, mut params: Map<str, str>) -> bool {
     if pat_seg.starts_with(":") && pat_seg.len() > 1u64 {
         let key = pat_seg[1u64..pat_seg.len()].clone()
@@ -242,6 +279,8 @@ fn match_segment(pat_seg: str, path_seg: str, mut params: Map<str, str>) -> bool
                 if !is_ascii_digits(path_seg) { return false }
             } else if conv == "slug" {
                 if !transfusion_schema.is_valid_slug(path_seg) { return false }
+            } else if conv == "uuid" {
+                if !is_valid_uuid(path_seg) { return false }
             } else if conv != "str" {
                 return false
             }
@@ -254,30 +293,67 @@ fn match_segment(pat_seg: str, path_seg: str, mut params: Map<str, str>) -> bool
     pat_seg == path_seg
 }
 
+fn match_pattern_segments(pattern: str, p_segs: [str], mut params: Map<str, str>) -> bool {
+    let pat_segs = pattern.split("/")
+    for s: u64 in 0..pat_segs.len() {
+        if path_converter_name(pat_segs[s]) is .Some(key) {
+            if s + 1u64 != pat_segs.len() || s >= p_segs.len() { return false }
+            let buf = std.bytes.Bytes.new()
+            for k: u64 in s..p_segs.len() {
+                if k > s { buf.push_byte('/') }
+                let decoded = match decode_static_path(p_segs[k]) { .Ok(v) => move v, .Err(_) => return false }
+                if !is_reversible_segment(decoded) { return false }
+                buf.push_str(decoded)
+            }
+            let full = buf.to_str() ?? ""
+            if !is_safe_subpath(full) { return false }
+            params.insert(move key, move full)
+            return true
+        }
+        if s >= p_segs.len() { return false }
+        let raw = p_segs[s]
+        let decoded = match decode_static_path(raw) { .Ok(v) => move v, .Err(_) => return false }
+        if (pat_segs[s].starts_with(":") || pat_segs[s].starts_with("<")) && !is_reversible_segment(decoded) { return false }
+        if !match_segment(pat_segs[s], decoded, mut params) {
+            return false
+        }
+    }
+    pat_segs.len() == p_segs.len()
+}
+
 pub fn UrlRouter.match_route(r: UrlRouter, method: str, path: str) -> Option<(UrlPattern, Map<str, str>)> {
     let want_m = std.text.ascii_upper_str(method.trim())
     let p_segs = path.split("/")
     for i: u64 in 0..r.patterns.len() {
         let pt = r.patterns[i]
-        if pt.method != "*" && pt.method != want_m { continue }
-        let pat_segs = pt.pattern.split("/")
-        if pat_segs.len() != p_segs.len() { continue }
+        let method_ok = pt.method == "*" || pt.method == want_m || (want_m == "HEAD" && pt.method == "GET")
+        if !method_ok { continue }
         let params = Map.new<str, str>()
-        let matched = true
-        for s: u64 in 0..pat_segs.len() {
-            let raw = p_segs[s]
-            let decoded = match decode_static_path(raw) { .Ok(v) => move v, .Err(_) => { matched = false; break } }
-            if (pat_segs[s].starts_with(":") || pat_segs[s].starts_with("<")) && !is_reversible_segment(decoded) { matched = false; break }
-            if !match_segment(pat_segs[s], decoded, mut params) {
-                matched = false
-                break
-            }
-        }
-        if matched {
+        if match_pattern_segments(pt.pattern, p_segs.view_of(), mut params) {
             return .Some((clone_pattern(pt), move params))
         }
     }
     .None
+}
+
+/// Returns HTTP methods registered for `path` when another method matched (used for 405 + Allow).
+pub fn UrlRouter.allowed_methods(r: UrlRouter, path: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let p_segs = path.split("/")
+    for i: u64 in 0..r.patterns.len() {
+        let pt = r.patterns[i]
+        let params = Map.new<str, str>()
+        if match_pattern_segments(pt.pattern, p_segs.view_of(), mut params) {
+            let m = pt.method
+            if m != "*" && !vec_contains_str(out.view_of(), m) {
+                out.push(m.clone())
+                if m == "GET" && !vec_contains_str(out.view_of(), "HEAD") {
+                    out.push("HEAD")
+                }
+            }
+        }
+    }
+    move out
 }
 
 fn find_param_pair(params: [(str, str)], key: str) -> Option<str> {
@@ -302,7 +378,15 @@ pub fn UrlRouter.reverse(r: UrlRouter, name: str, params: [(str, str)]) -> Optio
         for s: u64 in 0..segs.len() {
             if s > 0u64 { out.push_byte('/') }
             let seg = segs[s]
-            if seg.starts_with(":") && seg.len() > 1u64 {
+            if path_converter_name(seg) is .Some(pk) {
+                let .Some(v) = find_param_pair(params, pk) else { return .None }
+                if !is_safe_subpath(v) { return .None }
+                let parts = v.split("/")
+                for k: u64 in 0..parts.len() {
+                    if k > 0u64 { out.push_byte('/') }
+                    out.push_str(percent_encode_component(parts[k]))
+                }
+            } else if seg.starts_with(":") && seg.len() > 1u64 {
                 let k = seg[1u64..seg.len()].clone()
                 let .Some(v) = find_param_pair(params, k) else { return .None }
                 if !is_reversible_segment(v) { return .None }

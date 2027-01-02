@@ -1,0 +1,96 @@
+/// Built-in Django-style global HTTP middleware helpers for `MiddlewareStack`.
+namespace transfusion
+
+/// Returns true when a middleware header name is safe to splice onto an HTTP response.
+pub fn is_safe_middleware_header(name: str) -> bool {
+    let low = std.text.ascii_lower_str(name.trim())
+    if low.is_empty() || has_ctl_chars(name) { return false }
+    match low {
+        "content-length" | "transfer-encoding" | "connection" | "keep-alive"
+        | "host" | "content-type" | "upgrade" | "te" | "trailer" => false,
+        _ => true,
+    }
+}
+
+fn path_has_dotfile_segment(path: str) -> bool {
+    if path.starts_with("/.well-known/") || path == "/.well-known" { return false }
+    let segs = path.split("/")
+    for i: u64 in 0..segs.len() {
+        let s = segs[i]
+        if s.starts_with(".") && s != "." && s != ".." {
+            return true
+        }
+    }
+    false
+}
+
+/// Security middleware: blocks dotfile paths (e.g. `/.env`, `/.git/config`) with 404.
+/// Explicitly preserves `/.well-known/*` discovery endpoints.
+pub fn block_dotfiles_middleware(mut ctx: MiddlewareCtx) -> Option<RouteResponse> {
+    if path_has_dotfile_segment(ctx.req.path) {
+        return .Some(RouteResponse.text(404u16, "not found"))
+    }
+    .None
+}
+
+/// After-middleware: attaches `X-Content-Type-Options: nosniff` when absent.
+pub fn nosniff_after_middleware(_req: RouteRequest, mut resp: RouteResponse) {
+    for i: u64 in 0..resp.headers.len() {
+        if std.text.ascii_lower_str(resp.headers[i].0) == "x-content-type-options" { return }
+    }
+    resp.headers.push(("X-Content-Type-Options", "nosniff"))
+}
+
+/// After-middleware: sets `Vary: Cookie, Origin` on authenticated/API responses when absent.
+pub fn vary_cookie_origin_after_middleware(req: RouteRequest, mut resp: RouteResponse) {
+    if req.path.starts_with("/static/") { return }
+    for i: u64 in 0..resp.headers.len() {
+        if std.text.ascii_lower_str(resp.headers[i].0) == "vary" { return }
+    }
+    resp.headers.push(("Vary", "Cookie, Origin"))
+}
+
+/// Checks whether a request Host header matches Django-style ALLOWED_HOSTS patterns
+/// (exact host ignoring port, or leading `.example.com` subdomain wildcard).
+pub fn host_allowed(raw_host: str, allowed_hosts: [str]) -> bool {
+    if allowed_hosts.is_empty() { return true }
+    let h = std.text.ascii_lower_str(raw_host.trim())
+    if h.is_empty() || has_ctl_chars(h) || h.contains("/") || h.contains("@") || h.contains("\\") {
+        return false
+    }
+    let host_only = if h.starts_with("[") {
+        h
+    } else if (try h.find(":")) is .Ok(colon) {
+        h[0u64..colon].clone()
+    } else {
+        h
+    }
+    for i: u64 in 0..allowed_hosts.len() {
+        let pat = std.text.ascii_lower_str(allowed_hosts[i].trim())
+        if pat == "*" || pat == host_only { return true }
+        if pat.starts_with(".") && host_only.ends_with(pat) { return true }
+    }
+    false
+}
+
+/// Django `CommonMiddleware` APPEND_SLASH helper: returns the slash-terminated path
+/// when `path` does not match a route as-is, does not end in `/`, and `path + "/"` matches.
+pub fn append_slash_redirect(r: UrlRouter, method: str, path: str) -> Option<str> {
+    if path.is_empty() || path == "/" || path.ends_with("/") { return .None }
+    if path.starts_with("/api/") || path.starts_with("/static/") || path.starts_with("/media/") { return .None }
+    if r.match_route(method, path) is .Some(_) { return .None }
+    let with_slash = "${path}/"
+    if r.match_route(method, with_slash) is .Some(_) {
+        return .Some(with_slash)
+    }
+    .None
+}
+
+/// Default Django-style middleware stack: blocks dotfiles and sets Vary + nosniff.
+pub fn default_django_middleware() -> MiddlewareStack {
+    let mw = MiddlewareStack.new()
+    mw.use_before(block_dotfiles_middleware)
+    mw.use_after(nosniff_after_middleware)
+    mw.use_after(vary_cookie_origin_after_middleware)
+    move mw
+}
