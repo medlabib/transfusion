@@ -568,6 +568,24 @@ pub fn WsConnState.default() -> WsConnState {
     WsConnState.new(WsConfig {})
 }
 
+/// Returns an owned copy of `state` for updating linear reactor slots without escaping borrows.
+pub fn WsConnState.clone_state(state: WsConnState) -> WsConnState {
+    WsConnState {
+        config: WsConfig {
+            max_frame_bytes: state.config.max_frame_bytes,
+            max_message_bytes: state.config.max_message_bytes,
+            max_outbound_bytes: state.config.max_outbound_bytes,
+            require_masked: state.config.require_masked,
+        },
+        frag_opcode: state.frag_opcode,
+        frag_buf: state.frag_buf.clone(),
+        outbound: state.outbound.clone(),
+        close_sent: state.close_sent,
+        close_received: state.close_received,
+        closed: state.closed,
+    }
+}
+
 pub fn WsConnState.is_closed(state: WsConnState) -> bool {
     state.closed
 }

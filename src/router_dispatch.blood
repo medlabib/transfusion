@@ -1927,5 +1927,7 @@ pub fn register_core_routes(mut r: UrlRouter) {
     core.add("admin_home", "GET", "/admin", .Builtin { tag: "admin_home" }, "Admin dashboard", "admin")
     core.add("admin_model_list", "GET", "/admin/<slug:app>/<slug:model>", .Builtin { tag: "admin_model_list" }, "Admin changelist", "admin")
     core.add("admin_model_change", "GET", "/admin/<slug:app>/<slug:model>/<int:id>", .Builtin { tag: "admin_model_change" }, "Admin object detail", "admin")
+    core.add("events_sse", "GET", "/api/v1/events", .Builtin { tag: "events_sse" }, "Server-Sent Events stream", "auth")
+    core.add("ws", "GET", "/ws", .Builtin { tag: "ws" }, "RFC 6455 WebSocket endpoint", "auth")
     r.include_namespaced("/", "core", core)
 }

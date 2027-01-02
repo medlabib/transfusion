@@ -315,7 +315,7 @@ fn run_mcp_stdio(mut db: bsqlite.Database, cfg: TransfusionConfig, approval_acto
 }
 
 fn usage() -> str {
-    "transfusion ${VERSION} - agent-first batteries-included backend in Blood\n\nCommands:\n  serve [--host H] [--port P] [--db PATH] [--apps-dir D] [--static-dir D] [--templates-dir D] [--media-dir D] [--dev] [--tls-cert CERT --tls-key KEY]\n  dev [--host H] [--port P] [--db PATH] [--watch PATH] [--check-once]\n  redis-serve [--host H] [--port P] [--aof PATH]\n  probe [--db-url URL] [--redis-url URL]\n  startproject <dir>\n  startapp <name> [--fields f1:type,f2:type] [--out DIR]\n  apps list [--dir DIR]\n  makemigrations <app> [--fields f1:type,f2:type] [--name LABEL] [--out DIR]\n  squashmigrations <app> <max_version> [--apps-dir D]\n  showmigrations [--db PATH] [--apps-dir D]\n  collectstatic [--static-dir D] [--out D]\n  new <dir>\n  scaffold model <name> [--fields f1:type,f2:type] [--out DIR] [--stdout]\n  config check\n  diffsettings\n  migrate [--db PATH] [--apps-dir D]\n  migrate <app> <target|zero> [--db PATH] [--apps-dir D]\n  check [--deploy] [--db PATH]\n  dumpdata [--apps|--auth] [--db PATH]\n  loaddata [--apps|--auth] [--db PATH] [--file PATH]\n  fixtures load [--db PATH] [--file PATH]\n  createsuperuser --username U [--password P] [--role admin|user|agent] [--db PATH]\n  changepassword --username U [--password P] [--db PATH]\n  clearsessions [--db PATH]\n  sendtestemail --to ADDR [--from ADDR]\n  jobs list|run [--db PATH]\n  webhooks dispatch [--db PATH]\n  routes | showurls\n  schema graphql|openapi|json|agent|asyncapi|proto\n  sdk ts\n  mcp --stdio [--db PATH]\n  mcp approve <approval-id> --action <delete_item|delete_project> --target-id <id> [--db PATH]\n  manage <command> [args...]\n  doctor\n"
+    "transfusion ${VERSION} - agent-first batteries-included backend in Blood\n\nCommands:\n  serve [--host H] [--port P] [--db PATH] [--apps-dir D] [--static-dir D] [--templates-dir D] [--media-dir D] [--dev] [--tls-cert CERT --tls-key KEY]\n  dev [--host H] [--port P] [--db PATH] [--watch PATH] [--check-once]\n  redis-serve [--host H] [--port P] [--aof PATH]\n  probe [--db-url URL] [--redis-url URL]\n  startproject <dir>\n  startapp <name> [--fields f1:type,f2:type] [--out DIR]\n  apps list [--dir DIR]\n  makemigrations <app> [--fields f1:type,f2:type] [--name LABEL] [--out DIR]\n  squashmigrations <app> <max_version> [--apps-dir D]\n  showmigrations [--db PATH] [--apps-dir D]\n  collectstatic [--static-dir D] [--out D]\n  new <dir>\n  scaffold model <name> [--fields f1:type,f2:type] [--out DIR] [--stdout]\n  config check\n  diffsettings\n  migrate [--db PATH] [--apps-dir D]\n  migrate <app> <target|zero> [--db PATH] [--apps-dir D]\n  check [--deploy] [--db PATH]\n  dumpdata [--apps|--auth] [--db PATH]\n  loaddata [--apps|--auth] [--db PATH] [--file PATH]\n  fixtures load [--db PATH] [--file PATH]\n  createsuperuser --username U [--password P] [--role admin|user|agent] [--db PATH]\n  changepassword --username U [--password P] [--db PATH]\n  clearsessions [--db PATH]\n  sendtestemail --to ADDR [--from ADDR]\n  jobs list|run [--db PATH]\n  webhooks dispatch [--db PATH]\n  routes | showurls\n  schema graphql|openapi|json|agent|asyncapi|proto|postgres\n  sdk ts\n  mcp --stdio [--db PATH]\n  mcp approve <approval-id> --action <delete_item|delete_project> --target-id <id> [--db PATH]\n  manage <command> [args...]\n  doctor\n"
 }
 
 fn fail_exit(msg: str) needs { std.sys.Stdio, std.sys.Process } {
@@ -451,7 +451,7 @@ pub fn run_cli_with_views(
         // Offline generators need no DB, secrets, or local transfusion.toml.
         if cmd == "schema" {
             if args.len() != 2u64 {
-                fail_exit("use: transfusion schema graphql|openapi|json|agent|asyncapi|proto")
+                fail_exit("use: transfusion schema graphql|openapi|json|agent|asyncapi|proto|postgres")
                 return
             }
             let output = match args[1] {
@@ -461,8 +461,9 @@ pub fn run_cli_with_views(
                 "agent" => agent_manifest_json(),
                 "asyncapi" => asyncapi_json(),
                 "proto" => proto_schema(),
+                "postgres" => postgres_core_schema_sql(),
                 _ => {
-                    fail_exit("unknown schema format (use graphql, openapi, json, agent, asyncapi or proto)")
+                    fail_exit("unknown schema format (use graphql, openapi, json, agent, asyncapi, proto or postgres)")
                     return
                 },
             }

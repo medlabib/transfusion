@@ -61,6 +61,8 @@ linear struct ConnSlot {
     close_after_tx: bool
     has_tx: bool
     writing_err: bool
+    mode: ConnMode = .Http
+    last_heartbeat_ns: u64 = 0u64
 }
 
 linear enum TlsState {
@@ -85,6 +87,8 @@ linear struct TlsConnSlot {
     reading_req: bool
     close_after_tx: bool
     has_tx: bool
+    mode: ConnMode = .Http
+    last_heartbeat_ns: u64 = 0u64
 }
 
 fn peer_key_of(fd: std.os.Fd) -> str needs { std.os.Libc } {
@@ -103,13 +107,13 @@ fn is_eintr(err: std.sys.IoError) -> bool {
 
 fn close_slot(move s: ConnSlot, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
     let _ = try std.sys.Poll.deregister_fd(mut poller, s.fd.borrow())
-    let ConnSlot { id: _, fd, peer_key: _, rx: _, tx: _, sent: _, scan_from: _, progress: _, deadline_ns: _, reading_req: _, close_after_tx: _, has_tx: _, writing_err: _ } = s
+    let ConnSlot { id: _, fd, peer_key: _, rx: _, tx: _, sent: _, scan_from: _, progress: _, deadline_ns: _, reading_req: _, close_after_tx: _, has_tx: _, writing_err: _, mode: _, last_heartbeat_ns: _ } = s
     std.sys.Net.close_quiet(move fd)
 }
 
 fn close_tls_slot(move s: TlsConnSlot, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
     let _ = try std.sys.Poll.deregister_fd(mut poller, s.fd.borrow())
-    let TlsConnSlot { id: _, fd, peer_key: _, rx_enc: _, tx_enc: _, sent: _, plain: _, tx_plain: _, scan_from: _, progress: _, state, deadline_ns: _, reading_req: _, close_after_tx: _, has_tx: _ } = s
+    let TlsConnSlot { id: _, fd, peer_key: _, rx_enc: _, tx_enc: _, sent: _, plain: _, tx_plain: _, scan_from: _, progress: _, state, deadline_ns: _, reading_req: _, close_after_tx: _, has_tx: _, mode: _, last_heartbeat_ns: _ } = s
     match state {
         .Handshaking { hs } => { let _ = hs.abort() },
         .Open { sess } => sess.abort(),
@@ -162,9 +166,94 @@ fn step_slot_tx(mut s: ConnSlot, now_ns: u64) -> bool needs { std.sys.Net } {
         return false
     }
     if s.close_after_tx { return false }
-    // Enter idle keep-alive window only after all response bytes are sent.
-    s.reading_req = false
-    s.deadline_ns = now_ns + IDLE_TIMEOUT_NS
+    match s.mode {
+        .Http => {
+            // Enter idle keep-alive window only after all response bytes are sent.
+            s.reading_req = false
+            s.deadline_ns = now_ns + IDLE_TIMEOUT_NS
+        },
+        .Sse { .. } | .Ws { .. } => {
+            s.reading_req = true
+            s.deadline_ns = now_ns + REALTIME_IDLE_TIMEOUT_NS
+        },
+    }
+    true
+}
+
+fn queue_slot_realtime_bytes(mut s: ConnSlot, bytes: [u8], close_after: bool, now_ns: u64) -> bool needs { std.sys.Net } {
+    if bytes.len() > REALTIME_MAX_TX_BYTES || s.tx.len() > REALTIME_MAX_TX_BYTES - bytes.len() {
+        return false
+    }
+    if !bytes.is_empty() {
+        s.tx.push_bytes(bytes)
+        s.has_tx = true
+    }
+    if close_after {
+        s.close_after_tx = true
+    }
+    s.deadline_ns = now_ns + REALTIME_IDLE_TIMEOUT_NS
+    if s.has_tx { return step_slot_tx(mut s, now_ns) }
+    !s.close_after_tx
+}
+
+fn step_slot_sse_tick(mut s: ConnSlot, mut app: TransfusionApp, now_ns: u64) -> bool needs { std.sys.Net, std.sys.Fs } {
+    let chunk = std.bytes.Bytes.new()
+    let has_sse = false
+    let tenant_owned = ""
+    let le: i64 = 0i64
+    let lp: u64 = 0u64
+    match s.mode {
+        .Sse { tenant_id, last_event_id, last_poll_ns } => {
+            has_sse = true
+            tenant_owned = tenant_id.clone()
+            le = last_event_id
+            lp = last_poll_ns
+        },
+        _ => return true,
+    }
+    if has_sse {
+        if now_ns >= lp && now_ns - lp >= SSE_POLL_INTERVAL_NS {
+            let (next_id, ev_bytes) = format_sse_outbox_updates(mut app.db, tenant_owned, le)
+            if !ev_bytes.is_empty() {
+                chunk.push_bytes(ev_bytes.view_of())
+            }
+            le = next_id
+            lp = now_ns
+        }
+        if now_ns >= s.last_heartbeat_ns && now_ns - s.last_heartbeat_ns >= SSE_HEARTBEAT_NS {
+            chunk.push_str(": ping\n\n")
+            s.last_heartbeat_ns = now_ns
+        }
+        s.mode = .Sse { tenant_id: move tenant_owned, last_event_id: le, last_poll_ns: lp }
+    }
+    if chunk.is_empty() { return true }
+    queue_slot_realtime_bytes(mut s, chunk.view_of(), false, now_ns)
+}
+
+fn begin_slot_realtime_drain(mut s: ConnSlot, now_ns: u64) -> bool needs { std.sys.Net } {
+    if s.close_after_tx { return true }
+    let kind: u8 = 0u8
+    let ws_owned = WsConnState.default()
+    match s.mode {
+        .Sse { .. } => { kind = 1u8 },
+        .Ws { state } => {
+            kind = 2u8
+            ws_owned = WsConnState.clone_state(state)
+        },
+        .Http => { kind = 0u8 },
+    }
+    if kind == 1u8 {
+        let ev = format_sse_shutdown_event()
+        let bytes: [u8] = ev
+        return queue_slot_realtime_bytes(mut s, bytes, true, now_ns)
+    }
+    if kind == 2u8 {
+        let _ = ws_owned.send_close(.Some(WS_CLOSE_GOING_AWAY), "server shutting down")
+        let out = ws_owned.take_outbound()
+        s.mode = .Ws { state: ws_owned }
+        return queue_slot_realtime_bytes(mut s, out.view_of(), true, now_ns)
+    }
+    s.close_after_tx = true
     true
 }
 
@@ -179,6 +268,59 @@ fn queue_err(mut s: ConnSlot, status: u16, code: str, msg: str, hint: str, date:
 }
 
 fn process_slot_rx(mut s: ConnSlot, mut app: TransfusionApp, max_body: u64, limits: http.ConnLimits, date: [u8], now_ns: u64) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, RouteViews } {
+    let mode_kind: u8 = 0u8
+    let ws = WsConnState.default()
+    match s.mode {
+        .Sse { .. } => { mode_kind = 1u8 },
+        .Ws { state } => {
+            mode_kind = 2u8
+            ws = WsConnState.clone_state(state)
+        },
+        .Http => {},
+    }
+    if mode_kind == 1u8 {
+        let discard = std.bytes.Bytes.new()
+        match (try std.sys.Net.recv_upto(s.fd, mut discard, 4096u64)) {
+            .Ok(0u64) => return false,
+            .Ok(_) => return true,
+            .Err(e) => return is_would_block(e),
+        }
+    }
+    if mode_kind == 2u8 {
+        loop {
+            if s.rx.len() > REALTIME_MAX_RX_BYTES {
+                let _ = ws.send_close(.Some(WS_CLOSE_TOO_BIG), "receive buffer exceeded")
+                let out = ws.take_outbound()
+                s.mode = .Ws { state: ws }
+                return queue_slot_realtime_bytes(mut s, out.view_of(), true, now_ns)
+            }
+            match (try std.sys.Net.recv_upto(s.fd, mut s.rx, 16384u64)) {
+                .Ok(0u64) => {
+                    s.mode = .Ws { state: ws }
+                    return false
+                },
+                .Ok(_) => {
+                    let (keep_open, out) = step_ws_inbound(mut ws, mut s.rx, now_ns, mut s.deadline_ns)
+                    if !out.is_empty() || !keep_open {
+                        s.mode = .Ws { state: ws }
+                        return queue_slot_realtime_bytes(mut s, out.view_of(), !keep_open, now_ns)
+                    }
+                },
+                .Err(e) => {
+                    if is_would_block(e) {
+                        let (keep_open, out) = step_ws_inbound(mut ws, mut s.rx, now_ns, mut s.deadline_ns)
+                        s.mode = .Ws { state: ws }
+                        if !out.is_empty() || !keep_open {
+                            return queue_slot_realtime_bytes(mut s, out.view_of(), !keep_open, now_ns)
+                        }
+                        return true
+                    }
+                    s.mode = .Ws { state: ws }
+                    return false
+                },
+            }
+        }
+    }
     loop {
         if s.has_tx { return true }
         if !s.reading_req && !s.rx.is_empty() {
@@ -226,6 +368,61 @@ fn process_slot_rx(mut s: ConnSlot, mut app: TransfusionApp, max_body: u64, limi
             return step_slot_tx(mut s, now_ns)
         }
         s.progress.accepted = true
+        let (req_path, _) = target_path_query(s.rx.view_of(), head)
+        if req_path == REALTIME_WS_PATH {
+            let (ok, resp) = realtime_ws_handshake(mut app, head, s.rx.view_of(), head_end, date)
+            consume_request(mut s.rx, head_end)
+            s.progress = RequestProgress {}
+            s.scan_from = 0u64
+            s.tx.push_bytes(resp.view_of())
+            s.has_tx = true
+            s.close_after_tx = !ok
+            s.writing_err = !ok
+            if ok {
+                s.mode = .Ws { state: WsConnState.default() }
+                s.last_heartbeat_ns = now_ns
+                s.deadline_ns = now_ns + REALTIME_IDLE_TIMEOUT_NS
+            } else {
+                s.deadline_ns = now_ns + CONN_TIMEOUT_NS
+            }
+            if !step_slot_tx(mut s, now_ns) { return false }
+            if !ok || s.has_tx { return true }
+            if !s.rx.is_empty() {
+                let is_ws = false
+                let ws_after = WsConnState.default()
+                if s.mode is .Ws { state } {
+                    is_ws = true
+                    ws_after = WsConnState.clone_state(state)
+                }
+                if is_ws {
+                    let (keep_open, out) = step_ws_inbound(mut ws_after, mut s.rx, now_ns, mut s.deadline_ns)
+                    s.mode = .Ws { state: ws_after }
+                    if !out.is_empty() || !keep_open {
+                        return queue_slot_realtime_bytes(mut s, out.view_of(), !keep_open, now_ns)
+                    }
+                }
+            }
+            return true
+        }
+        if req_path == REALTIME_SSE_PATH && (head.method is .Get) {
+            let (ok, tenant_id, last_id, resp) = realtime_sse_handshake(mut app, head, s.rx.view_of(), date)
+            consume_request(mut s.rx, head_end)
+            s.progress = RequestProgress {}
+            s.scan_from = 0u64
+            s.tx.push_bytes(resp.view_of())
+            s.has_tx = true
+            s.close_after_tx = !ok
+            s.writing_err = !ok
+            if ok {
+                s.mode = .Sse { tenant_id: move tenant_id, last_event_id: last_id, last_poll_ns: now_ns }
+                s.last_heartbeat_ns = now_ns
+                s.deadline_ns = now_ns + REALTIME_IDLE_TIMEOUT_NS
+            } else {
+                s.deadline_ns = now_ns + CONN_TIMEOUT_NS
+            }
+            if !step_slot_tx(mut s, now_ns) { return false }
+            return true
+        }
         if head.chunked {
             match read_chunks(mut s.progress, mut s.rx, head_end, max_body) {
                 .Err(status) => {
@@ -560,6 +757,7 @@ pub fn serve_transfusion(listener: std.os.Fd, mut app: TransfusionApp, max_body:
                     continue
                 }
                 let alive = true
+                let need_mod = ev_hit
                 if ev_hit {
                     if s.has_tx {
                         alive = step_slot_tx(mut s, now_ns)
@@ -567,18 +765,24 @@ pub fn serve_transfusion(listener: std.os.Fd, mut app: TransfusionApp, max_body:
                     if alive && !s.has_tx {
                         alive = process_slot_rx(mut s, mut app, safe_max_body, limits, date, now_ns)
                     }
-                    if alive {
-                        let interest = if s.has_tx { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
-                        let _ = try std.sys.Poll.modify_fd(mut poller, s.fd.borrow(), std.sys.Token { raw: s.id }, interest)
-                    }
+                }
+                if alive && !draining && (s.mode is .Sse { .. }) && !s.has_tx {
+                    let prev_tx = s.has_tx
+                    alive = step_slot_sse_tick(mut s, mut app, now_ns)
+                    if s.has_tx != prev_tx { need_mod = true }
                 }
                 if alive && draining {
-                    // Close idle keep-alive sockets immediately; force active ones to close after TX.
+                    // Close idle keep-alive sockets immediately; send shutdown/close frames to SSE/WS.
                     if !s.has_tx && !s.reading_req {
                         alive = false
-                    } else {
-                        s.close_after_tx = true
+                    } else if !s.close_after_tx {
+                        alive = begin_slot_realtime_drain(mut s, now_ns)
+                        need_mod = true
                     }
+                }
+                if alive && need_mod {
+                    let interest = if s.has_tx { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
+                    let _ = try std.sys.Poll.modify_fd(mut poller, s.fd.borrow(), std.sys.Token { raw: s.id }, interest)
                 }
                 if alive {
                     kept.push_linear(move s)
@@ -627,9 +831,132 @@ fn step_tls_tx(mut s: TlsConnSlot, now_ns: u64) -> bool needs { std.sys.Net } {
         let _ = try std.sys.Net.shutdown_write(s.fd)
         return false
     }
-    s.reading_req = false
-    s.deadline_ns = now_ns + IDLE_TIMEOUT_NS
+    match s.mode {
+        .Http => {
+            s.reading_req = false
+            s.deadline_ns = now_ns + IDLE_TIMEOUT_NS
+        },
+        .Sse { .. } | .Ws { .. } => {
+            s.reading_req = true
+            s.deadline_ns = now_ns + REALTIME_IDLE_TIMEOUT_NS
+        },
+    }
     true
+}
+
+fn tls_seal_realtime_state(move st: TlsState, bytes: [u8], close_after: bool, mut tx_enc: std.bytes.Bytes) -> (TlsState, bool) {
+    match st {
+        .Open { sess } => {
+            if close_after {
+                let _ = finish_tls_resp_and_close(move sess, bytes, mut tx_enc)
+                (TlsState.Closing, true)
+            } else if tls_queue_plain(mut sess, bytes, mut tx_enc) {
+                (TlsState.Open { sess: move sess }, true)
+            } else {
+                sess.abort()
+                (TlsState.Closing, false)
+            }
+        },
+        .Handshaking { hs } => {
+            let _ = hs.abort()
+            (TlsState.Closing, false)
+        },
+        .Closing => (TlsState.Closing, false),
+    }
+}
+
+fn queue_tls_realtime_bytes(move s: TlsConnSlot, bytes: [u8], close_after: bool, now_ns: u64) -> (bool, TlsConnSlot) needs { std.sys.Net } {
+    let TlsConnSlot { id, fd, peer_key, rx_enc, tx_enc, sent, plain, tx_plain, scan_from, progress, state, deadline_ns, reading_req, close_after_tx, has_tx, mode, last_heartbeat_ns } = s
+    if bytes.len() > REALTIME_MAX_TX_BYTES || tx_enc.len() > REALTIME_MAX_TX_BYTES {
+        let out_s = TlsConnSlot {
+            id: id, fd: move fd, peer_key: move peer_key, rx_enc: move rx_enc, tx_enc: move tx_enc, sent: sent,
+            plain: move plain, tx_plain: move tx_plain, scan_from: scan_from, progress: move progress, state: move state,
+            deadline_ns: deadline_ns, reading_req: reading_req, close_after_tx: close_after_tx, has_tx: has_tx, mode: move mode, last_heartbeat_ns: last_heartbeat_ns,
+        }
+        return (false, move out_s)
+    }
+    let next_state = move state
+    let ok = true
+    if !bytes.is_empty() || close_after {
+        let (st2, sealed_ok) = tls_seal_realtime_state(move next_state, bytes, close_after, mut tx_enc)
+        next_state = move st2
+        ok = sealed_ok
+        if !tx_enc.is_empty() { has_tx = true }
+    }
+    if close_after { close_after_tx = true }
+    deadline_ns = now_ns + REALTIME_IDLE_TIMEOUT_NS
+    let out_s = TlsConnSlot {
+        id: id, fd: move fd, peer_key: move peer_key, rx_enc: move rx_enc, tx_enc: move tx_enc, sent: sent,
+        plain: move plain, tx_plain: move tx_plain, scan_from: scan_from, progress: move progress, state: move next_state,
+        deadline_ns: deadline_ns, reading_req: reading_req, close_after_tx: close_after_tx, has_tx: has_tx, mode: move mode, last_heartbeat_ns: last_heartbeat_ns,
+    }
+    if !ok && !out_s.has_tx { return (false, move out_s) }
+    if out_s.has_tx {
+        let alive = step_tls_tx(mut out_s, now_ns)
+        return (alive, move out_s)
+    }
+    (!out_s.close_after_tx, move out_s)
+}
+
+fn step_tls_sse_tick(move s: TlsConnSlot, mut app: TransfusionApp, now_ns: u64) -> (bool, TlsConnSlot) needs { std.sys.Net, std.sys.Fs } {
+    let chunk = std.bytes.Bytes.new()
+    let has_sse = false
+    let tenant_owned = ""
+    let le: i64 = 0i64
+    let lp: u64 = 0u64
+    match s.mode {
+        .Sse { tenant_id, last_event_id, last_poll_ns } => {
+            has_sse = true
+            tenant_owned = tenant_id.clone()
+            le = last_event_id
+            lp = last_poll_ns
+        },
+        _ => return (true, move s),
+    }
+    if has_sse {
+        if now_ns >= lp && now_ns - lp >= SSE_POLL_INTERVAL_NS {
+            let (next_id, ev_bytes) = format_sse_outbox_updates(mut app.db, tenant_owned, le)
+            if !ev_bytes.is_empty() {
+                chunk.push_bytes(ev_bytes.view_of())
+            }
+            le = next_id
+            lp = now_ns
+        }
+        if now_ns >= s.last_heartbeat_ns && now_ns - s.last_heartbeat_ns >= SSE_HEARTBEAT_NS {
+            chunk.push_str(": ping\n\n")
+            s.last_heartbeat_ns = now_ns
+        }
+        s.mode = .Sse { tenant_id: move tenant_owned, last_event_id: le, last_poll_ns: lp }
+    }
+    if chunk.is_empty() { return (true, move s) }
+    queue_tls_realtime_bytes(move s, chunk.view_of(), false, now_ns)
+}
+
+fn begin_tls_realtime_drain(move s: TlsConnSlot, now_ns: u64) -> (bool, TlsConnSlot) needs { std.sys.Net } {
+    if s.close_after_tx { return (true, move s) }
+    let kind: u8 = 0u8
+    let ws_owned = WsConnState.default()
+    match s.mode {
+        .Sse { .. } => { kind = 1u8 },
+        .Ws { state } => {
+            kind = 2u8
+            ws_owned = WsConnState.clone_state(state)
+        },
+        .Http => { kind = 0u8 },
+    }
+    if kind == 1u8 {
+        let ev = format_sse_shutdown_event()
+        let bytes: [u8] = ev
+        return queue_tls_realtime_bytes(move s, bytes, true, now_ns)
+    }
+    if kind == 2u8 {
+        let _ = ws_owned.send_close(.Some(WS_CLOSE_GOING_AWAY), "server shutting down")
+        let out = ws_owned.take_outbound()
+        s.mode = .Ws { state: ws_owned }
+        return queue_tls_realtime_bytes(move s, out.view_of(), true, now_ns)
+    }
+    s.close_after_tx = true
+    (true, move s)
 }
 
 fn finish_tls_resp_and_close(
@@ -652,7 +979,7 @@ fn queue_tls_err(
     now_ns: u64,
     mut poller: std.sys.Poller,
 ) -> Option<TlsConnSlot> needs { std.sys.Net, std.sys.Poll } {
-    let TlsConnSlot { id, fd, peer_key, rx_enc, tx_enc, sent: _, plain, tx_plain, scan_from, progress, state, deadline_ns: _, reading_req, close_after_tx: _, has_tx: _ } = s
+    let TlsConnSlot { id, fd, peer_key, rx_enc, tx_enc, sent: _, plain, tx_plain, scan_from, progress, state, deadline_ns: _, reading_req, close_after_tx: _, has_tx: _, mode: _, last_heartbeat_ns: _ } = s
     tx_plain.clear()
     write_json_response(mut tx_plain, status, error_envelope(code, msg, hint, false, "req_err"), "req_err", false, date, true)
     match state {
@@ -712,7 +1039,7 @@ fn process_tls_slot(
     now_ns: u64,
     mut poller: std.sys.Poller,
 ) -> Option<TlsConnSlot> needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, RouteViews } {
-    let TlsConnSlot { id, fd, peer_key, rx_enc, tx_enc, sent, plain, tx_plain, scan_from, progress, state, deadline_ns, reading_req, close_after_tx, has_tx } = s
+    let TlsConnSlot { id, fd, peer_key, rx_enc, tx_enc, sent, plain, tx_plain, scan_from, progress, state, deadline_ns, reading_req, close_after_tx, has_tx, mode, last_heartbeat_ns } = s
     let cur_state = move state
 
     // Phase 1: drive TLS 1.3 handshake if still in progress.
@@ -748,7 +1075,7 @@ fn process_tls_slot(
                             return .None
                         }
                         if next.has_tx { return .Some(move next) }
-                        let TlsConnSlot { id: i2, fd: f2, peer_key: p2, rx_enc: r2, tx_enc: t2, sent: s2, plain: pl2, tx_plain: tp2, scan_from: sf2, progress: pr2, state: st2, deadline_ns: d2, reading_req: rr2, close_after_tx: c2, has_tx: h2 } = next
+                        let TlsConnSlot { id: i2, fd: f2, peer_key: p2, rx_enc: r2, tx_enc: t2, sent: s2, plain: pl2, tx_plain: tp2, scan_from: sf2, progress: pr2, state: st2, deadline_ns: d2, reading_req: rr2, close_after_tx: c2, has_tx: h2, mode: _, last_heartbeat_ns: _ } = next
                         id = i2; fd = move f2; peer_key = move p2; rx_enc = move r2; tx_enc = move t2; sent = s2
                         plain = move pl2; tx_plain = move tp2; scan_from = sf2; progress = move pr2; cur_state = move st2; deadline_ns = d2; reading_req = rr2; close_after_tx = c2; has_tx = h2
                     }
@@ -837,12 +1164,88 @@ fn process_tls_slot(
                             return .None
                         }
                         if next.has_tx { return .Some(move next) }
-                        let TlsConnSlot { id: i2, fd: f2, peer_key: p2, rx_enc: r2, tx_enc: t2, sent: s2, plain: pl2, tx_plain: tp2, scan_from: sf2, progress: pr2, state: st2, deadline_ns: d2, reading_req: rr2, close_after_tx: c2, has_tx: h2 } = next
+                        let TlsConnSlot { id: i2, fd: f2, peer_key: p2, rx_enc: r2, tx_enc: t2, sent: s2, plain: pl2, tx_plain: tp2, scan_from: sf2, progress: pr2, state: st2, deadline_ns: d2, reading_req: rr2, close_after_tx: c2, has_tx: h2, mode: m2, last_heartbeat_ns: lh2 } = next
                         id = i2; fd = move f2; peer_key = move p2; rx_enc = move r2; tx_enc = move t2; sent = s2
-                        plain = move pl2; tx_plain = move tp2; scan_from = sf2; progress = move pr2; cur_state = move st2; deadline_ns = d2; reading_req = rr2; close_after_tx = c2; has_tx = h2
+                        plain = move pl2; tx_plain = move tp2; scan_from = sf2; progress = move pr2; cur_state = move st2; deadline_ns = d2; reading_req = rr2; close_after_tx = c2; has_tx = h2; mode = move m2; last_heartbeat_ns = lh2
                     }
                 },
                 other => { cur_state = move other },
+            }
+        }
+        let mode_kind: u8 = 0u8
+        let ws = WsConnState.default()
+        match mode {
+            .Sse { .. } => { mode_kind = 1u8 },
+            .Ws { state } => {
+                mode_kind = 2u8
+                ws = WsConnState.clone_state(state)
+            },
+            .Http => {},
+        }
+        if mode_kind == 1u8 {
+            plain.clear()
+            match (try std.sys.Net.recv_upto(fd, mut rx_enc, 4096u64)) {
+                .Ok(0u64) => {
+                    let next = TlsConnSlot {
+                        id: id, fd: move fd, peer_key: move peer_key, rx_enc: move rx_enc, tx_enc: move tx_enc, sent: sent,
+                        plain: move plain, tx_plain: move tx_plain, scan_from: scan_from, progress: move progress, state: move cur_state,
+                        deadline_ns: deadline_ns, reading_req: reading_req, close_after_tx: true, has_tx: false, mode: move mode, last_heartbeat_ns: last_heartbeat_ns,
+                    }
+                    close_tls_slot(move next, mut poller)
+                    return .None
+                },
+                .Ok(_) => continue,
+                .Err(e) => {
+                    let next = TlsConnSlot {
+                        id: id, fd: move fd, peer_key: move peer_key, rx_enc: move rx_enc, tx_enc: move tx_enc, sent: sent,
+                        plain: move plain, tx_plain: move tx_plain, scan_from: scan_from, progress: move progress, state: move cur_state,
+                        deadline_ns: deadline_ns, reading_req: true, close_after_tx: close_after_tx, has_tx: has_tx, mode: move mode, last_heartbeat_ns: last_heartbeat_ns,
+                    }
+                    if is_would_block(e) { return .Some(move next) }
+                    close_tls_slot(move next, mut poller)
+                    return .None
+                },
+            }
+        }
+        if mode_kind == 2u8 {
+            if !plain.is_empty() || plain.len() > REALTIME_MAX_RX_BYTES {
+                let (keep_open, out) = step_ws_inbound(mut ws, mut plain, now_ns, mut deadline_ns)
+                if !out.is_empty() || !keep_open {
+                    let next = TlsConnSlot {
+                        id: id, fd: move fd, peer_key: move peer_key, rx_enc: move rx_enc, tx_enc: move tx_enc, sent: sent,
+                        plain: move plain, tx_plain: move tx_plain, scan_from: 0u64, progress: move progress, state: move cur_state,
+                        deadline_ns: deadline_ns, reading_req: true, close_after_tx: !keep_open, has_tx: has_tx, mode: .Ws { state: ws }, last_heartbeat_ns: last_heartbeat_ns,
+                    }
+                    let (alive, updated) = queue_tls_realtime_bytes(move next, out.view_of(), !keep_open, now_ns)
+                    if alive {
+                        return .Some(move updated)
+                    }
+                    close_tls_slot(move updated, mut poller)
+                    return .None
+                }
+            }
+            mode = .Ws { state: ws }
+            match (try std.sys.Net.recv_upto(fd, mut rx_enc, 16384u64)) {
+                .Ok(0u64) => {
+                    let next = TlsConnSlot {
+                        id: id, fd: move fd, peer_key: move peer_key, rx_enc: move rx_enc, tx_enc: move tx_enc, sent: sent,
+                        plain: move plain, tx_plain: move tx_plain, scan_from: 0u64, progress: move progress, state: move cur_state,
+                        deadline_ns: deadline_ns, reading_req: true, close_after_tx: true, has_tx: false, mode: move mode, last_heartbeat_ns: last_heartbeat_ns,
+                    }
+                    close_tls_slot(move next, mut poller)
+                    return .None
+                },
+                .Ok(_) => continue,
+                .Err(e) => {
+                    let next = TlsConnSlot {
+                        id: id, fd: move fd, peer_key: move peer_key, rx_enc: move rx_enc, tx_enc: move tx_enc, sent: sent,
+                        plain: move plain, tx_plain: move tx_plain, scan_from: 0u64, progress: move progress, state: move cur_state,
+                        deadline_ns: deadline_ns, reading_req: true, close_after_tx: close_after_tx, has_tx: has_tx, mode: move mode, last_heartbeat_ns: last_heartbeat_ns,
+                    }
+                    if is_would_block(e) { return .Some(move next) }
+                    close_tls_slot(move next, mut poller)
+                    return .None
+                },
             }
         }
         if !reading_req && !plain.is_empty() {
@@ -940,6 +1343,75 @@ fn process_tls_slot(
             return .None
         }
         progress.accepted = true
+        let (req_path, _) = target_path_query(plain.view_of(), head)
+        if req_path == REALTIME_WS_PATH {
+            let (ok, resp) = realtime_ws_handshake(mut app, head, plain.view_of(), head_end, date)
+            consume_request(mut plain, head_end)
+            let next_state = match cur_state {
+                .Open { sess } => {
+                    if !ok {
+                        let _ = finish_tls_resp_and_close(move sess, resp.view_of(), mut tx_enc)
+                        TlsState.Closing
+                    } else if tls_queue_plain(mut sess, resp.view_of(), mut tx_enc) {
+                        TlsState.Open { sess: move sess }
+                    } else {
+                        sess.abort()
+                        TlsState.Closing
+                    }
+                },
+                .Handshaking { hs } => { let _ = hs.abort(); TlsState.Closing },
+                .Closing => TlsState.Closing,
+            }
+            let finished = next_state is .Closing
+            let next_mode: ConnMode = if ok && !finished { .Ws { state: WsConnState.default() } } else { .Http }
+            let next = TlsConnSlot {
+                id: id, fd: move fd, peer_key: move peer_key, rx_enc: move rx_enc, tx_enc: move tx_enc, sent: 0u64,
+                plain: move plain, tx_plain: move tx_plain, scan_from: 0u64, state: move next_state,
+                deadline_ns: now_ns + REALTIME_IDLE_TIMEOUT_NS, reading_req: true, close_after_tx: finished, has_tx: !tx_enc.is_empty(),
+                mode: move next_mode, last_heartbeat_ns: now_ns,
+            }
+            if !next.has_tx || !step_tls_tx(mut next, now_ns) {
+                close_tls_slot(move next, mut poller)
+                return .None
+            }
+            return .Some(move next)
+        }
+        if req_path == REALTIME_SSE_PATH && (head.method is .Get) {
+            let (ok, tenant_id, last_id, resp) = realtime_sse_handshake(mut app, head, plain.view_of(), date)
+            consume_request(mut plain, head_end)
+            let next_state = match cur_state {
+                .Open { sess } => {
+                    if !ok {
+                        let _ = finish_tls_resp_and_close(move sess, resp.view_of(), mut tx_enc)
+                        TlsState.Closing
+                    } else if tls_queue_plain(mut sess, resp.view_of(), mut tx_enc) {
+                        TlsState.Open { sess: move sess }
+                    } else {
+                        sess.abort()
+                        TlsState.Closing
+                    }
+                },
+                .Handshaking { hs } => { let _ = hs.abort(); TlsState.Closing },
+                .Closing => TlsState.Closing,
+            }
+            let finished = next_state is .Closing
+            let next_mode: ConnMode = if ok && !finished {
+                .Sse { tenant_id: move tenant_id, last_event_id: last_id, last_poll_ns: now_ns }
+            } else {
+                .Http
+            }
+            let next = TlsConnSlot {
+                id: id, fd: move fd, peer_key: move peer_key, rx_enc: move rx_enc, tx_enc: move tx_enc, sent: 0u64,
+                plain: move plain, tx_plain: move tx_plain, scan_from: 0u64, state: move next_state,
+                deadline_ns: now_ns + REALTIME_IDLE_TIMEOUT_NS, reading_req: true, close_after_tx: finished, has_tx: !tx_enc.is_empty(),
+                mode: move next_mode, last_heartbeat_ns: now_ns,
+            }
+            if !next.has_tx || !step_tls_tx(mut next, now_ns) {
+                close_tls_slot(move next, mut poller)
+                return .None
+            }
+            return .Some(move next)
+        }
         if head.chunked {
             match read_chunks(mut progress, mut plain, head_end, max_body) {
                 .Err(status) => {
@@ -1056,10 +1528,10 @@ fn process_tls_slot(
         }
         if next.has_tx || next.plain.is_empty() { return .Some(move next) }
         // Pipelined plaintext is already buffered and needs no new read event.
-        let TlsConnSlot { id: i2, fd: f2, peer_key: p2, rx_enc: r2, tx_enc: t2, sent: s2, plain: pl2, tx_plain: tp2, scan_from: sf2, progress: pr2, state: st2, deadline_ns: d2, reading_req: rr2, close_after_tx: c2, has_tx: h2 } = next
+        let TlsConnSlot { id: i2, fd: f2, peer_key: p2, rx_enc: r2, tx_enc: t2, sent: s2, plain: pl2, tx_plain: tp2, scan_from: sf2, progress: pr2, state: st2, deadline_ns: d2, reading_req: rr2, close_after_tx: c2, has_tx: h2, mode: m2, last_heartbeat_ns: lh2 } = next
         id = i2; fd = move f2; peer_key = move p2; rx_enc = move r2; tx_enc = move t2; sent = s2
         plain = move pl2; tx_plain = move tp2; scan_from = sf2; progress = move pr2; cur_state = move st2
-        deadline_ns = d2; reading_req = rr2; close_after_tx = c2; has_tx = h2
+        deadline_ns = d2; reading_req = rr2; close_after_tx = c2; has_tx = h2; mode = move m2; last_heartbeat_ns = lh2
     }
 }
 
@@ -1190,33 +1662,51 @@ pub fn serve_transfusion_tls(listener: std.os.Fd, mut app: TransfusionApp, cert_
                     close_tls_slot(move s, mut poller)
                     continue
                 }
-                if !ev_hit {
-                    if draining && !s.has_tx && !s.reading_req {
-                        close_tls_slot(move s, mut poller)
-                        continue
-                    }
-                    kept.push_linear(move s)
-                    continue
-                }
-                if s.has_tx {
-                    if !step_tls_tx(mut s, now_ns) {
-                        close_tls_slot(move s, mut poller)
-                        continue
-                    }
-                }
-                let next_opt: Option<TlsConnSlot> = if s.has_tx {
+                let need_mod = ev_hit
+                let next_opt: Option<TlsConnSlot> = if !ev_hit {
                     .Some(move s)
                 } else {
-                    process_tls_slot(move s, mut app, safe_max_body, limits, date, now_ns, mut poller)
+                    if s.has_tx {
+                        if !step_tls_tx(mut s, now_ns) {
+                            close_tls_slot(move s, mut poller)
+                            continue
+                        }
+                    }
+                    if s.has_tx {
+                        .Some(move s)
+                    } else {
+                        process_tls_slot(move s, mut app, safe_max_body, limits, date, now_ns, mut poller)
+                    }
                 }
                 match next_opt {
                     .Some(ns) => {
-                        if draining && !ns.has_tx && !ns.reading_req {
-                            close_tls_slot(move ns, mut poller)
+                        let cur = move ns
+                        let alive = true
+                        if !draining && (cur.mode is .Sse { .. }) && !cur.has_tx {
+                            let prev_tx = cur.has_tx
+                            let (a2, s2) = step_tls_sse_tick(move cur, mut app, now_ns)
+                            alive = a2
+                            cur = move s2
+                            if cur.has_tx != prev_tx { need_mod = true }
+                        }
+                        if alive && draining {
+                            if !cur.has_tx && !cur.reading_req {
+                                alive = false
+                            } else if !cur.close_after_tx {
+                                let (a3, s3) = begin_tls_realtime_drain(move cur, now_ns)
+                                alive = a3
+                                cur = move s3
+                                need_mod = true
+                            }
+                        }
+                        if !alive {
+                            close_tls_slot(move cur, mut poller)
                         } else {
-                            let interest = if ns.has_tx { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
-                            let _ = try std.sys.Poll.modify_fd(mut poller, ns.fd.borrow(), std.sys.Token { raw: ns.id }, interest)
-                            kept.push_linear(move ns)
+                            if need_mod {
+                                let interest = if cur.has_tx { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
+                                let _ = try std.sys.Poll.modify_fd(mut poller, cur.fd.borrow(), std.sys.Token { raw: cur.id }, interest)
+                            }
+                            kept.push_linear(move cur)
                         }
                     },
                     .None => {},

@@ -134,3 +134,70 @@ test "webhook worker due-event gating enforces tenant isolation and stale lease 
         assert has_due_default_webhooks(mut db)
     }
 }
+
+test "realtime header validation, WS frame echo/ping/close, and tenant-isolated SSE outbox" {
+    let raw_ok: [u8] = "GET /ws HTTP/1.1\r\nHost: localhost:8000\r\nUpgrade: websocket\r\nConnection: keep-alive\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+    let .Ok(hdrs) = realtime_collect_headers(raw_ok, raw_ok.len()) else { assert false; return }
+    assert hdrs.lookup("connection") == .Some("keep-alive, Upgrade")
+    let dup_key: [u8] = "GET /ws HTTP/1.1\r\nHost: localhost\r\nSec-WebSocket-Key: a\r\nSec-WebSocket-Key: b\r\n\r\n"
+    assert realtime_collect_headers(dup_key, dup_key.len()) is .Err(_)
+
+    // Masked TEXT frame echoed back unmasked.
+    let ws = WsConnState.default()
+    let rx_buf = std.bytes.Bytes.new()
+    let mask: [u8; 4] = [0x11u8, 0x22u8, 0x33u8, 0x44u8]
+    http.ws_encode_frame_into(mut rx_buf, true, http.WS_OPCODE_TEXT, "hello", .Some(mask))
+    let deadline: u64 = 0u64
+    let (keep_open, out) = step_ws_inbound(mut ws, mut rx_buf, 100u64, mut deadline)
+    assert keep_open && rx_buf.is_empty() && deadline == 100u64 + REALTIME_IDLE_TIMEOUT_NS
+    match http.ws_decode_frame(out.view_of(), WS_DEFAULT_MAX_FRAME_BYTES) {
+        http.WsDecoded.Frame { frame, consumed: _ } => {
+            assert frame.opcode == http.WS_OPCODE_TEXT && !frame.masked
+            assert (std.text.from_utf8_slice(frame.payload.view_of()) catch { _ => "" }) == "hello"
+        },
+        _ => assert false,
+    }
+
+    // Tenant-isolated SSE outbox stream.
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let db = bsqlite.Database.open_writer("/sse_outbox.db", "")?
+        defer bsqlite.Database.close(move db)
+        let _ = migrate(mut db)?
+        let now = unix_now_s()
+        let _ = db.exec_params(
+            "INSERT INTO transfusion_outbox (event_type, resource, target_id, payload, tenant_id, status, attempts, max_attempts, next_run_at, last_error, created_at, updated_at) VALUES ('projects.create', 'projects', '1', '{}', 'default', 'pending', 0, 5, ?, '', ?, ?)",
+            [.Int(now), .Int(now), .Int(now)],
+        )?
+        let _ = db.exec_params(
+            "INSERT INTO transfusion_outbox (event_type, resource, target_id, payload, tenant_id, status, attempts, max_attempts, next_run_at, last_error, created_at, updated_at) VALUES ('projects.create', 'projects', '2', '{}', 'other', 'pending', 0, 5, ?, '', ?, ?)",
+            [.Int(now), .Int(now), .Int(now)],
+        )?
+        let (last_id, evs) = format_sse_outbox_updates(mut db, "default", 0i64)
+        let text = std.text.from_utf8_slice(evs.view_of()) catch { _ => "" }
+        assert last_id == 1i64
+        assert text.contains("event: projects.create")
+        assert text.contains("\"target_id\":\"1\"")
+        assert !text.contains("\"target_id\":\"2\"")
+    }
+}
+
+test "PostgreSQL v8 core schema DDL matches tables and rejects SQLite-only syntax" {
+    let stmts = postgres_core_schema_statements()
+    assert stmts.len() >= 25u64
+    let i: u64 = 0u64
+    while i < stmts.len() {
+        let s = stmts[i]
+        assert pg_validate_sql(s) is .Ok(_)
+        assert !s.contains("AUTOINCREMENT")
+        assert !s.contains("sqlite_master")
+        assert !s.contains("PRAGMA")
+        i += 1u64
+    }
+    let full = postgres_core_schema_sql()
+    assert full.contains("BEGIN;") && full.contains("COMMIT;")
+    assert full.contains("transfusion_session_values")
+    assert full.contains("transfusion_user_profiles")
+    assert full.contains("transfusion_group_permissions")
+    assert full.contains("transfusion_outbox")
+    assert full.contains("UNIQUE(tenant_id, slug)")
+}

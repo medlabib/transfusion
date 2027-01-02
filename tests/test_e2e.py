@@ -1511,3 +1511,173 @@ def test_django_admin_crud_groups_custom_apps_and_static():
         finally:
             proc.terminate()
             proc.wait(timeout=5)
+
+
+def _ws_client_frame(opcode: int, payload: bytes, mask: bytes = b"\x37\xfa\x21\x3d") -> bytes:
+    b0 = 0x80 | (opcode & 0x0F)
+    n = len(payload)
+    if n < 126:
+        hdr = bytes([b0, 0x80 | n])
+    else:
+        hdr = bytes([b0, 0x80 | 126, (n >> 8) & 0xFF, n & 0xFF])
+    masked = bytes(payload[i] ^ mask[i & 3] for i in range(n))
+    return hdr + mask + masked
+
+
+def _ws_read_server_frame(sock: socket.socket, buf: bytearray) -> tuple[int, bytes]:
+    while len(buf) < 2:
+        chunk = sock.recv(4096)
+        assert chunk, "unexpected EOF waiting for WS frame"
+        buf.extend(chunk)
+    opcode = buf[0] & 0x0F
+    masked = (buf[1] & 0x80) != 0
+    assert not masked, "server WS frames must be unmasked"
+    length = buf[1] & 0x7F
+    off = 2
+    if length == 126:
+        while len(buf) < 4:
+            chunk = sock.recv(4096)
+            assert chunk
+            buf.extend(chunk)
+        length = (buf[2] << 8) | buf[3]
+        off = 4
+    while len(buf) < off + length:
+        chunk = sock.recv(4096)
+        assert chunk
+        buf.extend(chunk)
+    payload = bytes(buf[off : off + length])
+    del buf[: off + length]
+    return opcode, payload
+
+
+def test_live_websocket_and_sse() -> None:
+    import base64
+
+    with tempfile.TemporaryDirectory() as tmp:
+        db_path = os.path.join(tmp, "rt.db")
+        env = clean_env(
+            TRANSFUSION_API_KEY=API_KEY,
+            TRANSFUSION_DB_PATH=db_path,
+            TRANSFUSION_RATE_LIMIT_BURST="500",
+        )
+        proc = subprocess.Popen(
+            [str(BIN), "serve", "--host", "127.0.0.1", "--port", "0", "--db", db_path],
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            port = wait_port(proc, "http")
+            base = f"http://127.0.0.1:{port}"
+            ws_key = "dGhlIHNhbXBsZSBub25jZQ=="
+            expected_accept = base64.b64encode(
+                hashlib.sha1((ws_key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()
+            ).decode()
+
+            # 1) Unauthenticated WS upgrade rejected with 401.
+            resp_401 = raw_http(
+                port,
+                (
+                    f"GET /ws HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+                    f"Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                    f"Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {ws_key}\r\n\r\n"
+                ).encode(),
+            )
+            assert resp_401.startswith(b"HTTP/1.1 401")
+
+            # 2) Cross-origin WS upgrade rejected with 403.
+            resp_403 = raw_http(
+                port,
+                (
+                    f"GET /ws HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+                    f"Authorization: Bearer {API_KEY}\r\nOrigin: https://evil.example\r\n"
+                    f"Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                    f"Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {ws_key}\r\n\r\n"
+                ).encode(),
+            )
+            assert resp_403.startswith(b"HTTP/1.1 403")
+
+            # 3) Authenticated same-origin WS upgrade -> 101, TEXT echo, PING->PONG, CLOSE echo.
+            with socket.create_connection(("127.0.0.1", port), timeout=5) as ws:
+                ws.sendall(
+                    (
+                        f"GET /ws HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+                        f"Authorization: Bearer {API_KEY}\r\nOrigin: http://127.0.0.1:{port}\r\n"
+                        f"Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                        f"Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {ws_key}\r\n\r\n"
+                    ).encode()
+                )
+                buf = bytearray()
+                while b"\r\n\r\n" not in buf:
+                    chunk = ws.recv(4096)
+                    assert chunk
+                    buf.extend(chunk)
+                sep = buf.index(b"\r\n\r\n") + 4
+                hdr_txt = buf[:sep].decode("utf-8")
+                del buf[:sep]
+                assert hdr_txt.startswith("HTTP/1.1 101 Switching Protocols")
+                assert f"Sec-WebSocket-Accept: {expected_accept}" in hdr_txt
+
+                ws.sendall(_ws_client_frame(0x1, b"hello transfusion"))
+                op, data = _ws_read_server_frame(ws, buf)
+                assert op == 0x1 and data == b"hello transfusion"
+
+                ws.sendall(_ws_client_frame(0x9, b"hb"))
+                op, data = _ws_read_server_frame(ws, buf)
+                assert op == 0xA and data == b"hb"
+
+                ws.sendall(_ws_client_frame(0x8, b"\x03\xe8bye"))
+                op, data = _ws_read_server_frame(ws, buf)
+                assert op == 0x8 and data == b"\x03\xe8bye"
+
+            # 4) Unmasked client frame triggers RFC 6455 CLOSE 1002.
+            with socket.create_connection(("127.0.0.1", port), timeout=5) as ws:
+                ws.sendall(
+                    (
+                        f"GET /ws HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+                        f"Authorization: Bearer {API_KEY}\r\n"
+                        f"Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                        f"Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {ws_key}\r\n\r\n"
+                    ).encode()
+                )
+                buf = bytearray()
+                while b"\r\n\r\n" not in buf:
+                    buf.extend(ws.recv(4096))
+                del buf[: buf.index(b"\r\n\r\n") + 4]
+                ws.sendall(b"\x81\x02hi")  # unmasked TEXT frame
+                op, data = _ws_read_server_frame(ws, buf)
+                assert op == 0x8 and data[:2] == b"\x03\xea"  # 1002
+
+            # 5) SSE auth guard + live connected frame + live project mutation push.
+            st_sse_401, _, _ = req(base, "GET", "/api/v1/events")
+            assert st_sse_401 == 401
+
+            with socket.create_connection(("127.0.0.1", port), timeout=5) as sse:
+                sse.sendall(
+                    (
+                        f"GET /api/v1/events HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+                        f"Authorization: Bearer {API_KEY}\r\n\r\n"
+                    ).encode()
+                )
+                data = b""
+                while b"event: connected" not in data or b"\n\n" not in data[data.index(b"event: connected") :]:
+                    chunk = sse.recv(4096)
+                    assert chunk
+                    data += chunk
+                assert b"HTTP/1.1 200 OK" in data
+                assert b"content-type: text/event-stream" in data.lower()
+                assert b"cache-control: no-cache, no-transform" in data.lower()
+
+                st_p, _, _ = jreq(
+                    base, "POST", "/api/v1/projects",
+                    {"name": "Live SSE", "slug": "live-sse", "description": "push"},
+                    headers={"Authorization": f"Bearer {API_KEY}"},
+                )
+                assert st_p == 201
+
+                while b"event: projects.create" not in data:
+                    chunk = sse.recv(4096)
+                    assert chunk
+                    data += chunk
+                assert b'"resource":"projects"' in data
+        finally:
+            proc.terminate()
+            proc.wait(timeout=5)

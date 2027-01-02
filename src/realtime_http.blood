@@ -1,0 +1,276 @@
+/// Live Server-Sent Events (`/api/v1/events`) and RFC 6455 WebSocket (`/ws`)
+/// reactor protocol helpers backed by `src/sse.blood` and `src/realtime_ws.blood`.
+namespace transfusion
+
+pub const REALTIME_WS_PATH: str = "/ws"
+pub const REALTIME_SSE_PATH: str = "/api/v1/events"
+pub const SSE_HEARTBEAT_NS: u64 = 15_000_000_000u64
+pub const SSE_POLL_INTERVAL_NS: u64 = 1_000_000_000u64
+pub const REALTIME_IDLE_TIMEOUT_NS: u64 = 120_000_000_000u64
+pub const REALTIME_MAX_TX_BYTES: u64 = 262_144u64
+pub const REALTIME_MAX_RX_BYTES: u64 = 131_072u64
+pub const WS_CLOSE_GOING_AWAY: u16 = 1001u16
+
+/// Active connection protocol mode inside `ConnSlot` and `TlsConnSlot`.
+pub enum ConnMode {
+    Http
+    Sse { tenant_id: str, last_event_id: i64, last_poll_ns: u64 }
+    Ws { state: WsConnState }
+}
+
+fn rt_is_single_ws_header(name_lower: str) -> bool {
+    name_lower == "host"
+        || name_lower == "origin"
+        || name_lower == "sec-websocket-key"
+        || name_lower == "sec-websocket-version"
+}
+
+/// Strictly parses raw HTTP/1.1 request header lines into a `Map<str, str>` for
+/// `validate_ws_upgrade`, rejecting obs-fold, CTL bytes, missing colons, and
+/// duplicate single-value WebSocket handshake headers.
+pub fn realtime_collect_headers(rx: [u8], head_end: u64) -> Result<Map<str, str>, str> {
+    if head_end < 4u64 || head_end > rx.len() {
+        return .Err("invalid HTTP header bounds")
+    }
+    let text = std.text.from_utf8_slice(rx[0u64..head_end - 4u64]) catch {
+        _ => return .Err("non-UTF-8 HTTP request headers"),
+    }
+    let lines = text.split("\r\n")
+    let out = Map.new<str, str>()
+    let seen_lower = Map.new<str, str>()
+    let i: u64 = 1u64
+    while i < lines.len() {
+        let line = lines[i]
+        if line.is_empty() {
+            i += 1u64
+            continue
+        }
+        let first = line.byte(0u64)
+        if first == ' ' || first == '\t' {
+            return .Err("obsolete header folding rejected")
+        }
+        let colon = line.find(":") catch {
+            _ => return .Err("malformed HTTP header line"),
+        }
+        if colon == 0u64 {
+            return .Err("empty HTTP header name")
+        }
+        let raw_name = line[0u64..colon].clone()
+        if raw_name.contains(" ") || raw_name.contains("\t") || has_ctl_chars(raw_name) {
+            return .Err("invalid HTTP header name")
+        }
+        let raw_val = line[colon + 1u64..line.len()].trim().clone()
+        if has_ctl_chars(raw_val) {
+            return .Err("control character in HTTP header value")
+        }
+        let lower = std.text.ascii_lower_str(raw_name)
+        if seen_lower.lookup(lower) is .Some(prev) {
+            if rt_is_single_ws_header(lower) {
+                return .Err("duplicate header: ${lower}")
+            }
+            if lower == "upgrade" || lower == "connection" {
+                let merged = "${prev}, ${raw_val}"
+                seen_lower.insert(lower.clone(), merged.clone())
+                out.insert(lower, merged)
+            } else {
+                out.insert(lower, raw_val)
+            }
+        } else {
+            seen_lower.insert(lower.clone(), raw_val.clone())
+            out.insert(lower, raw_val)
+        }
+        i += 1u64
+    }
+    .Ok(out)
+}
+
+fn realtime_plain_error(status: u16, status_text: str, msg: str, date: [u8]) -> std.bytes.Bytes {
+    let body = "${msg}\n"
+    let tx = std.bytes.Bytes.new()
+    let r = http.begin_response(mut tx, status, date)
+    let _ = http.push_header(mut tx, r, "Content-Type", "text/plain; charset=utf-8")
+    let _ = http.push_header(mut tx, r, "X-Content-Type-Options", "nosniff")
+    let _ = http.push_header(mut tx, r, "Cache-Control", "no-store")
+    let _ = http.push_header(mut tx, r, "Connection", "close")
+    let _ = http.push_header(mut tx, r, "Content-Length", "${body.len()}")
+    http.finish_headers(mut tx, move r)
+    tx.push_str(body)
+    tx
+}
+
+/// Validates auth, Origin CSRF, and RFC 6455 headers for a `/ws` upgrade request.
+/// Returns `(accepted, response_bytes)` where `accepted == true` carries `101 Switching Protocols`.
+pub fn realtime_ws_handshake(
+    mut app: TransfusionApp,
+    head: http.RequestHead,
+    rx: [u8],
+    head_end: u64,
+    date: [u8],
+) -> (bool, std.bytes.Bytes) needs { std.sys.Fs, std.sys.Clock } {
+    if head.content_length > 0u64 || head.chunked {
+        return (false, realtime_plain_error(400u16, "Bad Request", "websocket upgrade must not include a body", date))
+    }
+    let headers = match realtime_collect_headers(rx, head_end) {
+        .Ok(h) => h,
+        .Err(err) => return (false, realtime_plain_error(400u16, "Bad Request", err, date)),
+    }
+    let auth = resolve_auth(mut app, rx, head)
+    let req = WsUpgradeRequest {
+        method: method_name(head.method),
+        headers,
+        expected_origin: "",
+        require_auth: app.cfg.require_auth,
+        authenticated: auth.ok,
+    }
+    match validate_ws_upgrade(req) {
+        .Accepted { accept_key: _, response_bytes } => (true, response_bytes),
+        .Rejected { status: _, reason: _, response_bytes } => (false, response_bytes),
+    }
+}
+
+fn realtime_max_outbox_id(mut db: bsqlite.Database, tenant_id: str) -> i64 needs { std.sys.Fs } {
+    let rows = db.query_params(
+        "SELECT COALESCE(MAX(id), 0) FROM transfusion_outbox WHERE tenant_id = ?",
+        [.Text(std.bytes.of_str(tenant_id))],
+    ) catch { _ => return 0i64 }
+    if rows.is_empty() { return 0i64 }
+    let .Some(row) = rows.get(0u64) else { return 0i64 }
+    cell_i64(row, 0u64)
+}
+
+/// Validates auth and builds the initial `200 text/event-stream` response for `/api/v1/events`.
+/// Returns `(accepted, tenant_id, last_event_id, response_bytes)`.
+pub fn realtime_sse_handshake(
+    mut app: TransfusionApp,
+    head: http.RequestHead,
+    rx: [u8],
+    date: [u8],
+) -> (bool, str, i64, std.bytes.Bytes) needs { std.sys.Fs, std.sys.Clock } {
+    let auth = resolve_auth(mut app, rx, head)
+    if app.cfg.require_auth && !auth.ok {
+        return (false, "", 0i64, realtime_plain_error(401u16, "Unauthorized", "authentication required for event stream", date))
+    }
+    let tenant = if auth.ok && !auth.tenant_id.is_empty() { auth.tenant_id.clone() } else { "default" }
+    let last_id = match header_opt(rx, head, "Last-Event-ID") {
+        .Some(raw) => {
+            let trimmed = raw.trim()
+            if trimmed.is_empty() {
+                realtime_max_outbox_id(mut app.db, tenant)
+            } else {
+                let n = std.num.parse_i64(trimmed) catch {
+                    _ => return (false, "", 0i64, realtime_plain_error(400u16, "Bad Request", "invalid Last-Event-ID", date)),
+                }
+                if n >= 0i64 { n } else { 0i64 }
+            }
+        },
+        .None => realtime_max_outbox_id(mut app.db, tenant),
+    }
+    let tx = std.bytes.Bytes.new()
+    let r = http.begin_response(mut tx, 200u16, date)
+    let _ = http.push_header(mut tx, r, "Content-Type", "text/event-stream; charset=utf-8")
+    let _ = http.push_header(mut tx, r, "Cache-Control", "no-cache, no-transform")
+    let _ = http.push_header(mut tx, r, "X-Accel-Buffering", "no")
+    let _ = http.push_header(mut tx, r, "X-Content-Type-Options", "nosniff")
+    let _ = http.push_header(mut tx, r, "X-Transfusion-Version", VERSION)
+    let _ = http.push_header(mut tx, r, "Connection", "close")
+    http.finish_headers(mut tx, move r)
+    let hello_json = "{\"status\":\"ok\",\"tenant\":${json_quote(tenant)}}"
+    let hello = match format_sse_event(SseEvent {
+        event: "connected",
+        id: "${last_id}",
+        retry_ms: .Some(3000u64),
+        data: hello_json,
+    }) {
+        .Ok(s) => s,
+        .Err(_) => ": connected\n\n",
+    }
+    tx.push_str(hello)
+    (true, move tenant, last_id, tx)
+}
+
+/// Feeds inbound masked client frames into `WsConnState`, echoes text/binary payloads,
+/// relies on `WsConnState` for automatic `PING`→`PONG` and `CLOSE` echo, and returns
+/// `(keep_open_after_tx, outbound_frame_bytes)`.
+pub fn step_ws_inbound(
+    mut ws: WsConnState,
+    mut rx: std.bytes.Bytes,
+    now_ns: u64,
+    mut deadline_ns: u64,
+) -> (bool, std.bytes.Bytes) {
+    if rx.len() > REALTIME_MAX_RX_BYTES {
+        let _ = ws.send_close(.Some(WS_CLOSE_TOO_BIG), "receive buffer exceeded")
+        return (false, ws.take_outbound())
+    }
+    let step = ws.feed(rx.view_of())
+    if step.consumed > 0u64 {
+        consume_request(mut rx, step.consumed)
+        deadline_ns = now_ns + REALTIME_IDLE_TIMEOUT_NS
+    }
+    let keep_open = !ws.is_closed() && !(step.close_error is .Some(_))
+    let i: u64 = 0u64
+    while i < step.events.len() {
+        match step.events[i] {
+            .TextMessage { text } => {
+                if ws.send_text(text) is .Err(_) {
+                    let _ = ws.send_close(.Some(WS_CLOSE_INTERNAL_ERROR), "outbound queue limit")
+                    keep_open = false
+                    break
+                }
+            },
+            .BinaryMessage { data } => {
+                if ws.send_binary(data.view_of()) is .Err(_) {
+                    let _ = ws.send_close(.Some(WS_CLOSE_INTERNAL_ERROR), "outbound queue limit")
+                    keep_open = false
+                    break
+                }
+            },
+            .Ping { .. } => {},
+            .Pong { .. } => {
+                deadline_ns = now_ns + REALTIME_IDLE_TIMEOUT_NS
+            },
+            .CloseReceived { .. } => {
+                keep_open = false
+            },
+        }
+        i += 1u64
+    }
+    (keep_open, ws.take_outbound())
+}
+
+/// Fetches up to 10 new tenant-isolated outbox events with `id > last_event_id`
+/// and formats them as RFC-compliant SSE frames.
+pub fn format_sse_outbox_updates(
+    mut db: bsqlite.Database,
+    tenant_id: str,
+    last_event_id: i64,
+) -> (i64, std.bytes.Bytes) needs { std.sys.Fs } {
+    let out = std.bytes.Bytes.new()
+    let rows = db.query_params(
+        "SELECT id, event_type, resource, target_id FROM transfusion_outbox WHERE tenant_id = ? AND id > ? ORDER BY id ASC LIMIT 10",
+        [.Text(std.bytes.of_str(tenant_id)), .Int(last_event_id)],
+    ) catch { _ => return (last_event_id, out) }
+    let next_id = last_event_id
+    let i: u64 = 0u64
+    while i < rows.len() {
+        let .Some(row) = rows.get(i) else { i += 1u64; continue }
+        let oid = cell_i64(row, 0u64)
+        let ev_type = cell_str(row, 1u64)
+        let resource = cell_str(row, 2u64)
+        let target_id = cell_str(row, 3u64)
+        let payload = "{\"id\":${oid},\"event_type\":${json_quote(ev_type)},\"resource\":${json_quote(resource)},\"target_id\":${json_quote(target_id)}}"
+        if format_sse_event(SseEvent { event: ev_type, id: "${oid}", data: payload }) is .Ok(frame) {
+            out.push_str(frame)
+        }
+        if oid > next_id { next_id = oid }
+        i += 1u64
+    }
+    (next_id, out)
+}
+
+/// Formats an SSE graceful shutdown event frame.
+pub fn format_sse_shutdown_event() -> str {
+    match format_sse_event(SseEvent { event: "shutdown", data: "{\"reason\":\"server shutting down\"}" }) {
+        .Ok(s) => s,
+        .Err(_) => ": shutdown\n\n",
+    }
+}

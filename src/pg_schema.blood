@@ -1,0 +1,120 @@
+/// PostgreSQL schema v8 DDL generator and transactional core schema bootstrap
+/// over `PgPool` (`pg` v3.0). Matches SQLite core schema `v8` tables and columns.
+namespace transfusion
+
+/// Ordered, idempotent PostgreSQL DDL statements matching core schema `v8`.
+/// Every statement uses `BIGSERIAL`/`BIGINT`/`TEXT` and avoids SQLite-only syntax.
+pub fn postgres_core_schema_statements() -> Vec<str> {
+    let out = Vec.new<str>()
+    out.push("CREATE TABLE IF NOT EXISTS transfusion_migrations (version BIGINT PRIMARY KEY, name TEXT NOT NULL, applied_at BIGINT NOT NULL)")
+    out.push("CREATE TABLE IF NOT EXISTS transfusion_audit (id BIGSERIAL PRIMARY KEY, request_id TEXT NOT NULL, actor TEXT NOT NULL, action TEXT NOT NULL, resource TEXT NOT NULL, target_id TEXT NOT NULL, dry_run BIGINT NOT NULL, status BIGINT NOT NULL, created_at BIGINT NOT NULL)")
+    out.push("CREATE TABLE IF NOT EXISTS transfusion_idempotency (key TEXT PRIMARY KEY, method TEXT NOT NULL, path TEXT NOT NULL, body_hash TEXT NOT NULL, status BIGINT NOT NULL, body TEXT NOT NULL, created_at BIGINT NOT NULL)")
+    out.push("CREATE TABLE IF NOT EXISTS projects (id BIGSERIAL PRIMARY KEY, name TEXT NOT NULL, slug TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', created_at BIGINT NOT NULL, updated_at BIGINT NOT NULL, tenant_id TEXT NOT NULL DEFAULT 'default', UNIQUE(tenant_id, slug))")
+    out.push("CREATE INDEX IF NOT EXISTS idx_projects_slug ON projects(slug)")
+    out.push("CREATE INDEX IF NOT EXISTS idx_projects_tenant ON projects(tenant_id)")
+    out.push("CREATE TABLE IF NOT EXISTS items (id BIGSERIAL PRIMARY KEY, title TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'open', priority BIGINT NOT NULL DEFAULT 3, notes TEXT NOT NULL DEFAULT '', project_id BIGINT REFERENCES projects(id) ON DELETE SET NULL, tenant_id TEXT NOT NULL DEFAULT 'default', created_at BIGINT NOT NULL, updated_at BIGINT NOT NULL)")
+    out.push("CREATE INDEX IF NOT EXISTS idx_items_status_priority ON items(status, priority)")
+    out.push("CREATE INDEX IF NOT EXISTS idx_items_project ON items(project_id)")
+    out.push("CREATE INDEX IF NOT EXISTS idx_items_tenant ON items(tenant_id)")
+    out.push("CREATE TABLE IF NOT EXISTS transfusion_users (id BIGSERIAL PRIMARY KEY, username TEXT UNIQUE NOT NULL, password_hash TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'user', is_active BIGINT NOT NULL DEFAULT 1, created_at BIGINT NOT NULL)")
+    out.push("CREATE INDEX IF NOT EXISTS idx_users_role ON transfusion_users(role)")
+    out.push("CREATE TABLE IF NOT EXISTS transfusion_sessions (token_hash TEXT PRIMARY KEY, user_id BIGINT NOT NULL REFERENCES transfusion_users(id) ON DELETE CASCADE, username TEXT NOT NULL, role TEXT NOT NULL, csrf_token TEXT NOT NULL, expires_at BIGINT NOT NULL, created_at BIGINT NOT NULL)")
+    out.push("CREATE INDEX IF NOT EXISTS idx_sessions_expires ON transfusion_sessions(expires_at)")
+    out.push("CREATE TABLE IF NOT EXISTS transfusion_jobs (id BIGSERIAL PRIMARY KEY, name TEXT NOT NULL, cron_expr TEXT NOT NULL DEFAULT '', payload TEXT NOT NULL DEFAULT '{}', status TEXT NOT NULL DEFAULT 'pending', attempts BIGINT NOT NULL DEFAULT 0, max_attempts BIGINT NOT NULL DEFAULT 3, next_run_at BIGINT NOT NULL, last_error TEXT NOT NULL DEFAULT '', created_at BIGINT NOT NULL, updated_at BIGINT NOT NULL)")
+    out.push("CREATE INDEX IF NOT EXISTS idx_jobs_due ON transfusion_jobs(status, next_run_at)")
+    out.push("CREATE TABLE IF NOT EXISTS transfusion_revoked_jtis (jti TEXT PRIMARY KEY, expires_at BIGINT NOT NULL)")
+    out.push("CREATE TABLE IF NOT EXISTS transfusion_api_keys (id BIGSERIAL PRIMARY KEY, name TEXT NOT NULL, key_hash TEXT UNIQUE NOT NULL, role TEXT NOT NULL, scopes TEXT NOT NULL, tenant_id TEXT NOT NULL DEFAULT 'default', expires_at BIGINT, revoked_at BIGINT, created_at BIGINT NOT NULL)")
+    out.push("CREATE TABLE IF NOT EXISTS transfusion_outbox (id BIGSERIAL PRIMARY KEY, event_type TEXT NOT NULL, resource TEXT NOT NULL, target_id TEXT NOT NULL, payload TEXT NOT NULL, dedup_key TEXT UNIQUE, tenant_id TEXT NOT NULL DEFAULT 'default', status TEXT NOT NULL DEFAULT 'pending', attempts BIGINT NOT NULL DEFAULT 0, max_attempts BIGINT NOT NULL DEFAULT 5, next_run_at BIGINT NOT NULL, last_error TEXT NOT NULL DEFAULT '', created_at BIGINT NOT NULL, updated_at BIGINT NOT NULL)")
+    out.push("CREATE INDEX IF NOT EXISTS idx_outbox_status_next ON transfusion_outbox(status, next_run_at)")
+    out.push("CREATE TABLE IF NOT EXISTS transfusion_webhooks (id BIGSERIAL PRIMARY KEY, url TEXT NOT NULL, secret_hash TEXT NOT NULL, secret_enc TEXT NOT NULL DEFAULT '', events TEXT NOT NULL, active BIGINT NOT NULL DEFAULT 1, created_at BIGINT NOT NULL)")
+    out.push("CREATE TABLE IF NOT EXISTS transfusion_approvals (id BIGSERIAL PRIMARY KEY, actor TEXT NOT NULL, tenant_id TEXT NOT NULL DEFAULT 'default', action TEXT NOT NULL, target_id TEXT NOT NULL, token_hash TEXT UNIQUE NOT NULL, status TEXT NOT NULL DEFAULT 'pending', expires_at BIGINT NOT NULL, created_at BIGINT NOT NULL)")
+    out.push("CREATE TABLE IF NOT EXISTS transfusion_groups (id BIGSERIAL PRIMARY KEY, name TEXT UNIQUE NOT NULL, created_at BIGINT NOT NULL)")
+    out.push("CREATE TABLE IF NOT EXISTS transfusion_group_permissions (id BIGSERIAL PRIMARY KEY, group_id BIGINT NOT NULL REFERENCES transfusion_groups(id) ON DELETE CASCADE, codename TEXT NOT NULL, UNIQUE(group_id, codename))")
+    out.push("CREATE TABLE IF NOT EXISTS transfusion_user_groups (user_id BIGINT NOT NULL REFERENCES transfusion_users(id) ON DELETE CASCADE, group_id BIGINT NOT NULL REFERENCES transfusion_groups(id) ON DELETE CASCADE, PRIMARY KEY (user_id, group_id))")
+    out.push("CREATE TABLE IF NOT EXISTS transfusion_user_permissions (id BIGSERIAL PRIMARY KEY, user_id BIGINT NOT NULL REFERENCES transfusion_users(id) ON DELETE CASCADE, codename TEXT NOT NULL, UNIQUE(user_id, codename))")
+    out.push("CREATE TABLE IF NOT EXISTS transfusion_app_migrations (id BIGSERIAL PRIMARY KEY, app_label TEXT NOT NULL, name TEXT NOT NULL, checksum TEXT NOT NULL DEFAULT '', applied_at BIGINT NOT NULL, UNIQUE(app_label, name))")
+    out.push("CREATE TABLE IF NOT EXISTS transfusion_admin_log (id BIGSERIAL PRIMARY KEY, actor TEXT NOT NULL, app_label TEXT NOT NULL, model_name TEXT NOT NULL, object_id TEXT NOT NULL, object_repr TEXT NOT NULL DEFAULT '', action_flag TEXT NOT NULL, change_message TEXT NOT NULL DEFAULT '', created_at BIGINT NOT NULL)")
+    out.push("CREATE INDEX IF NOT EXISTS idx_admin_log_obj ON transfusion_admin_log(app_label, model_name, object_id, id DESC)")
+    out.push("CREATE TABLE IF NOT EXISTS transfusion_model_snapshots (app_label TEXT NOT NULL, model_name TEXT NOT NULL, table_name TEXT NOT NULL, fields_spec TEXT NOT NULL, updated_at BIGINT NOT NULL, PRIMARY KEY (app_label, model_name))")
+    out.push("CREATE TABLE IF NOT EXISTS transfusion_session_values (session_hash TEXT NOT NULL REFERENCES transfusion_sessions(token_hash) ON DELETE CASCADE, key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY (session_hash, key))")
+    out.push("CREATE TABLE IF NOT EXISTS transfusion_user_profiles (user_id BIGINT PRIMARY KEY REFERENCES transfusion_users(id) ON DELETE CASCADE, email TEXT NOT NULL DEFAULT '', first_name TEXT NOT NULL DEFAULT '', last_name TEXT NOT NULL DEFAULT '', last_login BIGINT)")
+    out
+}
+
+/// Renders the full PostgreSQL `v8` core schema SQL script for `transfusion schema postgres`.
+pub fn postgres_core_schema_sql() -> str {
+    let stmts = postgres_core_schema_statements()
+    let out = std.bytes.Bytes.new()
+    out.push_str("-- Transfusion PostgreSQL core schema v${SCHEMA_VERSION}\n")
+    out.push_str("-- Generated offline by `transfusion schema postgres`\n\n")
+    out.push_str("BEGIN;\n\n")
+    let i: u64 = 0u64
+    while i < stmts.len() {
+        out.push_str(stmts[i])
+        out.push_str(";\n")
+        i += 1u64
+    }
+    out.push_str("\nINSERT INTO transfusion_migrations (version, name, applied_at) VALUES (${SCHEMA_VERSION}, '008_session_values_and_user_profiles', EXTRACT(EPOCH FROM NOW())::BIGINT) ON CONFLICT (version) DO NOTHING;\n")
+    out.push_str("\nCOMMIT;\n")
+    out.to_str() ?? ""
+}
+
+/// Applies the core `v8` PostgreSQL schema idempotently inside a single transaction
+/// on a live `PgPool` connection. Never falls back to SQLite.
+pub fn PgPool.migrate_core(
+    mut pool: PgPool,
+) -> Result<u64, PgPoolError> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls } {
+    pg_pool_check_dialect(.Postgres)?
+    let stmts = postgres_core_schema_statements()
+    let applied: u64 = 0u64
+    let lease = pool.checkout()?
+    let ok = true
+    let first_err: Option<PgPoolError> = .None
+    if lease.exec("BEGIN", []) is .Err(e) {
+        pool.discard(move lease)
+        return .Err(e)
+    }
+    let i: u64 = 0u64
+    while i < stmts.len() {
+        match lease.exec(stmts[i], []) {
+            .Ok(_) => { applied += 1u64 },
+            .Err(e) => {
+                ok = false
+                first_err = .Some(e)
+                break
+            },
+        }
+        i += 1u64
+    }
+    if ok {
+        let now = unix_now_s()
+        let mark_sql = "INSERT INTO transfusion_migrations (version, name, applied_at) VALUES ($1, $2, $3) ON CONFLICT (version) DO NOTHING"
+        let mark_params = pg_params_from_orm([.Int(SCHEMA_VERSION), .Text("008_session_values_and_user_profiles"), .Int(now)])
+        match lease.exec(mark_sql, mark_params.view_of()) {
+            .Ok(_) => {},
+            .Err(e) => {
+                ok = false
+                first_err = .Some(e)
+            },
+        }
+    }
+    if ok {
+        match lease.exec("COMMIT", []) {
+            .Ok(_) => {
+                pool.checkin(move lease)
+                return .Ok(applied)
+            },
+            .Err(e) => {
+                let _ = lease.exec("ROLLBACK", [])
+                pool.discard(move lease)
+                return .Err(e)
+            },
+        }
+    }
+    let _ = lease.exec("ROLLBACK", [])
+    pool.discard(move lease)
+    match first_err {
+        .Some(e) => .Err(e),
+        .None => .Err(.Driver("PostgreSQL core migration failed")),
+    }
+}
