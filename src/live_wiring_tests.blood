@@ -1,0 +1,136 @@
+/// Tests for live gzip static negotiation and supervised webhook worker gating.
+namespace transfusion
+
+test "live static asset gzip negotiation via TestClient" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, RouteViews.Unconfigured } {
+        std.sys.Fs.make_dir_all("/static_gz")?
+        let css = std.bytes.Bytes.new()
+        let i: u64 = 0u64
+        while i < 20u64 {
+            css.push_str(".card-${i} { color: #112233; background: #fafbfc; padding: 12px 16px; }\n")
+            i += 1u64
+        }
+        let css_raw = css.view_of().to_vec()
+        std.sys.Fs.write("/static_gz/app.css", css_raw.clone())?
+        let _ = write_text_file("/static_gz/tiny.css", "body{color:#000}")
+        let png = std.bytes.Bytes.new()
+        let j: u64 = 0u64
+        while j < 400u64 {
+            png.push_byte((j % 256u64).to_u8())
+            j += 1u64
+        }
+        std.sys.Fs.write("/static_gz/pic.png", png.view_of().to_vec())?
+
+        let cfg = default_config()
+        cfg.static_dir = "/static_gz"
+        let db = bsqlite.Database.open_writer("/static_gz.db", "")?
+        let app = TransfusionApp.new_with(move db, move cfg, default_app_registry(), UrlRouter.new(), MiddlewareStack.new())?
+        defer TransfusionApp.close(move app)
+        let _ = migrate(mut app.db)?
+        let client = TestClient {}
+
+        // Compressible CSS >= 256 bytes with Accept-Encoding: gzip.
+        let .Ok(gz_resp) = client.request(mut app, "GET", "/static/app.css", [("Accept-Encoding", "gzip, deflate")], "") else { assert false; return }
+        assert gz_resp.status == 200u16
+        assert gz_resp.header("Content-Encoding") == .Some("gzip")
+        assert gz_resp.header("Vary") == .Some("Accept-Encoding")
+        assert gz_resp.header("Accept-Ranges") == .Some("none")
+        assert gz_resp.body.len() < css_raw.len()
+        let .Some(gz_etag) = gz_resp.header("ETag") else { assert false; return }
+        assert gz_etag.ends_with("-gz\"")
+        let roundtrip = std.compress.gzip.decompress(gz_resp.body.view_of(), 65536u64) catch { _ => { assert false; return } }
+        assert roundtrip.len() == css_raw.len()
+
+        // HEAD with Accept-Encoding: gzip returns matching Content-Length and empty body.
+        let .Ok(head_gz) = client.request(mut app, "HEAD", "/static/app.css", [("Accept-Encoding", "gzip")], "") else { assert false; return }
+        assert head_gz.status == 200u16
+        assert head_gz.header("Content-Encoding") == .Some("gzip")
+        assert head_gz.header("Content-Length") == .Some("${gz_resp.body.len()}")
+        assert head_gz.body.is_empty()
+
+        // If-None-Match with gzip ETag returns 304 without body.
+        let .Ok(not_mod) = client.request(mut app, "GET", "/static/app.css", [("Accept-Encoding", "gzip"), ("If-None-Match", gz_etag.clone())], "") else { assert false; return }
+        assert not_mod.status == 304u16
+        assert not_mod.header("ETag") == .Some(gz_etag)
+        assert not_mod.header("Content-Encoding") == .Some("gzip")
+        assert not_mod.body.is_empty()
+
+        // Explicit identity / gzip;q=0 skips compression.
+        let .Ok(id_resp) = client.request(mut app, "GET", "/static/app.css", [("Accept-Encoding", "identity")], "") else { assert false; return }
+        assert id_resp.status == 200u16
+        assert id_resp.header("Content-Encoding") is .None
+        assert id_resp.header("Accept-Ranges") == .Some("bytes")
+        assert id_resp.body.len() == css_raw.len()
+
+        let .Ok(q0_resp) = client.request(mut app, "GET", "/static/app.css", [("Accept-Encoding", "gzip;q=0")], "") else { assert false; return }
+        assert q0_resp.status == 200u16
+        assert q0_resp.header("Content-Encoding") is .None
+        assert q0_resp.body.len() == css_raw.len()
+
+        // Range request bypasses gzip and serves uncompressed 206 bytes.
+        let .Ok(range_resp) = client.request(mut app, "GET", "/static/app.css", [("Accept-Encoding", "gzip"), ("Range", "bytes=0-15")], "") else { assert false; return }
+        assert range_resp.status == 206u16
+        assert range_resp.header("Content-Encoding") is .None
+        assert range_resp.header("Content-Range") == .Some("bytes 0-15/${css_raw.len()}")
+        assert range_resp.body.len() == 16u64
+
+        // Small assets (< 256 bytes) and incompressible MIME types are served uncompressed.
+        let .Ok(tiny_resp) = client.request(mut app, "GET", "/static/tiny.css", [("Accept-Encoding", "gzip")], "") else { assert false; return }
+        assert tiny_resp.status == 200u16
+        assert tiny_resp.header("Content-Encoding") is .None
+
+        let .Ok(png_resp) = client.request(mut app, "GET", "/static/pic.png", [("Accept-Encoding", "gzip")], "") else { assert false; return }
+        assert png_resp.status == 200u16
+        assert png_resp.header("Content-Encoding") is .None
+    }
+}
+
+test "webhook worker due-event gating enforces tenant isolation and stale lease recovery" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Process.Test } {
+        let w = new_webhook_worker()
+        assert !w.sup.inflight && !w.sup.draining
+        close_webhook_worker(move w)
+        assert webhook_exit_ok(.Code { code: 0u8 })
+        assert !webhook_exit_ok(.Code { code: 1u8 })
+        assert !webhook_exit_ok(.Signal { number: 15u8 })
+
+        let db = bsqlite.Database.open_writer("/webhook_gate.db", "")?
+        defer bsqlite.Database.close(move db)
+        let _ = migrate(mut db)?
+        let now = unix_now_s()
+
+        // No active webhooks -> false even if outbox row exists.
+        let _ = db.exec_params(
+            "INSERT INTO transfusion_outbox (event_type, resource, target_id, payload, tenant_id, status, attempts, max_attempts, next_run_at, last_error, created_at, updated_at) VALUES ('items.create', 'items', '1', '{}', 'tenant_b', 'pending', 0, 5, ?, '', ?, ?)",
+            [.Int(now - 5i64), .Int(now), .Int(now)],
+        )?
+        assert !has_due_default_webhooks(mut db)
+
+        // Add active webhook; non-default tenant event must still return false.
+        let _ = db.exec_params(
+            "INSERT INTO transfusion_webhooks (url, secret_hash, secret_enc, events, active, created_at) VALUES ('https://example.com/hook', 'h', 'e', '*', 1, ?)",
+            [.Int(now)],
+        )?
+        assert !has_due_default_webhooks(mut db)
+
+        // Future default-tenant event -> false.
+        let _ = db.exec_params(
+            "INSERT INTO transfusion_outbox (event_type, resource, target_id, payload, tenant_id, status, attempts, max_attempts, next_run_at, last_error, created_at, updated_at) VALUES ('items.create', 'items', '2', '{}', 'default', 'pending', 0, 5, ?, '', ?, ?)",
+            [.Int(now + 3600i64), .Int(now), .Int(now)],
+        )?
+        assert !has_due_default_webhooks(mut db)
+
+        // Due default-tenant pending event -> true.
+        let _ = db.exec_params(
+            "INSERT INTO transfusion_outbox (event_type, resource, target_id, payload, tenant_id, status, attempts, max_attempts, next_run_at, last_error, created_at, updated_at) VALUES ('items.create', 'items', '3', '{}', 'default', 'pending', 0, 5, ?, '', ?, ?)",
+            [.Int(now - 1i64), .Int(now), .Int(now)],
+        )?
+        assert has_due_default_webhooks(mut db)
+
+        // Mark row 3 delivering recently -> false; mark stale (>300s) -> true.
+        let _ = db.exec_params("UPDATE transfusion_outbox SET status = 'delivering', updated_at = ? WHERE target_id = '3'", [.Int(now)])?
+        assert !has_due_default_webhooks(mut db)
+        let _ = db.exec_params("UPDATE transfusion_outbox SET updated_at = ? WHERE target_id = '3'", [.Int(now - 301i64)])?
+        assert has_due_default_webhooks(mut db)
+    }
+}

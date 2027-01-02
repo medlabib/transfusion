@@ -279,6 +279,158 @@ fn tick_scheduler(mut app: TransfusionApp, now_ns: u64) needs { std.sys.Fs, std.
     }
 }
 
+const WEBHOOK_INTERVAL_NS: u64 = 10_000_000_000u64
+const WEBHOOK_TIMEOUT_NS: u64 = 30_000_000_000u64
+const WEBHOOK_MAX_BACKOFF_NS: u64 = 300_000_000_000u64
+const WEBHOOK_STOP_GRACE_NS: u64 = 2_000_000_000u64
+
+linear enum WebhookWorkerState {
+    Idle
+    Running { child: std.sys.IoChild }
+}
+
+linear struct WebhookWorker {
+    state: WebhookWorkerState
+    sup: WebhookSupervisor
+}
+
+fn new_webhook_worker() -> WebhookWorker {
+    WebhookWorker {
+        state: .Idle,
+        sup: WebhookSupervisor.new(WEBHOOK_INTERVAL_NS, WEBHOOK_TIMEOUT_NS, WEBHOOK_MAX_BACKOFF_NS),
+    }
+}
+
+fn stop_webhook_child(move child: std.sys.IoChild) needs { std.sys.Process } {
+    if (try std.sys.IoChild.try_wait(mut child)) is .Ok(status) {
+        if status is .Some(_) {
+            let _ = try std.sys.IoChild.close_exit(move child)
+            return
+        }
+        let pid = std.sys.IoChild.pid(child)
+        let _ = try std.sys.Process.kill(pid.to_u64(), std.sys.Signal.number(.Term))
+        if (try std.sys.IoChild.wait_within(mut child, WEBHOOK_STOP_GRACE_NS)) is .Ok(.Some(_)) {
+            let _ = try std.sys.IoChild.close_exit(move child)
+            return
+        }
+    }
+    std.sys.IoChild.abort(move child)
+}
+
+fn close_webhook_worker(move worker: WebhookWorker) needs { std.sys.Process } {
+    let WebhookWorker { state, sup: _ } = worker
+    match state {
+        .Idle => {},
+        .Running { child } => stop_webhook_child(move child),
+    }
+}
+
+fn has_due_default_webhooks(mut db: bsqlite.Database) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let hooks = db.query("SELECT 1 FROM transfusion_webhooks WHERE active = 1 LIMIT 1") catch { _ => return false }
+    if hooks.is_empty() { return false }
+    let now = unix_now_s()
+    let evs = db.query_params(
+        "SELECT 1 FROM transfusion_outbox WHERE tenant_id = 'default' AND status = 'pending' AND next_run_at <= ? LIMIT 1",
+        [.Int(now)],
+    ) catch { _ => return false }
+    if !evs.is_empty() { return true }
+    let stale_cutoff = now - 300i64
+    let stale = db.query_params(
+        "SELECT 1 FROM transfusion_outbox WHERE tenant_id = 'default' AND status = 'delivering' AND updated_at <= ? LIMIT 1",
+        [.Int(stale_cutoff)],
+    ) catch { _ => return false }
+    !stale.is_empty()
+}
+
+fn webhook_exit_ok(exit: std.sys.Exit) -> bool {
+    match exit {
+        .Code { code } => code == 0u8,
+        _ => false,
+    }
+}
+
+fn step_webhook_worker(
+    move worker: WebhookWorker,
+    mut app: TransfusionApp,
+    now_ns: u64,
+    draining: bool,
+) -> WebhookWorker needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let WebhookWorker { state, sup } = worker
+    if draining && !sup.draining {
+        sup.begin_drain()
+    }
+    let next_state: WebhookWorkerState = match state {
+        .Running { child } => {
+            match (try std.sys.IoChild.try_wait(mut child)) {
+                .Ok(.Some(exit)) => {
+                    let _ = try std.sys.IoChild.close_exit(move child)
+                    sup.mark_finished(webhook_exit_ok(exit), now_ns)
+                    .Idle
+                },
+                .Ok(.None) => {
+                    if sup.is_timed_out(now_ns) {
+                        stop_webhook_child(move child)
+                        sup.mark_finished(false, now_ns)
+                        .Idle
+                    } else {
+                        .Running { child: move child }
+                    }
+                },
+                .Err(_) => {
+                    std.sys.IoChild.abort(move child)
+                    sup.mark_finished(false, now_ns)
+                    .Idle
+                },
+            }
+        },
+        .Idle => {
+            if !draining
+                && app.cfg.encryption_key.len() == 64u64
+                && !app.cfg.db_path.is_empty()
+                && app.cfg.db_path != ":memory:"
+                && sup.should_spawn(now_ns)
+            {
+                if has_due_default_webhooks(mut app.db) {
+                    match (try std.sys.Process.self_path()) {
+                        .Ok(executable) => {
+                            let cmd = std.sys.command(executable)
+                            std.sys.arg(mut cmd, "webhooks")
+                            std.sys.arg(mut cmd, "dispatch")
+                            std.sys.arg(mut cmd, "--db")
+                            std.sys.arg(mut cmd, app.cfg.db_path)
+                            std.sys.arg(mut cmd, "--apps-dir")
+                            std.sys.arg(mut cmd, app.cfg.apps_dir)
+                            let options = std.sys.SpawnOptions {
+                                stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true,
+                            }
+                            match (try std.sys.spawn_io(cmd, options)) {
+                                .Ok(child) => {
+                                    sup.mark_spawned(now_ns)
+                                    .Running { child: move child }
+                                },
+                                .Err(_) => {
+                                    sup.mark_finished(false, now_ns)
+                                    .Idle
+                                },
+                            }
+                        },
+                        .Err(_) => {
+                            sup.mark_finished(false, now_ns)
+                            .Idle
+                        },
+                    }
+                } else {
+                    sup.next_run_ns = sup_sat_add(now_ns, sup.interval_ns)
+                    .Idle
+                }
+            } else {
+                .Idle
+            }
+        },
+    }
+    WebhookWorker { state: move next_state, sup: sup }
+}
+
 fn check_shutdown_signal(signals: std.sys.SignalWatcher) -> bool needs { std.sys.Signals } {
     match (try std.sys.Signals.try_recv(signals)) {
         .Ok(.Some(sig)) => (sig is .Term) || (sig is .Int),
@@ -317,6 +469,7 @@ pub fn serve_transfusion(listener: std.os.Fd, mut app: TransfusionApp, max_body:
         let drain_deadline_ns: u64 = 0u64
 
         let slots = Vec.new_linear<ConnSlot>()
+        let webhooks = new_webhook_worker()
         let events = Vec.with_capacity<std.sys.PollEvent>(64u64)
         let dates = http.DateCache.new()
         let next_id: u64 = 1u64
@@ -332,9 +485,11 @@ pub fn serve_transfusion(listener: std.os.Fd, mut app: TransfusionApp, max_body:
                         draining = true
                         drain_deadline_ns = begin_drain(listener.borrow(), mut poller, mut listener_armed, now_ns)
                     }
+                    webhooks = step_webhook_worker(move webhooks, mut app, now_ns, draining)
                     if draining && (slots.is_empty() || now_ns >= drain_deadline_ns) { break }
                     continue
                 } else {
+                    close_webhook_worker(move webhooks)
                     Vec.drain_with(move slots) { move s => close_slot(move s, mut poller) }
                     fail e
                 },
@@ -344,6 +499,7 @@ pub fn serve_transfusion(listener: std.os.Fd, mut app: TransfusionApp, max_body:
                 draining = true
                 drain_deadline_ns = begin_drain(listener.borrow(), mut poller, mut listener_armed, now_ns)
             }
+            webhooks = step_webhook_worker(move webhooks, mut app, now_ns, draining)
             if draining && (slots.is_empty() || now_ns >= drain_deadline_ns) { break }
             let date = dates.header(std.sys.Clock.wall())
             if !draining { tick_scheduler(mut app, now_ns) }
@@ -438,6 +594,7 @@ pub fn serve_transfusion(listener: std.os.Fd, mut app: TransfusionApp, max_body:
                 sync_listener_arm(mut poller, listener.borrow(), slots.len(), app.cfg.max_connections, mut listener_armed)
             }
         }
+        close_webhook_worker(move webhooks)
         Vec.drain_with(move slots) { move s => close_slot(move s, mut poller) }
     }
 }
@@ -932,6 +1089,7 @@ pub fn serve_transfusion_tls(listener: std.os.Fd, mut app: TransfusionApp, cert_
         let drain_deadline_ns: u64 = 0u64
 
         let slots = Vec.new_linear<TlsConnSlot>()
+        let webhooks = new_webhook_worker()
         let events = Vec.with_capacity<std.sys.PollEvent>(64u64)
         let dates = http.DateCache.new()
         let next_id: u64 = 1u64
@@ -947,9 +1105,11 @@ pub fn serve_transfusion_tls(listener: std.os.Fd, mut app: TransfusionApp, cert_
                         draining = true
                         drain_deadline_ns = begin_drain(listener.borrow(), mut poller, mut listener_armed, now_ns)
                     }
+                    webhooks = step_webhook_worker(move webhooks, mut app, now_ns, draining)
                     if draining && (slots.is_empty() || now_ns >= drain_deadline_ns) { break }
                     continue
                 } else {
+                    close_webhook_worker(move webhooks)
                     Vec.drain_with(move slots) { move s => close_tls_slot(move s, mut poller) }
                     fail e
                 },
@@ -959,6 +1119,7 @@ pub fn serve_transfusion_tls(listener: std.os.Fd, mut app: TransfusionApp, cert_
                 draining = true
                 drain_deadline_ns = begin_drain(listener.borrow(), mut poller, mut listener_armed, now_ns)
             }
+            webhooks = step_webhook_worker(move webhooks, mut app, now_ns, draining)
             if draining && (slots.is_empty() || now_ns >= drain_deadline_ns) { break }
             let date = dates.header(std.sys.Clock.wall())
             if !draining { tick_scheduler(mut app, now_ns) }
@@ -1069,6 +1230,7 @@ pub fn serve_transfusion_tls(listener: std.os.Fd, mut app: TransfusionApp, cert_
                 sync_listener_arm(mut poller, listener.borrow(), slots.len(), app.cfg.max_connections, mut listener_armed)
             }
         }
+        close_webhook_worker(move webhooks)
         Vec.drain_with(move slots) { move s => close_tls_slot(move s, mut poller) }
     }
 }

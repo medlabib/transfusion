@@ -69,19 +69,46 @@ fn write_asset_bytes(mut tx: std.bytes.Bytes, status: u16, ct: str, body: [u8], 
     if !is_head && status != 304u16 { tx.push_bytes(body) }
 }
 
+const GZIP_MIN_BYTES: u64 = 256u64
+
+fn is_compressible_static_mime(ct: str) -> bool {
+    ct.starts_with("text/")
+        || ct.starts_with("application/javascript")
+        || ct.starts_with("application/json")
+        || ct.starts_with("application/xml")
+        || ct.starts_with("application/manifest+json")
+        || ct.starts_with("image/svg+xml")
+}
+
 fn serve_static_asset(mut tx: std.bytes.Bytes, url_path: str, ct: str, data: [u8], head: http.RequestHead, rx: [u8], request_id: str, date: [u8], close: bool) {
     let digest = std.crypto.sha256(data)
-    let etag = "\"${std.enc.hex_str(digest[..])}\""
+    let hex = std.enc.hex_str(digest[..])
+    let etag = "\"${hex}\""
+    let gz_etag = "\"${hex}-gz\""
     let cache = static_cache_control(url_path)
     let is_head = head.method is .Head
     let if_none = header_opt(rx, head, "If-None-Match") ?? ""
+    let ranges = header_opt(rx, head, "Range") ?? ""
+    let has_range = ranges.starts_with("bytes=")
+    let parsed_ae = parse_accept_encoding(header_opt(rx, head, "Accept-Encoding") ?? "")
+    let can_gzip = !has_range && !parsed_ae.malformed && parsed_ae.gzip_q > 0u16 && is_compressible_static_mime(ct) && data.len() >= GZIP_MIN_BYTES
+    if can_gzip {
+        if asset_etag_matches(if_none, gz_etag) {
+            write_asset_bytes(mut tx, 304u16, ct, [], true, request_id, [("ETag", gz_etag),("Content-Encoding","gzip"),("Cache-Control",cache),("Cross-Origin-Resource-Policy","same-origin"),("Vary","Accept-Encoding"),("Accept-Ranges","none")], date, close)
+            return
+        }
+        let gz = precompress_gzip(data)
+        if gz.len() < data.len() {
+            write_asset_bytes(mut tx, 200u16, ct, gz.view_of(), is_head, request_id, [("ETag", gz_etag),("Content-Encoding","gzip"),("Cache-Control",cache),("Cross-Origin-Resource-Policy","same-origin"),("Vary","Accept-Encoding"),("Accept-Ranges","none")], date, close)
+            return
+        }
+    }
     if asset_etag_matches(if_none, etag) {
         write_asset_bytes(mut tx, 304u16, ct, [], true, request_id, [("ETag", etag),("Cache-Control",cache),("Cross-Origin-Resource-Policy","same-origin"),("Vary","Accept-Encoding"),("Accept-Ranges","bytes")], date, close)
         return
     }
-    let ranges = header_opt(rx, head, "Range") ?? ""
     let if_range = header_opt(rx, head, "If-Range") ?? ""
-    if !is_head && ranges.starts_with("bytes=") && !((try ranges.find(",")) is .Ok(_)) && (if_range.is_empty() || if_range == etag) {
+    if !is_head && has_range && !((try ranges.find(",")) is .Ok(_)) && (if_range.is_empty() || if_range == etag) {
         if asset_range(ranges, data.len()) is .Some((start,end)) {
             write_asset_bytes(mut tx, 206u16, ct, data[start..end+1u64], false, request_id, [("ETag",etag),("Cache-Control", cache),("Cross-Origin-Resource-Policy","same-origin"),("Vary","Accept-Encoding"),("Accept-Ranges","bytes"),("Content-Range","bytes ${start}-${end}/${data.len()}")], date, close)
         } else {
